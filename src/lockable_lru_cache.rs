@@ -1536,6 +1536,151 @@ mod tests {
                     old_enough,
                 );
             }
+
+            // The following tests are about entries that are in the map, are not locked, and
+            // don't have a value. Such an entry exists for as long as somebody has a handle to
+            // an entry without value but hasn't locked it. Here, that somebody is a stream
+            // returned by `lock_all_entries` that wasn't polled yet. Those entries are not
+            // entries that "were unlocked for at least the given duration", they don't even
+            // carry a timestamp, so they must be skipped.
+            //
+            // The scenarios run in `run_with_timeout` because the bug they are regression tests
+            // for was a deadlock.
+
+            #[test]
+            fn entry_without_value_because_it_was_removed() {
+                let (old_enough, returned_by_stream, num_entries) =
+                    crate::tests::run_with_timeout(Duration::from_secs(10), || {
+                        futures::executor::block_on(async {
+                            use futures::stream::StreamExt;
+
+                            let map = $create_map;
+                            map.async_lock(1, AsyncLimit::no_limit())
+                                .await
+                                .unwrap()
+                                .insert(String::from("Value 1"));
+                            map.async_lock(2, AsyncLimit::no_limit())
+                                .await
+                                .unwrap()
+                                .insert(String::from("Value 2"));
+
+                            // The stream has a handle to both entries but doesn't lock them
+                            // before it gets polled
+                            let stream = map.lock_all_entries().await;
+
+                            // Entry 1 loses its value. It still has to stay in the map
+                            // for as long as the stream has a handle to it.
+                            map.async_lock(1, AsyncLimit::no_limit())
+                                .await
+                                .unwrap()
+                                .remove();
+                            assert_eq!(2, map.num_entries_or_locked());
+
+                            map.time_provider().advance_time(Duration::from_secs(1));
+
+                            let old_enough: Vec<(i64, String)> = map
+                                .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                                .map(|guard| (*guard.key(), guard.value().cloned().unwrap()))
+                                .collect();
+
+                            // And the map still works afterwards
+                            let returned_by_stream: Vec<i64> =
+                                stream.map(|guard| *guard.key()).collect().await;
+                            (old_enough, returned_by_stream, map.num_entries_or_locked())
+                        })
+                    });
+                crate::tests::assert_vec_eq_unordered(
+                    vec![(2, String::from("Value 2"))],
+                    old_enough,
+                );
+                assert_eq!(vec![2], returned_by_stream);
+                assert_eq!(1, num_entries);
+            }
+
+            #[test]
+            fn entry_without_value_because_it_was_only_locked() {
+                let (old_enough, returned_by_stream, num_entries) =
+                    crate::tests::run_with_timeout(Duration::from_secs(10), || {
+                        futures::executor::block_on(async {
+                            use futures::stream::StreamExt;
+
+                            let map = $create_map;
+                            map.async_lock(2, AsyncLimit::no_limit())
+                                .await
+                                .unwrap()
+                                .insert(String::from("Value 2"));
+
+                            // Key 1 gets locked, which creates an entry for it, but it never
+                            // gets a value. Unlocking it can't remove that entry from the map
+                            // because by then the stream has a handle to it.
+                            let guard = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+                            let stream = map.lock_all_entries().await;
+                            std::mem::drop(guard);
+                            assert_eq!(2, map.num_entries_or_locked());
+
+                            map.time_provider().advance_time(Duration::from_secs(1));
+
+                            let old_enough: Vec<(i64, String)> = map
+                                .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                                .map(|guard| (*guard.key(), guard.value().cloned().unwrap()))
+                                .collect();
+
+                            // And the map still works afterwards
+                            let returned_by_stream: Vec<i64> =
+                                stream.map(|guard| *guard.key()).collect().await;
+                            (old_enough, returned_by_stream, map.num_entries_or_locked())
+                        })
+                    });
+                crate::tests::assert_vec_eq_unordered(
+                    vec![(2, String::from("Value 2"))],
+                    old_enough,
+                );
+                assert_eq!(vec![2], returned_by_stream);
+                assert_eq!(1, num_entries);
+            }
+
+            #[test]
+            fn entries_behind_an_entry_without_value_are_still_returned() {
+                let old_enough = crate::tests::run_with_timeout(Duration::from_secs(10), || {
+                    futures::executor::block_on(async {
+                        use futures::stream::StreamExt;
+
+                        let map = $create_map;
+                        for key in [1, 2, 3] {
+                            map.async_lock(key, AsyncLimit::no_limit())
+                                .await
+                                .unwrap()
+                                .insert(format!("Value {key}"));
+                        }
+
+                        let stream = map.lock_all_entries().await;
+
+                        // Entry 1 loses its value, and then entry 3 gets used.
+                        // That makes entry 2 the least recently used one, followed by 1 and 3.
+                        map.async_lock(1, AsyncLimit::no_limit())
+                            .await
+                            .unwrap()
+                            .remove();
+                        std::mem::drop(map.async_lock(3, AsyncLimit::no_limit()).await.unwrap());
+                        assert_eq!(vec![2, 1, 3], map.keys_with_entries_or_locked());
+
+                        map.time_provider().advance_time(Duration::from_secs(1));
+
+                        let old_enough: Vec<(i64, String)> = map
+                            .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                            .map(|guard| (*guard.key(), guard.value().cloned().unwrap()))
+                            .collect();
+
+                        // Let the stream finish, it removes the entry without value
+                        stream.count().await;
+                        old_enough
+                    })
+                });
+                crate::tests::assert_vec_eq_unordered(
+                    vec![(2, String::from("Value 2")), (3, String::from("Value 3"))],
+                    old_enough,
+                );
+            }
         };
     }
 
