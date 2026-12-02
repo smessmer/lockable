@@ -4,6 +4,7 @@ Version 0.3.0
 * Updated dependency versions
 * Internal code modernizations, use never type
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
+* Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
 
 
 Version 0.2.0
