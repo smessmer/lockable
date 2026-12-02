@@ -59,6 +59,11 @@ where
         LruCache::get(self, key)
     }
 
+    fn peek(&self, key: &K) -> Option<&Entry<V>> {
+        // Unlike [LruCache::get], this doesn't change the LRU order
+        LruCache::peek(self, key)
+    }
+
     fn remove(&mut self, key: &K) -> Option<Entry<V>> {
         self.pop(key)
     }
