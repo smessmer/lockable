@@ -4,6 +4,10 @@ Version 0.3.0
 * Updated dependency versions
 * Internal code modernizations, use never type
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
+* Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
+* Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
+* lock_all_entries streams don't make the task yield anymore between entries that aren't locked (https://github.com/smessmer/lockable/pull/14)
+* Fix a locking call with a limit evicting all entries instead of one while a lock_all_entries stream is alive (https://github.com/smessmer/lockable/pull/15)
 * Fix LockableLruCache::lock_entries_unlocked_for_at_least resetting the age of the entry it stops at (https://github.com/smessmer/lockable/pull/12)
 * Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
 * Fix a panic in LockableLruCache::lock_entries_unlocked_for_at_least for durations that can't be subtracted from the current time, e.g. Duration::MAX (https://github.com/smessmer/lockable/pull/16)

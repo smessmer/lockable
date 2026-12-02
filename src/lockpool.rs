@@ -412,4 +412,28 @@ where
     }
 }
 
-// TODO Tests for `LockPool`
+// TODO More tests for `LockPool`
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_a_pending_async_lock_after_the_key_got_unlocked() {
+        let pool = LockPool::<isize>::new();
+        let guard = pool.async_lock(4).await;
+
+        // Somebody else starts waiting for the same key
+        let mut waiter = Box::pin(pool.async_lock(4));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+        // The key gets unlocked, which passes the lock on to the waiter
+        std::mem::drop(guard);
+        assert_eq!(vec![4], pool.locked_keys());
+
+        // But the waiter gives up
+        std::mem::drop(waiter);
+
+        assert_eq!(Vec::<isize>::new(), pool.locked_keys());
+        assert_eq!(0, pool.num_locked());
+    }
+}
