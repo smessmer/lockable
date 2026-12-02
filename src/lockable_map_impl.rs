@@ -794,4 +794,88 @@ mod tests {
         let map = LockableMapImpl::<i64, String, LockableHashMapConfig>::new(LockableHashMapConfig);
         assert_eq!("LockableMapImpl", format!("{:?}", map));
     }
+
+    /// One thread keeps dropping an `async_lock` future right after that future was handed the lock.
+    /// Another thread keeps making locking calls with a limit, so it keeps looking for entries to evict.
+    /// The key always has a value, so no entry without value is involved.
+    ///
+    /// This is a regression test for a race: The eviction scan found the entry locked, then the lock
+    /// future gave up the lock and its handle to the entry without synchronizing with the scan, and the
+    /// scan then saw an entry that seemed locked but that nobody had a handle to.
+    ///
+    /// The race doesn't hit every time. The test gives it two seconds. Without the fix, that was enough
+    /// in every run on an idle machine and in about three of four runs on a busy one.
+    #[test]
+    fn dropping_a_pending_async_lock_while_another_thread_looks_for_entries_to_evict() {
+        use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Context;
+        use std::time::{Duration, Instant};
+
+        let map = Arc::new(LockableHashMap::<i64, String>::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let dropping_thread = std::thread::spawn({
+            let map = Arc::clone(&map);
+            let stop = Arc::clone(&stop);
+            move || {
+                let waker = futures::task::noop_waker();
+                let mut context = Context::from_waker(&waker);
+                let mut round = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    round = round.wrapping_add(1);
+                    let mut guard = map
+                        .blocking_lock(1, SyncLimit::no_limit())
+                        .infallible_unwrap();
+                    guard.insert(String::from("value"));
+                    let mut waiter = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
+                    assert!(waiter.as_mut().poll(&mut context).is_pending());
+                    // The lock goes to the waiter ...
+                    std::mem::drop(guard);
+                    for _ in 0..(round % 32) {
+                        std::hint::spin_loop();
+                    }
+                    // ... who gives up
+                    std::mem::drop(waiter);
+                }
+            }
+        });
+        let evicting_thread = std::thread::spawn({
+            let map = Arc::clone(&map);
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = map.try_lock(
+                        2,
+                        SyncLimit::SoftLimit {
+                            max_entries: 1.try_into().unwrap(),
+                            // Keep the entry and give up on locking key 2
+                            on_evict: |_entries| Err::<(), ()>(()),
+                        },
+                    );
+                }
+            }
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2)
+            && !dropping_thread.is_finished()
+            && !evicting_thread.is_finished()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let evicting_thread_result = evicting_thread.join();
+        let dropping_thread_result = dropping_thread.join();
+        assert!(
+            evicting_thread_result.is_ok(),
+            "The thread making locking calls with a limit panicked"
+        );
+        assert!(
+            dropping_thread_result.is_ok(),
+            "The thread dropping lock futures panicked"
+        );
+    }
 }
