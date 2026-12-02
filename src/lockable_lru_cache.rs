@@ -326,7 +326,7 @@ where
     K: Eq + PartialEq + Hash + Clone,
     Time: TimeProvider + Default + Clone,
 {
-    /// Create a new hash map with no entries and no locked keys.
+    /// Create a new cache with no entries and no locked keys.
     ///
     /// Examples
     /// -----
@@ -388,7 +388,8 @@ where
     /// Upon returning, the thread is the only thread with the lock held. A RAII guard is returned to allow scoped unlock
     /// of the lock. When the guard goes out of scope, the lock will be unlocked.
     ///
-    /// This function can only be used from non-async contexts and will panic if used from async contexts.
+    /// Don't call this function from async code, use [LockableLruCache::async_lock] there. A call from async code doesn't
+    /// reliably panic, see below. When it has to wait and doesn't panic, it blocks a thread of the async runtime.
     ///
     /// The exact behavior on locking a lock in the thread which already holds the lock is left unspecified.
     /// However, this function will not return on the second call (it might panic or deadlock, for example).
@@ -399,8 +400,11 @@ where
     /// Panics
     /// -----
     /// - This function might panic when called if the lock is already held by the current thread.
-    /// - This function will also panic when called from an `async` context.
-    ///   See documentation of [tokio::sync::Mutex] for details.
+    /// - Called from async code that runs on a tokio runtime (in a task, or in a future that `Runtime::block_on` runs),
+    ///   this function panics if the key has a value in the cache, or is locked, or other calls are waiting to lock it.
+    ///   It then locks the key with [tokio::sync::Mutex::blocking_lock_owned], which panics there, also if the key isn't
+    ///   locked. A key without a value that nobody has locked or is waiting for gets locked without waiting, and then
+    ///   this function doesn't panic. Under other async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -437,7 +441,7 @@ where
     /// This is identical to [LockableLruCache::blocking_lock], please see documentation for that function for more information.
     /// But different to [LockableLruCache::blocking_lock], [LockableLruCache::blocking_lock_owned] works on an `Arc<LockableLruCache>`
     /// instead of a [LockableLruCache] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableLruCache::blocking_lock].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableLruCache::blocking_lock].
     ///
     /// Examples
     /// -----
@@ -517,10 +521,10 @@ where
 
     /// Attempts to acquire the lock with the given key and if successful, returns a guard with any potential cache entry for that key.
     ///
-    /// This is identical to [LockableLruCache::blocking_lock], please see documentation for that function for more information.
-    /// But different to [LockableLruCache::blocking_lock], [LockableLruCache::blocking_lock_owned] works on an `Arc<LockableLruCache>`
+    /// This is identical to [LockableLruCache::try_lock], please see documentation for that function for more information.
+    /// But different to [LockableLruCache::try_lock], [LockableLruCache::try_lock_owned] works on an `Arc<LockableLruCache>`
     /// instead of a [LockableLruCache] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableLruCache::blocking_lock].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableLruCache::try_lock].
     ///
     /// Examples
     /// -----
@@ -606,7 +610,7 @@ where
     /// This is identical to [LockableLruCache::try_lock_async], please see documentation for that function for more information.
     /// But different to [LockableLruCache::try_lock_async], [LockableLruCache::try_lock_owned_async] works on an `Arc<LockableLruCache>`
     /// instead of a [LockableLruCache] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableLruCache::try_lock_async].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableLruCache::try_lock_async].
     ///
     /// This is identical to [LockableLruCache::try_lock_owned], please see documentation for that function for more information.
     /// But different to [LockableLruCache::try_lock_owned], [LockableLruCache::try_lock_owned_async] takes an [AsyncLimit] instead of a [SyncLimit]
@@ -673,7 +677,7 @@ where
     /// let guard2 = lockable_map.async_lock(5, AsyncLimit::no_limit()).await?;
     ///
     /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-    /// // let guard3 = lockable_map.async_lock(4).await?;
+    /// // let guard3 = lockable_map.async_lock(4, AsyncLimit::no_limit()).await?;
     ///
     /// // After dropping the corresponding guard, we can lock it again
     /// std::mem::drop(guard1);
@@ -701,7 +705,7 @@ where
     /// This is identical to [LockableLruCache::async_lock], please see documentation for that function for more information.
     /// But different to [LockableLruCache::async_lock], [LockableLruCache::async_lock_owned] works on an `Arc<LockableLruCache>`
     /// instead of a [LockableLruCache] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableLruCache::async_lock].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableLruCache::async_lock].
     ///
     /// Examples
     /// -----
@@ -719,7 +723,7 @@ where
     ///     .await?;
     ///
     /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-    /// // let guard3 = lockable_map.async_lock_owned(4).await?;
+    /// // let guard3 = lockable_map.async_lock_owned(4, AsyncLimit::no_limit()).await?;
     ///
     /// // After dropping the corresponding guard, we can lock it again
     /// std::mem::drop(guard1);
@@ -887,7 +891,7 @@ where
     /// This is identical to [LockableLruCache::lock_all_entries], but it works on
     /// an `Arc<LockableLruCache>` instead of a [LockableLruCache] and returns a
     /// [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that
-    /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around or cloned.
+    /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around.
     ///
     /// The stream doesn't make your task yield between entries that it can lock right away. A loop over
     /// the stream that doesn't await anything else therefore runs until the stream is over or every entry
@@ -994,7 +998,7 @@ where
     /// This is identical to [LockableLruCache::lock_entries_unlocked_for_at_least], but it works on
     /// an `Arc<LockableLruCache>` instead of a [LockableLruCache] and returns a
     /// [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that
-    /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around or cloned.
+    /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around.
     ///
     /// Examples
     /// -----
@@ -1078,7 +1082,7 @@ where
 }
 
 // We implement Borrow<LockableMapImpl> for Arc<LockableLruCache<K, V>> because that's the way, our LockableMapImpl can "see through" an instance
-// of LockableLruCache to get to its "self" parameter in calls like LockableMapImpl::blocking_lock_owned.
+// of LockableLruCache to get to its "self" parameter in calls like the one in LockableLruCache::blocking_lock_owned.
 // Since LockableMapImpl is a type private to this crate, this Borrow doesn't escape crate boundaries.
 impl<K, V, Time> Borrow<LockableMapImpl<K, V, LockableLruCacheConfig<Time>>>
     for Arc<LockableLruCache<K, V, Time>>

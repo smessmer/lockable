@@ -26,12 +26,12 @@ use super::utils::never::InfallibleUnwrap;
 /// # Ok::<(), !>(())}).unwrap();
 /// ```
 ///
-/// You can use an arbitrary type to index locks by, as long as that type implements [PartialEq] + [Eq] + [Hash] + [Clone] + [Debug].
+/// You can use an arbitrary type to index locks by, as long as that type implements [PartialEq] + [Eq] + [Hash] + [Clone].
 ///
 /// ```
 /// use lockable::LockPool;
 ///
-/// #[derive(PartialEq, Eq, Hash, Clone, Debug)]
+/// #[derive(PartialEq, Eq, Hash, Clone)]
 /// struct CustomLockKey(u32);
 ///
 /// let pool = LockPool::new();
@@ -143,7 +143,8 @@ where
     /// Upon returning, the thread is the only thread with the lock held. A RAII guard is returned to allow scoped unlock
     /// of the lock. When the guard goes out of scope, the lock will be unlocked.
     ///
-    /// This function can only be used from non-async contexts and will panic if used from async contexts.
+    /// Don't call this function from async code, use [LockPool::async_lock] there. A call from async code doesn't
+    /// reliably panic, see below. When it has to wait and doesn't panic, it blocks a thread of the async runtime.
     ///
     /// The exact behavior on locking a lock in the thread which already holds the lock is left unspecified.
     /// However, this function will not return on the second call (it might panic or deadlock, for example).
@@ -151,8 +152,11 @@ where
     /// Panics
     /// -----
     /// - This function might panic when called if the lock is already held by the current thread.
-    /// - This function will also panic when called from an `async` context.
-    ///   See documentation of [tokio::sync::Mutex] for details.
+    /// - Called from async code that runs on a tokio runtime (in a task, or in a future that `Runtime::block_on` runs),
+    ///   this function panics if the key has an entry in the [LockableHashMap] that the pool is built on, because it then
+    ///   locks the entry with [tokio::sync::Mutex::blocking_lock_owned], which panics there. A key has an entry while it
+    ///   is locked and while other calls wait for it. For a key without an entry, the function creates the entry and
+    ///   locks it without waiting, and doesn't panic. Under other async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -185,7 +189,7 @@ where
     // /// This is identical to [LockPool::blocking_lock], please see documentation for that function for more information.
     // /// But different to [LockPool::blocking_lock], [LockPool::blocking_lock_owned] works on an `Arc<LockPool>`
     // /// instead of a [LockPool] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockPool] in that [Arc].
-    // /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockPool::blocking_lock].
+    // /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockPool::blocking_lock].
     // ///
     // /// Examples
     // /// -----
@@ -219,7 +223,7 @@ where
     /// a map entry by itself. Map entries can be inserted and removed using [Guard::insert](crate::Guard::insert) and
     /// [Guard::remove](crate::Guard::remove) on the returned entry guard.
     ///
-    /// If the lock could not be acquired because it is already locked, then [Ok](Ok)([None]) is returned. Otherwise, a RAII guard is returned.
+    /// If the lock could not be acquired because it is already locked, then [None] is returned. Otherwise, a RAII guard is returned.
     /// The lock will be unlocked when the guard is dropped.
     ///
     /// This function does not block and can be used from both async and non-async contexts.
@@ -257,7 +261,7 @@ where
     // /// This is identical to [LockPool::try_lock], please see documentation for that function for more information.
     // /// But different to [LockPool::try_lock], [LockPool::try_lock_owned] works on an `Arc<LockPool>`
     // /// instead of a [LockPool] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockPool] in that [Arc].
-    // /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockPool::try_lock].
+    // /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockPool::try_lock].
     // ///
     // /// Examples
     // /// -----
@@ -330,7 +334,7 @@ where
     // /// This is identical to [LockPool::async_lock], please see documentation for that function for more information.
     // /// But different to [LockPool::async_lock], [LockPool::async_lock_owned] works on an `Arc<LockPool>`
     // /// instead of a [LockPool] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockPool] in that [Arc].
-    // /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockPool::async_lock].
+    // /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockPool::async_lock].
     // ///
     // /// Examples
     // /// -----

@@ -72,7 +72,7 @@ where
     //      2B) Code creating a new `None` [PrimaryArc] in the map must always create a [ReplicaArc]/[ReplicaOwnedMutexGuard] for it.
     //      2C) Anybody dropping a [ReplicaArc]/[ReplicaOwnedMutexGuard] must first get a lock on `entries`, then drop the ReplicaArc, then, if it is None,
     //          call [Self::_delete_if_unlocked_and_nobody_waiting_for_lock] or [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] to clean up the `None` entry.
-    //          The easiest way to do this is to put the [ReplicaArg] into a [Guard] object that will do this correctly in its [Drop].
+    //          The easiest way to do this is to put the [ReplicaArc] into a [Guard] object that will do this correctly in its [Drop].
     //          Exception: If the same lock on `entries` that was present when the [ReplicaArc]/[ReplicaOwnedMutexGuard] was created is still held, i.e. no other thread could have dropped their instance of the [ReplicaArc] inbetween, then it's ok to just drop it without any `None` checks.
     //          Exception: Once a lock request has a [ReplicaOwnedMutexGuard] for the entry, it can drop its [ReplicaArc] without locking `entries`. The guard is what goes through (2C) then.
     //      (2C) means that it isn't necessarily the [ReplicaArc] created in (2B) that will clean up the `None` entry, since there could still be other [ReplicaArc]s, but the last [ReplicaArc] will clean it up.
@@ -263,7 +263,7 @@ where
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
-        // Note: this logic is duplicated in _load_or_insert_mutex_for_key_sync with some .await calls
+        // Note: this logic is duplicated in _load_or_insert_mutex_for_key_async with some .await calls
         let mut entries = match limit {
             SyncLimit::NoLimit { .. } => {
                 // do nothing
@@ -903,8 +903,8 @@ where
 }
 
 /// Simple wrapper around `MutexGuard<C::MapImpl<K, V>>`.
-/// In release mode, this doesn't do anything else.
-/// In debug mode or tests, it enforces our invariants.
+/// In the unit tests of this crate and with the `slow_assertions` feature, it checks invariant 2 when it gets created
+/// and when it gets dropped. Otherwise, it doesn't do anything else.
 struct EntriesGuard<'a, K, V, C>
 where
     K: Eq + PartialEq + Hash + Clone,

@@ -121,13 +121,14 @@ where
         /// this [AsyncLimit] set, the `on_evict` callback will be called.
         max_entries: NonZeroUsize,
         /// This callback will be called if `max_entries` is exceeded. It will be passed a list of guards for entries
-        /// and it can be used to clean up or flush data from those entries. Afterwards, these entries will be removed
-        /// from the [LockableHashMap](crate::LockableHashMap) or [LockableLruCache](crate::LockableLruCache).
+        /// and it will be expected to delete those entries from the [LockableHashMap](crate::LockableHashMap) or
+        /// [LockableLruCache](crate::LockableLruCache) using [Guard::remove]. The map doesn't delete them, see
+        /// [AsyncLimit::SoftLimit]. This callback can also do any operations you need to clean up or flush data from
+        /// those entries before you delete them.
         ///
         /// It is `async` and can do asynchronous operations in its implementation.
         ///
-        /// It is possible for some of the guards to have `None` values when the entry was removed concurrently by
-        /// another thread while we are trying to evict it.
+        /// Each of the guards is for an entry that has a value, [Guard::value] returns `Some` for all of them.
         on_evict: OnEvictFn,
         // TODO Once Rust has async drop, user code should do this in V::drop and we should remove `on_evict`. But we need to be careful that the entry stays locked while drop is running, so that user code doing a cache writeback can rely that no other thread tries to read it while it's written back.
     },
