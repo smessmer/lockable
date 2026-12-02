@@ -1,3 +1,4 @@
+use std::fmt::{self, Debug};
 use std::hash::Hash;
 
 use super::limit::{AsyncLimit, SyncLimit};
@@ -409,6 +410,17 @@ where
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Not derived: `#[derive(Debug)]` would require `K: Debug`, but the output doesn't show any keys.
+// The output is the same as that of a derived implementation.
+impl<K> Debug for LockPool<K>
+where
+    K: Eq + PartialEq + Hash + Clone,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockPool").field("map", &self.map).finish()
     }
 }
 
