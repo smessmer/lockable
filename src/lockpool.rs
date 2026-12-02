@@ -43,6 +43,17 @@ use super::utils::never::InfallibleUnwrap;
 /// Under the hood, a [LockPool] is a [LockableHashMap] with `()` as a value type, i.e. `LockPool<K>` is just a wrapper
 /// around `LockableHashMap<K, ()>` with a simpler API. If you need more complex functionalities, please look at
 /// [LockableHashMap].
+///
+/// A guard of a [LockPool] only holds the lock for its key. Unlike a guard of a [LockableHashMap], it has no value
+/// that could be read, inserted or removed:
+///
+/// ```compile_fail,E0599
+/// use lockable::LockPool;
+///
+/// let pool = LockPool::new();
+/// let mut guard = pool.blocking_lock(4);
+/// guard.insert(());
+/// ```
 pub struct LockPool<K>
 where
     K: Eq + PartialEq + Hash + Clone,
@@ -416,6 +427,172 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::assert_vec_eq_unordered;
+    use std::time::Duration;
+
+    type PoolGuard<'a> = <LockPool<isize> as Lockable<isize, ()>>::Guard<'a>;
+
+    /// Checks what users of a [LockPool] rely on, given two guards of `pool` for the keys 4 and 5:
+    /// While a guard exists, its key counts as locked and can't be locked again.
+    /// Dropping the guard unlocks the key, and then it doesn't count as locked anymore.
+    fn check_guards_for_4_and_5(
+        pool: &LockPool<isize>,
+        guard4: PoolGuard<'_>,
+        guard5: PoolGuard<'_>,
+    ) {
+        assert_eq!(4, *guard4.key());
+        assert_eq!(5, *guard5.key());
+        assert_eq!(2, pool.num_locked());
+        assert_vec_eq_unordered(vec![4, 5], pool.locked_keys());
+        assert!(pool.try_lock(4).is_none());
+        assert!(pool.try_lock(5).is_none());
+
+        std::mem::drop(guard4);
+        assert_eq!(1, pool.num_locked());
+        assert_eq!(vec![5], pool.locked_keys());
+        assert!(pool.try_lock(5).is_none());
+
+        std::mem::drop(guard5);
+        assert_eq!(0, pool.num_locked());
+        assert_eq!(Vec::<isize>::new(), pool.locked_keys());
+
+        // Both keys can be locked again
+        let guard4 = pool.try_lock(4).expect("Key 4 should be unlocked");
+        let guard5 = pool.try_lock(5).expect("Key 5 should be unlocked");
+        assert_eq!(2, pool.num_locked());
+        std::mem::drop(guard4);
+        std::mem::drop(guard5);
+        assert_eq!(0, pool.num_locked());
+    }
+
+    #[test]
+    fn blocking_lock_locks_until_the_guard_is_dropped() {
+        let pool = LockPool::<isize>::new();
+        assert_eq!(0, pool.num_locked());
+        let guard4 = pool.blocking_lock(4);
+        let guard5 = pool.blocking_lock(5);
+        check_guards_for_4_and_5(&pool, guard4, guard5);
+    }
+
+    #[test]
+    fn try_lock_locks_until_the_guard_is_dropped() {
+        let pool = LockPool::<isize>::new();
+        assert_eq!(0, pool.num_locked());
+        let guard4 = pool.try_lock(4).expect("Key 4 should be unlocked");
+        let guard5 = pool.try_lock(5).expect("Key 5 should be unlocked");
+        check_guards_for_4_and_5(&pool, guard4, guard5);
+    }
+
+    #[tokio::test]
+    async fn async_lock_locks_until_the_guard_is_dropped() {
+        let pool = LockPool::<isize>::new();
+        assert_eq!(0, pool.num_locked());
+        let guard4 = pool.async_lock(4).await;
+        let guard5 = pool.async_lock(5).await;
+        check_guards_for_4_and_5(&pool, guard4, guard5);
+    }
+
+    #[tokio::test]
+    async fn async_lock_waits_until_the_key_is_unlocked() {
+        let pool = LockPool::<isize>::new();
+        let guard = pool.async_lock(4).await;
+
+        let mut waiter = Box::pin(pool.async_lock(4));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(1, pool.num_locked());
+        assert_eq!(vec![4], pool.locked_keys());
+
+        // Unlocking passes the lock on to the waiter
+        std::mem::drop(guard);
+        let guard = tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("async_lock should get the lock once the key is unlocked");
+        assert_eq!(4, *guard.key());
+        assert_eq!(1, pool.num_locked());
+        assert_eq!(vec![4], pool.locked_keys());
+
+        std::mem::drop(guard);
+        assert_eq!(0, pool.num_locked());
+        assert_eq!(Vec::<isize>::new(), pool.locked_keys());
+    }
+
+    #[test]
+    fn guard_debug_output() {
+        let pool = LockPool::<isize>::new();
+        let guard = pool.blocking_lock(4);
+        assert_eq!("Guard(4)", format!("{guard:?}"));
+    }
+
+    #[test]
+    fn guard_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PoolGuard<'static>>();
+    }
+
+    #[test]
+    fn guard_is_covariant_in_its_lifetime() {
+        // A guard can be used where a guard with a shorter lifetime is expected, as with the guards of
+        // the maps, e.g. a `PoolGuard<'static>` of a pool in a `static` together with the guards of a
+        // local pool in one `Vec`. This only compiles if the guard type is covariant in its lifetime.
+        fn shorten<'s, 'l: 's>(guard: PoolGuard<'l>) -> PoolGuard<'s> {
+            guard
+        }
+        let pool = LockPool::<isize>::new();
+        let guard = shorten(pool.blocking_lock(4));
+        assert_eq!(4, *guard.key());
+    }
+
+    #[test]
+    fn async_lock_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let pool = LockPool::<isize>::new();
+        assert_send(&pool.async_lock(4));
+    }
+
+    /// Shows that the checks above catch the bug: a guard of a [LockPool] has `insert` and three
+    /// more functions that insert a value, and an inserted value keeps its key counted as locked
+    /// after the guard is dropped. The fix removes these functions from the guard, so these tests
+    /// don't compile anymore with the fix and the fix deletes them. The `compile_fail` doctest of
+    /// [LockPool] checks from then on that `insert` can't be called.
+    mod inserted_value_keeps_the_key_counted_as_locked {
+        use super::*;
+
+        fn check_after(insert_value: impl FnOnce(&mut PoolGuard<'_>)) {
+            let pool = LockPool::<isize>::new();
+            let mut guard4 = pool.blocking_lock(4);
+            let guard5 = pool.blocking_lock(5);
+            insert_value(&mut guard4);
+            check_guards_for_4_and_5(&pool, guard4, guard5);
+        }
+
+        #[test]
+        fn insert() {
+            check_after(|guard| {
+                guard.insert(());
+            });
+        }
+
+        #[test]
+        fn try_insert() {
+            check_after(|guard| {
+                guard.try_insert(()).unwrap();
+            });
+        }
+
+        #[test]
+        fn value_or_insert() {
+            check_after(|guard| {
+                guard.value_or_insert(());
+            });
+        }
+
+        #[test]
+        fn value_or_insert_with() {
+            check_after(|guard| {
+                guard.value_or_insert_with(|| ());
+            });
+        }
+    }
 
     #[tokio::test]
     async fn dropping_a_pending_async_lock_after_the_key_got_unlocked() {
