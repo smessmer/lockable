@@ -46,7 +46,7 @@ use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
 /// // Lock a third entry but set a limit of 2 entries
 /// // Collect any evicted entries in the `evicted` vector
 /// let evicted = Rc::new(RefCell::new(vec![]));
-/// let guard = lockable_map.async_lock(4, AsyncLimit::SoftLimit {
+/// let guard = lockable_map.async_lock(6, AsyncLimit::SoftLimit {
 ///   max_entries: 2.try_into().unwrap(),
 ///   on_evict: async |entries| {
 ///     let evicted = Rc::clone(&evicted);
@@ -97,6 +97,8 @@ where
     ///
     /// If the locking call would cause the limit to be exceeded, the given `on_evict` callback will be called with
     /// some other entries. Those entries are already locked for you and `on_evict` is expected to delete those entries.
+    /// A locking call for a key that already has an entry doesn't add an entry. It only causes entries to be evicted
+    /// if the limit is already exceeded, and never the entry that it locks.
     /// It is possible that `on_evict` is called multiple times if the limit is still exceeded after the call.
     /// The `on_evict` callback is responsible for deleting those entries, [LockableHashMap](crate::LockableHashMap)
     /// and [LockableLruCache](crate::LockableLruCache) will not delete any entries for you. If `on_evict` doesn't delete
@@ -104,7 +106,7 @@ where
     ///
     /// There is one exception, and this is why this is called a "soft" limit. If a call to a locking function has
     /// a [AsyncLimit::SoftLimit] set but there are no entries in the cache that are currently unlocked and that could
-    /// be passed to an `on_evict` callback, i.e. if the limit is exceeded but at the same time all entries are currently
+    /// be passed to an `on_evict` callback, i.e. if the limit is exceeded but at the same time all other entries are currently
     /// locked, then exceeding the limit will be allowed, `on_evict` will not be called, and the locking function
     /// will successfully lock return. This is to protect against a deadlock that would otherwise be hard to protect
     /// against where multiple threads or tasks lock different keys and want to lock more keys, but the limit would block
@@ -199,7 +201,7 @@ where
 /// // Lock a third entry but set a limit of 2 entries
 /// // Collect any evicted entries in the `evicted` vector
 /// let mut evicted = vec![];
-/// let guard = lockable_map.blocking_lock(4, SyncLimit::SoftLimit {
+/// let guard = lockable_map.blocking_lock(6, SyncLimit::SoftLimit {
 ///   max_entries: 2.try_into().unwrap(),
 ///   on_evict: |entries| {
 ///     for mut entry in entries {
@@ -247,6 +249,8 @@ where
     ///
     /// If the locking call would cause the limit to be exceeded, the given `on_evict` callback will be called with
     /// some other entries. Those entries are already locked for you and `on_evict` is expected to delete those entries.
+    /// A locking call for a key that already has an entry doesn't add an entry. It only causes entries to be evicted
+    /// if the limit is already exceeded, and never the entry that it locks.
     /// It is possible that `on_evict` is called multiple times if the limit is still exceeded after the call.
     /// The `on_evict` callback is responsible for deleting those entries, [LockableHashMap](crate::LockableHashMap)
     /// and [LockableLruCache](crate::LockableLruCache) will not delete any entries for you. If `on_evict` doesn't
@@ -255,7 +259,7 @@ where
     ///
     /// There is one exception, and this is why this is called a "soft" limit. If a call to a locking function has
     /// a [SyncLimit::SoftLimit] set but there are no entries in the cache that are currently unlocked and that could
-    /// be passed to an `on_evict` callback, i.e. if the limit is exceeded but at the same time all entries are currently
+    /// be passed to an `on_evict` callback, i.e. if the limit is exceeded but at the same time all other entries are currently
     /// locked, then exceeding the limit will be allowed, `on_evict` will not be called, and the locking function
     /// will successfully lock return. This is to protect against a deadlock that would otherwise be hard to protect
     /// against where multiple threads or tasks lock different keys and want to lock more keys, but the limit would block

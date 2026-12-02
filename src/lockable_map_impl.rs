@@ -179,26 +179,33 @@ where
                 // free up space for the new entry if necessary
                 loop {
                     let locked = {
-                        let mut entries = this.borrow()._entries();
+                        let entries = this.borrow()._entries();
+                        // We only need space for a new entry if the key doesn't have one yet.
+                        // If it has one, locking it doesn't add anything to the map.
+                        let existing_entry = entries.peek(key);
+                        let num_new_entries = if existing_entry.is_some() { 0 } else { 1 };
                         let num_overlimit_entries =
-                            entries.len().saturating_sub(max_entries.get() - 1);
+                            (entries.len() + num_new_entries).saturating_sub(max_entries.get());
                         if num_overlimit_entries == 0 {
                             // There is enough space, no need to free up space
                             break entries;
                         }
                         // There is not enough space, free up some.
+                        // The entry for `key` itself, if there is one, isn't up for eviction. We're about to lock it.
                         let locked = Self::_lock_up_to_n_first_unlocked_entries(
                             this,
-                            &mut entries,
+                            &entries,
                             num_overlimit_entries,
+                            existing_entry,
                         );
 
                         // If we couldn't lock any entries to free their space up, then
-                        // all cache entries are currently locked. If we just waited
+                        // all cache entries that we could evict are currently locked
+                        // (the entry for `key` itself isn't up for eviction, see above). If we just waited
                         // until we lock one, there would be a potential dead lock
                         // if multiple threads hold locks and try to get more locks.
                         // Let's avoid that deadlock and allow the current locking
-                        // request, even though it goes above the limit.
+                        // request, even though the map is or goes above the limit.
                         // This is why we call [AsyncLimit::SoftLimit] a "soft" limit.
                         if locked.is_empty() {
                             // TODO Test that this works, i.e. that the map still correctly works when it's full and doesn't deadlock (and same for the _load_or_insert_mutex_for_key_sync version)
@@ -269,26 +276,33 @@ where
                 // free up space for the new entry if necessary
                 loop {
                     let locked = {
-                        let mut entries = this.borrow()._entries();
+                        let entries = this.borrow()._entries();
+                        // We only need space for a new entry if the key doesn't have one yet.
+                        // If it has one, locking it doesn't add anything to the map.
+                        let existing_entry = entries.peek(key);
+                        let num_new_entries = if existing_entry.is_some() { 0 } else { 1 };
                         let num_overlimit_entries =
-                            entries.len().saturating_sub(max_entries.get() - 1);
+                            (entries.len() + num_new_entries).saturating_sub(max_entries.get());
                         if num_overlimit_entries == 0 {
                             // There is enough space, no need to free up space
                             break entries;
                         }
                         // There is not enough space, free up some.
+                        // The entry for `key` itself, if there is one, isn't up for eviction. We're about to lock it.
                         let locked = Self::_lock_up_to_n_first_unlocked_entries(
                             this,
-                            &mut entries,
+                            &entries,
                             num_overlimit_entries,
+                            existing_entry,
                         );
 
                         // If we couldn't lock any entries to free their space up, then
-                        // all cache entries are currently locked. If we just waited
+                        // all cache entries that we could evict are currently locked
+                        // (the entry for `key` itself isn't up for eviction, see above). If we just waited
                         // until we lock one, there would be a potential dead lock
                         // if multiple threads hold locks and try to get more locks.
                         // Let's avoid that deadlock and allow the current locking
-                        // request, even though it goes above the limit.
+                        // request, even though the map is or goes above the limit.
                         // This is why we call [AsyncLimit::SoftLimit] a "soft" limit.
                         if locked.is_empty() {
                             break entries;
@@ -713,13 +727,21 @@ where
         entries.iter().map(|(key, _value)| key).cloned().collect()
     }
 
+    /// Locks the first `num_entries` entries, in the iteration order of the map, that are unlocked and have a value.
+    /// It returns fewer if there aren't that many. `except_entry`, if given, is never among them.
     fn _lock_up_to_n_first_unlocked_entries<S: Borrow<Self> + Clone>(
         this: &S,
-        entries: &mut EntriesGuard<'_, K, V, C>,
+        entries: &EntriesGuard<'_, K, V, C>,
         num_entries: usize,
+        except_entry: Option<&Entry<C::WrappedV<V>>>,
     ) -> Vec<Guard<K, V, C, S>> {
         let mut result = Vec::with_capacity(num_entries);
         for (key, mutex) in entries.iter() {
+            // We compare the addresses of the entries and not their keys, so that we don't call into
+            // the key type (i.e. user code) while we hold `entries` and maybe some guards already.
+            if except_entry.is_some_and(|except_entry| std::ptr::eq(except_entry, mutex)) {
+                continue;
+            }
             match PrimaryArc::clone(mutex).try_lock_owned() {
                 Ok(guard) => {
                     if guard.value.is_some() {

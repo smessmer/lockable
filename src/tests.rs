@@ -175,6 +175,10 @@ macro_rules! instantiate_lockable_tests {
             fn lock_waiting_is_ok<'a>(&self, map: &'a S, key: K) -> Self::Guard<'a> {
                 self.lock(map, key)
             }
+            /// Like [Self::lock], but with a limit of `max_entries`. Entries that get evicted because of the limit
+            /// are removed from the map, and their keys are added to `evicted`.
+            /// Returns `None` if the key is locked and this locking method doesn't wait for locks.
+            fn lock_with_limit<'a>(&self, map: &'a S, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>>;
             fn extract(&self, s: S) -> $lockable_type<K, V>;
         }
         #[derive(Clone, Copy)]
@@ -190,6 +194,18 @@ macro_rules! instantiate_lockable_tests {
             }
             fn lock<'a>(&self, map: &'a $lockable_type::<K, V>, key: K) -> Self::Guard<'a> {
                 map.blocking_lock(key, SyncLimit::no_limit()).infallible_unwrap()
+            }
+            fn lock_with_limit<'a>(&self, map: &'a $lockable_type::<K, V>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                Some(map.blocking_lock(key, SyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        Ok::<(), !>(())
+                    },
+                }).infallible_unwrap())
             }
             fn extract(&self, s: $lockable_type<K, V>) -> $lockable_type<K, V> {
                 s
@@ -210,6 +226,18 @@ macro_rules! instantiate_lockable_tests {
             fn lock<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K) -> Self::Guard<'a> {
                 map.blocking_lock_owned(key, SyncLimit::no_limit()).infallible_unwrap()
             }
+            fn lock_with_limit<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                Some(map.blocking_lock_owned(key, SyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        Ok::<(), !>(())
+                    },
+                }).infallible_unwrap())
+            }
             fn extract(&self, s: Arc<$lockable_type<K, V>>) -> $lockable_type<K, V> {
                 Arc::into_inner(s).unwrap()
             }
@@ -227,6 +255,18 @@ macro_rules! instantiate_lockable_tests {
             }
             fn lock<'a>(&self, map: &'a $lockable_type<K, V>, key: K) -> Self::Guard<'a> {
                 map.try_lock(key, SyncLimit::no_limit()).infallible_unwrap().expect("Entry already locked")
+            }
+            fn lock_with_limit<'a>(&self, map: &'a $lockable_type<K, V>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                map.try_lock(key, SyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        Ok::<(), !>(())
+                    },
+                }).infallible_unwrap()
             }
             fn lock_waiting_is_ok<'a>(&self, map: &'a $lockable_type<K, V>, key: K) -> Self::Guard<'a> {
                 let start = Instant::now();
@@ -258,6 +298,18 @@ macro_rules! instantiate_lockable_tests {
             fn lock<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K) -> Self::Guard<'a> {
                 map.try_lock_owned(key, SyncLimit::no_limit()).infallible_unwrap().expect("Entry already locked")
             }
+            fn lock_with_limit<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                map.try_lock_owned(key, SyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        Ok::<(), !>(())
+                    },
+                }).infallible_unwrap()
+            }
             fn lock_waiting_is_ok<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K) -> Self::Guard<'a> {
                 let start = Instant::now();
                 loop {
@@ -287,6 +339,10 @@ macro_rules! instantiate_lockable_tests {
             async fn lock_waiting_is_ok<'a>(&self, map: &'a S, key: K) -> Self::Guard<'a> {
                 self.lock(map, key).await
             }
+            /// Like [Self::lock], but with a limit of `max_entries`. Entries that get evicted because of the limit
+            /// are removed from the map, and their keys are added to `evicted`.
+            /// Returns `None` if the key is locked and this locking method doesn't wait for locks.
+            async fn lock_with_limit<'a>(&self, map: &'a S, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>>;
             fn extract(&self, s: S) -> $lockable_type<K, V>;
         }
         #[derive(Clone, Copy)]
@@ -303,6 +359,18 @@ macro_rules! instantiate_lockable_tests {
             }
             async fn lock<'a>(&self, map: &'a $lockable_type::<K, V>, key: K) -> Self::Guard<'a> {
                 map.try_lock_async(key, AsyncLimit::no_limit()).await.infallible_unwrap().expect("Entry already locked")
+            }
+            async fn lock_with_limit<'a>(&self, map: &'a $lockable_type::<K, V>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                map.try_lock_async(key, AsyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        futures::future::ready(Ok::<(), !>(()))
+                    },
+                }).await.infallible_unwrap()
             }
             async fn lock_waiting_is_ok<'a>(&self, map: &'a $lockable_type::<K, V>, key: K) -> Self::Guard<'a> {
                 let start = Instant::now();
@@ -334,6 +402,18 @@ macro_rules! instantiate_lockable_tests {
             async fn lock<'a>(&self, map: &'a Arc<$lockable_type::<K, V>>, key: K) -> Self::Guard<'a> {
                 map.try_lock_owned_async(key, AsyncLimit::no_limit()).await.infallible_unwrap().expect("Entry already locked")
             }
+            async fn lock_with_limit<'a>(&self, map: &'a Arc<$lockable_type::<K, V>>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                map.try_lock_owned_async(key, AsyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        futures::future::ready(Ok::<(), !>(()))
+                    },
+                }).await.infallible_unwrap()
+            }
             async fn lock_waiting_is_ok<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K) -> Self::Guard<'a> {
                 let start = Instant::now();
                 loop {
@@ -364,6 +444,18 @@ macro_rules! instantiate_lockable_tests {
             async fn lock<'a>(&self, map: &'a $lockable_type::<K, V>, key: K) -> Self::Guard<'a> {
                 map.async_lock(key, AsyncLimit::no_limit()).await.infallible_unwrap()
             }
+            async fn lock_with_limit<'a>(&self, map: &'a $lockable_type::<K, V>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                Some(map.async_lock(key, AsyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        futures::future::ready(Ok::<(), !>(()))
+                    },
+                }).await.infallible_unwrap())
+            }
             fn extract(&self, s: $lockable_type<K, V>) -> $lockable_type<K, V> {
                 s
             }
@@ -382,6 +474,18 @@ macro_rules! instantiate_lockable_tests {
             }
             async fn lock<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K) -> Self::Guard<'a> {
                 map.async_lock_owned(key, AsyncLimit::no_limit()).await.infallible_unwrap()
+            }
+            async fn lock_with_limit<'a>(&self, map: &'a Arc<$lockable_type<K, V>>, key: K, max_entries: usize, evicted: &mut Vec<K>) -> Option<Self::Guard<'a>> {
+                Some(map.async_lock_owned(key, AsyncLimit::SoftLimit {
+                    max_entries: max_entries.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(entry.key().clone());
+                            entry.remove();
+                        }
+                        futures::future::ready(Ok::<(), !>(()))
+                    },
+                }).await.infallible_unwrap())
             }
             fn extract(&self, s: Arc<$lockable_type<K, V>>) -> $lockable_type<K, V> {
                 Arc::into_inner(s).unwrap()
@@ -1871,6 +1975,508 @@ macro_rules! instantiate_lockable_tests {
 
                     std::mem::drop(guard);
                     assert_eq!(String::from("Last Value"), *locking.lock(&pool, 4).await.value().unwrap());
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+        }
+
+        mod limit {
+            // TODO More tests for limits, see the TODO at the top of this file
+
+            use super::*;
+
+            mod key_has_an_entry_and_the_map_is_at_the_limit {
+                // Locking a key that already has an entry doesn't add an entry to the map, so nothing must get evicted for it
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 2, &mut evicted).expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 2, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod key_has_an_entry_and_the_map_is_above_the_limit {
+                // A map can get above its limit, e.g. when all of its entries are locked while a new one gets added.
+                // Locking a key that already has an entry then brings the map back to the limit, but not below it,
+                // and it doesn't evict the entry that is being locked.
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+                    locking.lock(&map, 3).insert(String::from("Value 3"));
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 2, &mut evicted).expect("The key is locked");
+                    assert_eq!(1, evicted.len());
+                    assert_ne!(1, evicted[0]);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+
+                    // Which entry gets evicted depends on the type of the map
+                    let mut expected_entries = vec![
+                        (1, String::from("Value 1")),
+                        (2, String::from("Value 2")),
+                        (3, String::from("Value 3")),
+                    ];
+                    expected_entries.retain(|(key, _value)| *key != evicted[0]);
+                    $crate::tests::assert_vec_eq_unordered(
+                        expected_entries,
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+                    locking.lock(&map, 3).await.insert(String::from("Value 3"));
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 2, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(1, evicted.len());
+                    assert_ne!(1, evicted[0]);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+
+                    // Which entry gets evicted depends on the type of the map
+                    let mut expected_entries = vec![
+                        (1, String::from("Value 1")),
+                        (2, String::from("Value 2")),
+                        (3, String::from("Value 3")),
+                    ];
+                    expected_entries.retain(|(key, _value)| *key != evicted[0]);
+                    $crate::tests::assert_vec_eq_unordered(
+                        expected_entries,
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod key_has_the_only_unlocked_entry_and_the_map_is_above_the_limit {
+                // The entry of the key that is being locked is the only one that could get evicted. It must not be,
+                // whatever the order is in which the map goes through its entries.
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+                    let other_guard = locking.lock(&map, 2);
+                    assert_eq!(2, map.borrow().num_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 1, &mut evicted).expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+                    std::mem::drop(other_guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+                    let other_guard = locking.lock(&map, 2).await;
+                    assert_eq!(2, map.borrow().num_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 1, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+                    std::mem::drop(other_guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod key_has_an_entry_and_the_limit_is_one {
+                // With a limit of one, the only entry that could get evicted is the one that is being locked
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    assert_eq!(1, map.borrow().num_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 1, &mut evicted).expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    assert_eq!(1, map.borrow().num_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let guard = locking.lock_with_limit(&map, 1, 1, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(Some(&String::from("Value 1")), guard.value());
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod key_is_locked_and_the_map_is_at_the_limit {
+                // A try_lock that doesn't get the lock doesn't add an entry to the map either
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+                    let guard = locking.lock(&map, 1);
+
+                    let mut evicted = vec![];
+                    let second_guard = locking.lock_with_limit(&map, 1, 2, &mut evicted);
+                    assert!(second_guard.is_none());
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    std::mem::drop(second_guard);
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+                    let guard = locking.lock(&map, 1).await;
+
+                    let mut evicted = vec![];
+                    let second_guard = locking.lock_with_limit(&map, 1, 2, &mut evicted).await;
+                    assert!(second_guard.is_none());
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    std::mem::drop(second_guard);
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                // Only for the locking functions that don't wait. The others would wait for the key forever.
+
+                #[test]
+                fn try_lock() {
+                    test_sync(TryLock);
+                }
+
+                #[test]
+                fn try_lock_owned() {
+                    test_sync(TryLockOwned);
+                }
+
+                #[tokio::test]
+                async fn try_lock_async() {
+                    test_async(TryLockAsync).await;
+                }
+
+                #[tokio::test]
+                async fn try_lock_owned_async() {
+                    test_async(TryLockOwnedAsync).await;
+                }
+            }
+
+            mod key_is_locked_and_the_map_is_above_the_limit {
+                // A map that is above its limit gets brought back to the limit by every locking call with that limit,
+                // also by a try_lock that doesn't get the lock. But not further than that.
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+                    locking.lock(&map, 3).insert(String::from("Value 3"));
+                    let guard = locking.lock(&map, 1);
+
+                    let mut evicted = vec![];
+                    let second_guard = locking.lock_with_limit(&map, 1, 2, &mut evicted);
+                    assert!(second_guard.is_none());
+                    assert_eq!(1, evicted.len());
+                    assert_ne!(1, evicted[0]);
+                    std::mem::drop(second_guard);
+                    std::mem::drop(guard);
+
+                    // Which entry gets evicted depends on the type of the map
+                    let mut expected_entries = vec![
+                        (1, String::from("Value 1")),
+                        (2, String::from("Value 2")),
+                        (3, String::from("Value 3")),
+                    ];
+                    expected_entries.retain(|(key, _value)| *key != evicted[0]);
+                    $crate::tests::assert_vec_eq_unordered(
+                        expected_entries,
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+                    locking.lock(&map, 3).await.insert(String::from("Value 3"));
+                    let guard = locking.lock(&map, 1).await;
+
+                    let mut evicted = vec![];
+                    let second_guard = locking.lock_with_limit(&map, 1, 2, &mut evicted).await;
+                    assert!(second_guard.is_none());
+                    assert_eq!(1, evicted.len());
+                    assert_ne!(1, evicted[0]);
+                    std::mem::drop(second_guard);
+                    std::mem::drop(guard);
+
+                    // Which entry gets evicted depends on the type of the map
+                    let mut expected_entries = vec![
+                        (1, String::from("Value 1")),
+                        (2, String::from("Value 2")),
+                        (3, String::from("Value 3")),
+                    ];
+                    expected_entries.retain(|(key, _value)| *key != evicted[0]);
+                    $crate::tests::assert_vec_eq_unordered(
+                        expected_entries,
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                // Only for the locking functions that don't wait. The others would wait for the key forever.
+
+                #[test]
+                fn try_lock() {
+                    test_sync(TryLock);
+                }
+
+                #[test]
+                fn try_lock_owned() {
+                    test_sync(TryLockOwned);
+                }
+
+                #[tokio::test]
+                async fn try_lock_async() {
+                    test_async(TryLockAsync).await;
+                }
+
+                #[tokio::test]
+                async fn try_lock_owned_async() {
+                    test_async(TryLockOwnedAsync).await;
+                }
+            }
+
+            mod key_is_new_and_the_map_is_at_the_limit {
+                // These tests pass without the fix too. They are here so that a new key still evicts an entry.
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+
+                    let mut evicted = vec![];
+                    let mut guard = locking.lock_with_limit(&map, 3, 2, &mut evicted).expect("The key is locked");
+                    assert_eq!(1, evicted.len());
+                    assert_eq!(None, guard.value());
+                    guard.insert(String::from("Value 3"));
+                    std::mem::drop(guard);
+
+                    // Which entry gets evicted depends on the type of the map
+                    let mut expected_entries = vec![
+                        (1, String::from("Value 1")),
+                        (2, String::from("Value 2")),
+                        (3, String::from("Value 3")),
+                    ];
+                    expected_entries.retain(|(key, _value)| *key != evicted[0]);
+                    assert_eq!(2, expected_entries.len());
+                    $crate::tests::assert_vec_eq_unordered(
+                        expected_entries,
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+
+                    let mut evicted = vec![];
+                    let mut guard = locking.lock_with_limit(&map, 3, 2, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(1, evicted.len());
+                    assert_eq!(None, guard.value());
+                    guard.insert(String::from("Value 3"));
+                    std::mem::drop(guard);
+
+                    // Which entry gets evicted depends on the type of the map
+                    let mut expected_entries = vec![
+                        (1, String::from("Value 1")),
+                        (2, String::from("Value 2")),
+                        (3, String::from("Value 3")),
+                    ];
+                    expected_entries.retain(|(key, _value)| *key != evicted[0]);
+                    assert_eq!(2, expected_entries.len());
+                    $crate::tests::assert_vec_eq_unordered(
+                        expected_entries,
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod key_is_new_and_the_map_is_below_the_limit {
+                // These tests pass without the fix too
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+
+                    let mut evicted = vec![];
+                    let mut guard = locking.lock_with_limit(&map, 3, 2, &mut evicted).expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(None, guard.value());
+                    guard.insert(String::from("Value 3"));
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (3, String::from("Value 3"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+
+                    let mut evicted = vec![];
+                    let mut guard = locking.lock_with_limit(&map, 3, 2, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(Vec::<isize>::new(), evicted);
+                    assert_eq!(None, guard.value());
+                    guard.insert(String::from("Value 3"));
+                    std::mem::drop(guard);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(1, String::from("Value 1")), (3, String::from("Value 3"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
                 }
 
                 $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
