@@ -1921,4 +1921,26 @@ mod tests {
         let lockable_map: LockableLruCache<i64, String> = Default::default();
         assert_eq!(0, lockable_map.num_entries_or_locked());
     }
+
+    /// The iterators of guards that only [LockableLruCache] has. See the module `send_and_sync` of the test macro
+    /// for the rest of the API.
+    mod lock_entries_unlocked_for_at_least_send_and_sync {
+        use super::*;
+        use crate::tests::{SendButNotSyncKey, assert_send};
+        use std::cell::Cell;
+
+        #[test]
+        fn values_that_are_send_but_not_sync() {
+            let map = Arc::new(LockableLruCache::<i64, Cell<i64>>::new());
+            assert_send(&map.lock_entries_unlocked_for_at_least(Duration::ZERO));
+            assert_send(&map.lock_entries_unlocked_for_at_least_owned(Duration::ZERO));
+        }
+
+        #[test]
+        fn keys_that_are_send_but_not_sync() {
+            let map = Arc::new(LockableLruCache::<SendButNotSyncKey, String>::new());
+            assert_send(&map.lock_entries_unlocked_for_at_least(Duration::ZERO));
+            assert_send(&map.lock_entries_unlocked_for_at_least_owned(Duration::ZERO));
+        }
+    }
 }

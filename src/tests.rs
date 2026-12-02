@@ -66,6 +66,72 @@ pub(crate) fn run_with_timeout<T: Send + 'static>(
     }
 }
 
+/// Only compiles if the type of the argument is [Send].
+pub(crate) fn assert_send<T: Send>(_: &T) {}
+
+/// Only compiles if the type of the argument is [Sync].
+pub(crate) fn assert_sync<T: Sync>(_: &T) {}
+
+/// Only compiles if `$type` does *not* implement `$trait`.
+///
+/// It names a function of a helper trait that has two impls: one for all types, and one for all types
+/// that implement `$trait`. If `$type` implements `$trait`, both impls apply, and the compiler can't
+/// tell which one is meant (error E0283, type annotations needed).
+macro_rules! assert_not_impl {
+    ($type:ty: $trait:path) => {
+        const _: fn() = || {
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            struct Invalid;
+            impl<T: ?Sized + $trait> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$type as AmbiguousIfImpl<_>>::some_item;
+        };
+    };
+}
+pub(crate) use assert_not_impl;
+
+/// A key type that is [Send] but not [Sync], for the tests that check which auto traits the maps need.
+/// [Cell](std::cell::Cell) doesn't implement [Hash], so this implements [Hash], [Eq] and [Clone] by hand.
+pub(crate) struct SendButNotSyncKey(std::cell::Cell<i64>);
+
+impl SendButNotSyncKey {
+    pub(crate) fn new(key: i64) -> Self {
+        Self(std::cell::Cell::new(key))
+    }
+}
+
+impl Clone for SendButNotSyncKey {
+    fn clone(&self) -> Self {
+        Self::new(self.0.get())
+    }
+}
+
+impl PartialEq for SendButNotSyncKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for SendButNotSyncKey {}
+
+impl Hash for SendButNotSyncKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.get().hash(state);
+    }
+}
+
+// The tests that use these types rely on them being `Send` but not `Sync`.
+// For `Cell`, the standard library guarantees that, `SendButNotSyncKey` gets it from its `Cell`.
+const _: fn() = || {
+    fn assert_send_type<T: Send>() {}
+    assert_send_type::<SendButNotSyncKey>();
+    assert_send_type::<std::cell::Cell<i64>>();
+};
+assert_not_impl!(SendButNotSyncKey: Sync);
+assert_not_impl!(std::cell::Cell<i64>: Sync);
+
 pub(crate) trait Guard<K, V> {
     fn key(&self) -> &K;
     fn value(&self) -> Option<&V>;
@@ -4220,6 +4286,134 @@ macro_rules! instantiate_lockable_tests {
             };
 
             assert_is_send(task);
+        }
+
+        /// The map only accesses the keys and values in it while it holds a lock: a std mutex around the whole
+        /// map, and a tokio mutex around each value. So the map, its guards, and the futures and streams of its
+        /// async functions only need `K: Send` and `V: Send` to be shared with or moved to another thread.
+        /// A guard hands out `&K` and `&V`, so it may only be `Sync` if `K` and `V` are.
+        ///
+        /// These tests check that at compile time, with key and value types that are `Send` but not `Sync`
+        /// (`SendButNotSyncKey` and `Cell`). They create the futures of the locking functions and the
+        /// `lock_all_entries` streams, but don't poll them.
+        mod send_and_sync {
+            use super::*;
+            use std::cell::Cell;
+            use std::num::NonZeroUsize;
+            use std::rc::Rc;
+            use $crate::tests::{assert_not_impl, assert_send, assert_sync, SendButNotSyncKey};
+
+            #[test]
+            fn map_of_values_that_are_send_but_not_sync() {
+                let map = $lockable_type::<i64, Cell<i64>>::new();
+                assert_send(&map);
+                assert_sync(&map);
+                let map = Arc::new(map);
+                assert_send(&map);
+                assert_sync(&map);
+            }
+
+            #[test]
+            fn map_of_keys_that_are_send_but_not_sync() {
+                let map = $lockable_type::<SendButNotSyncKey, String>::new();
+                assert_send(&map);
+                assert_sync(&map);
+                let map = Arc::new(map);
+                assert_send(&map);
+                assert_sync(&map);
+            }
+
+            #[test]
+            fn guards_of_values_that_are_send_but_not_sync() {
+                let map = Arc::new($lockable_type::<i64, Cell<i64>>::new());
+                let guard = map.blocking_lock(1, SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+                std::mem::drop(guard);
+                let guard = map.blocking_lock_owned(1, SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+
+                // A guard hands out `&V`
+                assert_not_impl!(<$lockable_type<i64, Cell<i64>> as Lockable<i64, Cell<i64>>>::Guard<'static>: Sync);
+                assert_not_impl!(<$lockable_type<i64, Cell<i64>> as Lockable<i64, Cell<i64>>>::OwnedGuard: Sync);
+            }
+
+            #[test]
+            fn guards_of_keys_that_are_send_but_not_sync() {
+                let map = Arc::new($lockable_type::<SendButNotSyncKey, String>::new());
+                let guard = map.blocking_lock(SendButNotSyncKey::new(1), SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+                std::mem::drop(guard);
+                let guard = map.blocking_lock_owned(SendButNotSyncKey::new(1), SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+
+                // A guard hands out `&K`
+                assert_not_impl!(<$lockable_type<SendButNotSyncKey, String> as Lockable<SendButNotSyncKey, String>>::Guard<'static>: Sync);
+                assert_not_impl!(<$lockable_type<SendButNotSyncKey, String> as Lockable<SendButNotSyncKey, String>>::OwnedGuard: Sync);
+            }
+
+            /// An `on_evict` for [AsyncLimit::SoftLimit] that only drops the guards it gets.
+            async fn drop_guards<G>(guards: Vec<G>) -> Result<(), !> {
+                std::mem::drop(guards);
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn futures_and_streams_of_values_that_are_send_but_not_sync() {
+                let map = $lockable_type::<i64, Cell<i64>>::new();
+                assert_send(&map.async_lock(1, AsyncLimit::no_limit()));
+                assert_send(&map.async_lock(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_async(1, AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_async(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries());
+                assert_send(&map.lock_all_entries().await);
+
+                let map = Arc::new(map);
+                assert_send(&map.async_lock_owned(1, AsyncLimit::no_limit()));
+                assert_send(&map.async_lock_owned(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_owned_async(1, AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_owned_async(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries_owned());
+                assert_send(&map.lock_all_entries_owned().await);
+            }
+
+            #[tokio::test]
+            async fn futures_and_streams_of_keys_that_are_send_but_not_sync() {
+                let key = || SendButNotSyncKey::new(1);
+                let map = $lockable_type::<SendButNotSyncKey, String>::new();
+                assert_send(&map.async_lock(key(), AsyncLimit::no_limit()));
+                assert_send(&map.async_lock(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_async(key(), AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_async(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries());
+                assert_send(&map.lock_all_entries().await);
+
+                let map = Arc::new(map);
+                assert_send(&map.async_lock_owned(key(), AsyncLimit::no_limit()));
+                assert_send(&map.async_lock_owned(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_owned_async(key(), AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_owned_async(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries_owned());
+                assert_send(&map.lock_all_entries_owned().await);
+            }
+
+            // What must not change: With values or keys that aren't `Send`, the map isn't `Send` or `Sync`,
+            // and its guards aren't `Send`.
+
+            #[test]
+            fn map_of_values_that_are_not_send_is_neither_send_nor_sync() {
+                assert_not_impl!($lockable_type<i64, Rc<i64>>: Send);
+                assert_not_impl!($lockable_type<i64, Rc<i64>>: Sync);
+                assert_not_impl!(<$lockable_type<i64, Rc<i64>> as Lockable<i64, Rc<i64>>>::Guard<'static>: Send);
+                assert_not_impl!(<$lockable_type<i64, Rc<i64>> as Lockable<i64, Rc<i64>>>::OwnedGuard: Send);
+            }
+
+            #[test]
+            fn map_of_keys_that_are_not_send_is_neither_send_nor_sync() {
+                assert_not_impl!($lockable_type<Rc<i64>, String>: Send);
+                assert_not_impl!($lockable_type<Rc<i64>, String>: Sync);
+                assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::Guard<'static>: Send);
+                assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::OwnedGuard: Send);
+            }
         }
     }
 }
