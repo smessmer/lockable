@@ -2735,6 +2735,293 @@ macro_rules! instantiate_lockable_tests {
             // TODO Duplicate the lock_all_entries test cases for lock_all_entries_owned (or use some macro to do it)
         }
 
+        mod dropping_a_lock_request {
+            // A future returned by `async_lock` and a stream returned by `lock_all_entries` can be dropped
+            // before they locked what they were going to lock. They must not leave anything behind in the map.
+
+            use super::*;
+
+            mod async_lock {
+                use super::*;
+
+                #[tokio::test]
+                async fn after_the_key_got_unlocked() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // Somebody else starts waiting for the same key
+                    let mut waiter = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+                    // The key gets unlocked without having gotten a value. Its entry has to stay in the map for the waiter.
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    // But the waiter gives up
+                    std::mem::drop(waiter);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                    assert_eq!(0, map.into_entries_unordered().count());
+                }
+
+                #[tokio::test]
+                async fn after_the_key_got_unlocked_with_two_waiters() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut waiter1 = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter1.as_mut()).is_pending());
+                    let mut waiter2 = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter2.as_mut()).is_pending());
+
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    // Both waiters give up, the one that was next in line first
+                    std::mem::drop(waiter1);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    std::mem::drop(waiter2);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+
+                #[tokio::test]
+                async fn while_the_key_is_still_locked() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut waiter = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+                    std::mem::drop(waiter);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(guard);
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+
+                #[tokio::test]
+                async fn for_a_key_that_has_a_value() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let mut guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+                    guard.insert(String::from("Value"));
+
+                    let mut waiter = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+                    std::mem::drop(guard);
+                    std::mem::drop(waiter);
+
+                    // The entry is still there, it isn't locked anymore, and it kept its value
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    let guard = map.try_lock(4, SyncLimit::no_limit()).unwrap().expect("The key is still locked");
+                    assert_eq!(Some(&String::from("Value")), guard.value());
+                }
+
+                #[tokio::test]
+                async fn then_the_next_waiter_gets_the_lock() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut waiter1 = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter1.as_mut()).is_pending());
+                    let mut waiter2 = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter2.as_mut()).is_pending());
+
+                    // The lock goes to the first waiter, who gives up. That passes it on to the second waiter.
+                    std::mem::drop(guard);
+                    std::mem::drop(waiter1);
+                    let std::task::Poll::Ready(guard) = futures::poll!(waiter2.as_mut()) else {
+                        panic!("The second waiter didn't get the lock");
+                    };
+                    let guard = guard.unwrap();
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(guard);
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+            }
+
+            mod async_lock_owned {
+                use super::*;
+
+                #[tokio::test]
+                async fn after_the_key_got_unlocked() {
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    let guard = map.async_lock_owned(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // Somebody else starts waiting for the same key
+                    let mut waiter = Box::pin(map.async_lock_owned(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+                    // The key gets unlocked without having gotten a value. Its entry has to stay in the map for the waiter.
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    // But the waiter gives up
+                    std::mem::drop(waiter);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                    assert_eq!(0, Arc::into_inner(map).unwrap().into_entries_unordered().count());
+                }
+
+                #[tokio::test]
+                async fn while_the_key_is_still_locked() {
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    let guard = map.async_lock_owned(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut waiter = Box::pin(map.async_lock_owned(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+                    std::mem::drop(waiter);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(guard);
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+            }
+
+            mod lock_all_entries {
+                use super::*;
+
+                #[tokio::test]
+                async fn after_an_entry_was_removed() {
+                    let map = $lockable_type::<isize, String>::new();
+                    map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value"));
+
+                    // The stream is going to lock the entry, but not before it gets polled
+                    let stream = map.lock_all_entries().await;
+
+                    // The entry gets removed. It has to stay in the map for the stream.
+                    map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().remove();
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    // But the stream never gets polled
+                    std::mem::drop(stream);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                    assert_eq!(0, map.into_entries_unordered().count());
+                }
+
+                #[tokio::test]
+                async fn after_a_key_without_value_got_unlocked() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let stream = map.lock_all_entries().await;
+
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(stream);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+
+                #[tokio::test]
+                async fn after_it_was_polled_while_the_key_was_locked() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // The stream starts waiting for the key
+                    let mut stream = map.lock_all_entries().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
+
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(stream);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+
+                #[tokio::test]
+                async fn after_it_returned_some_of_the_entries() {
+                    let map = $lockable_type::<isize, String>::new();
+                    map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value 4"));
+                    map.async_lock(5, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value 5"));
+
+                    // The stream returns one of the two entries
+                    let mut stream = map.lock_all_entries().await;
+                    let returned_key = *stream.next().await.unwrap().key();
+                    let other_key = if returned_key == 4 { 5 } else { 4 };
+
+                    // The other entry gets removed. It has to stay in the map for the stream.
+                    map.async_lock(other_key, AsyncLimit::no_limit()).await.unwrap().remove();
+                    $crate::tests::assert_vec_eq_unordered(vec![4, 5], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(stream);
+
+                    assert_eq!(vec![returned_key], map.keys_with_entries_or_locked());
+                    assert_eq!(1, map.num_entries_or_locked());
+                }
+
+                #[tokio::test]
+                async fn while_the_key_is_still_locked() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let stream = map.lock_all_entries().await;
+
+                    std::mem::drop(stream);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(guard);
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+            }
+
+            mod lock_all_entries_owned {
+                use super::*;
+
+                #[tokio::test]
+                async fn after_an_entry_was_removed() {
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value"));
+
+                    // The stream is going to lock the entry, but not before it gets polled
+                    let stream = map.lock_all_entries_owned().await;
+
+                    // The entry gets removed. It has to stay in the map for the stream.
+                    map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().remove();
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    // But the stream never gets polled
+                    std::mem::drop(stream);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                    assert_eq!(0, Arc::into_inner(map).unwrap().into_entries_unordered().count());
+                }
+
+                #[tokio::test]
+                async fn after_a_key_without_value_got_unlocked() {
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    let stream = map.lock_all_entries_owned().await;
+
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    std::mem::drop(stream);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+            }
+        }
+
         #[test]
         fn blocking_lock_owned_guards_can_be_passed_around() {
             let make_guard = || {
