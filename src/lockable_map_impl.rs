@@ -121,6 +121,29 @@ where
         &mut self.config
     }
 
+    /// Gets a reference to the entry that `key` has, the way a locking call does it before it locks the entry,
+    /// and holds on to it until the returned object gets dropped. It doesn't lock the entry.
+    /// Returns `None` if `key` doesn't have an entry.
+    ///
+    /// This is for tests that need an entry that is in the map, isn't locked and doesn't have a value.
+    /// An entry that loses its value stays in the map for as long as somebody has a reference to it.
+    /// Outside of tests, a locking call is in that state between looking an entry up and locking it.
+    #[cfg(test)]
+    pub fn hold_entry_without_locking_it<S: Borrow<Self> + Clone>(
+        this: S,
+        key: &K,
+    ) -> Option<impl Sized> {
+        let mutex = {
+            let entries = this.borrow()._entries();
+            // We don't use [MapLike::get] here because that would count as using the entry.
+            entries
+                .iter()
+                .find(|(entry_key, _)| *entry_key == key)
+                .map(|(_, mutex)| PrimaryArc::clone(mutex))
+        }?;
+        Some(EntryHandle::new(this, key.clone(), mutex))
+    }
+
     #[inline]
     pub fn num_entries_or_locked(&self) -> usize {
         self._entries().len()
