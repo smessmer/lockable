@@ -742,6 +742,17 @@ where
             if except_entry.is_some_and(|except_entry| std::ptr::eq(except_entry, mutex)) {
                 continue;
             }
+            // There can be many locked entries in front of the first one that we can evict, and we hold `entries` while
+            // we go through them. So we skip locked entries without making a [ReplicaArc] for them and trying to lock
+            // them through it, which would cost two atomic increments and two decrements of their reference count.
+            // [PrimaryArc::is_locked] only looks at the state of their lock.
+            // An entry that nobody else has a reference to isn't locked: whoever locks an entry has a reference to it
+            // (a [ReplicaArc] or the [ReplicaOwnedMutexGuard] it turns into), and while we hold `entries`, nobody who
+            // doesn't have one can get one (invariant 2A). For those entries we skip the check, which would lock and
+            // unlock them once more, and lock them right away below.
+            if mutex.num_replicas() > 0 && mutex.is_locked() {
+                continue;
+            }
             match PrimaryArc::clone(mutex).try_lock_owned() {
                 Ok(guard) => {
                     if guard.value.is_some() {
@@ -756,6 +767,10 @@ where
                     }
                 }
                 Err(_replica_arc) => {
+                    // The entry wasn't locked when we checked above, but somebody who has a reference to it, e.g. a lock
+                    // request that looked it up before we locked `entries`, locked it since. We skip it like the
+                    // locked entries above.
+                    //
                     // Invariant 2C:
                     // A failed try_lock means we currently have another lock and we can rely on that one
                     // calling _unlock and potentially deleting an item if it is None. If it is a waiting lock
@@ -1077,5 +1092,98 @@ mod tests {
             dropping_thread_result.is_ok(),
             "The thread dropping lock futures panicked"
         );
+    }
+
+    /// The eviction scan of a locking call with a limit looks at whether an entry is locked before it makes a reference
+    /// to it and locks it. Somebody who already has a reference to the entry, e.g. a lock request that looked the entry
+    /// up before the scan locked `entries`, can lock it between that check and the scan's own attempt to lock it. The
+    /// scan then has to skip the entry like any other locked entry. The test locks the entry at that moment, with a hook
+    /// that only exists in tests.
+    mod entry_that_gets_locked_right_after_the_scan_found_it_unlocked {
+        use super::*;
+        use crate::utils::primary_arc::set_hook_after_is_locked_found_a_mutex_unlocked;
+        use crate::{InfallibleUnwrap, SyncLimit};
+        use std::cell::RefCell;
+        use std::sync::Arc;
+
+        type Map = LockableMapImpl<i64, String, LockableHashMapConfig>;
+        type MapGuard = Guard<i64, String, LockableHashMapConfig, Arc<Map>>;
+
+        /// A map with two entries that have values.
+        /// Returns the map and its two keys in the order in which the eviction scan goes through them.
+        fn map_with_two_entries() -> (Arc<Map>, i64, i64) {
+            let map = Arc::new(Map::new(LockableHashMapConfig));
+            for key in [1, 2] {
+                Map::blocking_lock(Arc::clone(&map), key, SyncLimit::no_limit())
+                    .infallible_unwrap()
+                    .insert(format!("Value {key}"));
+            }
+            let keys = map.keys_with_entries_or_locked();
+            (map, keys[0], keys[1])
+        }
+
+        /// Gets a reference to the entry of `key` the way a lock request does when it looks the entry up.
+        /// The next time [PrimaryArc::is_locked] finds an entry unlocked on this thread, the entry of `key` gets
+        /// locked through that reference.
+        ///
+        /// Returns the place where the guard for that lock goes. It is leaked, so that a test that fails with a
+        /// poisoned map doesn't drop the guard while it unwinds, which would panic again and abort the test run.
+        fn lock_entry_right_after_the_scan_found_it_unlocked(
+            map: &Arc<Map>,
+            key: i64,
+        ) -> &'static RefCell<Option<MapGuard>> {
+            let mutex = PrimaryArc::clone(map._entries().peek(&key).unwrap());
+            let handle = EntryHandle::new(Arc::clone(map), key, mutex);
+            let guard: &'static RefCell<Option<MapGuard>> = Box::leak(Box::new(RefCell::new(None)));
+            set_hook_after_is_locked_found_a_mutex_unlocked(move || match handle.try_lock() {
+                Ok(locked) => *guard.borrow_mut() = Some(locked),
+                Err(handle) => {
+                    // Dropping the handle would lock `entries`, which the scan holds
+                    std::mem::forget(handle);
+                    panic!("Nobody else has the entry locked, locking it can't fail");
+                }
+            });
+            guard
+        }
+
+        #[test]
+        fn locking_call_with_a_limit() {
+            let (map, first_key, second_key) = map_with_two_entries();
+            let guard_of_first_entry =
+                lock_entry_right_after_the_scan_found_it_unlocked(&map, first_key);
+
+            // The map is at its limit of two entries, so locking a third key has to evict one. The scan finds the
+            // first entry unlocked, but it gets locked before the scan can lock it.
+            let mut evicted = vec![];
+            let guard_3 = Map::try_lock(
+                Arc::clone(&map),
+                3,
+                SyncLimit::SoftLimit {
+                    max_entries: 2.try_into().unwrap(),
+                    on_evict: |entries| {
+                        for mut entry in entries {
+                            evicted.push(*entry.key());
+                            entry.remove();
+                        }
+                        Ok::<(), !>(())
+                    },
+                },
+            )
+            .infallible_unwrap()
+            .expect("Nobody else has key 3 locked");
+            let guard_of_first_entry = guard_of_first_entry
+                .borrow_mut()
+                .take()
+                .expect("The hook didn't run");
+            assert_eq!(vec![second_key], evicted);
+            assert_eq!(
+                Some(&format!("Value {first_key}")),
+                guard_of_first_entry.value()
+            );
+            std::mem::drop(guard_of_first_entry);
+            std::mem::drop(guard_3);
+
+            assert_eq!(vec![first_key], map.keys_with_entries_or_locked());
+        }
     }
 }

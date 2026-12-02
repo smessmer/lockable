@@ -37,9 +37,46 @@ impl<T> PrimaryArc<T> {
     }
 }
 
+impl<T> PrimaryArc<Mutex<T>> {
+    /// Tells whether the mutex is locked at the moment, without making a [ReplicaArc] for it.
+    ///
+    /// It tries to lock the mutex through a plain reference, which doesn't need a clone of the [Arc]. If the mutex is
+    /// locked, that is a single atomic load. If it isn't locked, this locks it and unlocks it again, and others can
+    /// notice that: a `try_lock` of the mutex in that moment fails, and a task that started to wait for the mutex in
+    /// that moment gets it when this unlocks it. That task's waker runs in this call, so under `entries` if the caller
+    /// holds it.
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        let is_locked = self.inner.try_lock().is_err();
+        #[cfg(test)]
+        if !is_locked {
+            run_hook_after_is_locked_found_a_mutex_unlocked();
+        }
+        is_locked
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static NUM_REPLICAS_MADE_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOOK_AFTER_IS_LOCKED_FOUND_A_MUTEX_UNLOCKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next time [PrimaryArc::is_locked] finds a mutex unlocked on the current thread, it calls `hook` right before it
+/// returns. Tests use this to lock the mutex between that check and what the caller does next, which is where another
+/// thread could lock it.
+#[cfg(test)]
+pub fn set_hook_after_is_locked_found_a_mutex_unlocked(hook: impl FnOnce() + 'static) {
+    HOOK_AFTER_IS_LOCKED_FOUND_A_MUTEX_UNLOCKED
+        .with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_hook_after_is_locked_found_a_mutex_unlocked() {
+    let hook = HOOK_AFTER_IS_LOCKED_FOUND_A_MUTEX_UNLOCKED.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// The number of [ReplicaArc]s that [PrimaryArc::clone] has made on the current thread so far.
