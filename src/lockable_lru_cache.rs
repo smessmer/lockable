@@ -1892,6 +1892,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lock_entries_unlocked_for_at_least_owned_doesnt_borrow_the_arc() {
+        // The returned iterator has a reference to the map of its own, so it can be moved to another thread
+        let map = Arc::new(LockableLruCache::<i64, String>::new());
+        map.blocking_lock(1, SyncLimit::no_limit())
+            .unwrap()
+            .insert(String::from("Value 1"));
+
+        let guards = map.lock_entries_unlocked_for_at_least_owned(Duration::ZERO);
+        let thread =
+            std::thread::spawn(move || guards.map(|guard| *guard.key()).collect::<Vec<_>>());
+        assert_eq!(vec![1], thread.join().unwrap());
+    }
+
     #[tokio::test]
     async fn lock_all_entries_doesnt_change_the_lru_order() {
         use futures::stream::StreamExt;
