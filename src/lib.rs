@@ -1,6 +1,6 @@
 //! The [lockable](https://crates.io/crates/lockable) library offers thread-safe
 //! HashMap (see [LockableHashMap](crate::lockable_hash_map::LockableHashMap)),
-//! LruCache (see [LockableLruCache](crate::lockable_lru_cache::LockableLruCache))
+//! LruCache (see [LockableLruCache])
 //! and LockPool (see [LockPool](crate::lockpool::LockPool)) types. In all of these
 //! data types, individual keys can be locked/unlocked, even if there is no entry
 //! for this key in the map or cache.
@@ -11,11 +11,7 @@
 //! ## LRU cache example
 //! This example builds a simple LRU cache and locks some entries.
 //! ```
-#![cfg_attr(
-    not(feature = "lru"),
-    doc = "```
-```ignore"
-)]
+//! # #[cfg(feature = "lru")] {
 //! use lockable::{AsyncLimit, LockableLruCache};
 //!
 //! let lockable_cache = LockableLruCache::<i64, String>::new();
@@ -41,6 +37,7 @@
 //! let guard2 = lockable_cache.async_lock(5, AsyncLimit::no_limit())
 //!     .await?;
 //! # Ok::<(), !>(())}).unwrap();
+//! # }
 //! ```
 //!
 //! ## Lockpool example
@@ -106,12 +103,19 @@
 //! Be careful and apply common deadlock prevention strategies, e.g. always lock keys in the same order.
 //!
 //! ## Crate Features
-//! - `lru`: Enables the [LockableLruCache](crate::lockable_lru_cache::LockableLruCache)
+//! - `lru`: Enables the [LockableLruCache]
 //!   type which adds a dependency on the [lru](https://crates.io/crates/lru) crate.
 //! - `slow_assertions`: Enables slow assertions. Don't use this in production code. It is *very* slow.
 //!   This is useful to assert invariants and search for bugs within the `lockable` crate.
 //!   It is not helpful in finding bugs in user code. If you do enable this and encounter an
 //!   assertion failing, please report it in a GitHub issue.
+//!
+// If a link label is defined twice, the first definition counts. So without the `lru` feature,
+// `LockableLruCache` links to the list of crate features above. The second definition must not be
+// in a `cfg_attr`, because gen_readme.sh (cargo-rdme) ignores `cfg_attr`: it reads only `//!`
+// lines and `#![doc = "..."]` attributes with a literal value.
+#![cfg_attr(not(feature = "lru"), doc = "[LockableLruCache]: crate#crate-features")]
+//! [LockableLruCache]: crate::lockable_lru_cache::LockableLruCache
 
 // TODO Figure out which functions actually should or shouldn't be #[inline]
 
@@ -131,6 +135,10 @@ mod utils;
 mod tests;
 
 mod lockable_hash_map;
+// Without the `lru` feature, LockableLruCache doesn't exist and intra-doc links to it can't be
+// resolved. The docs of items that exist in both cases write such a link with the path as the
+// label, `[text][crate::LockableLruCache]`, and include doc_links_without_lru.md without the
+// feature. Its definitions point these labels to the list of crate features instead.
 #[cfg(feature = "lru")]
 mod lockable_lru_cache;
 mod lockpool;
