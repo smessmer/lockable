@@ -12,6 +12,7 @@ Version 0.3.0
 * Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
 * Fix a panic in LockableLruCache::lock_entries_unlocked_for_at_least for durations that can't be subtracted from the current time, e.g. Duration::MAX (https://github.com/smessmer/lockable/pull/16)
 * Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
+* Fix documentation and comments that didn't match the code, e.g. on when blocking_lock panics in async code, and that the on_evict of an AsyncLimit::SoftLimit has to remove the entries itself (https://github.com/smessmer/lockable/pull/27)
 
 
 Version 0.2.0
