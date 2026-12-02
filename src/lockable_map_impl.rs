@@ -556,30 +556,35 @@ where
     ///
     /// The stream only locks an entry when it returns it, unless it has to wait for the entry. And it doesn't make
     /// the task yield between entries that it can lock right away.
+    ///
+    /// The stream goes through the keys that are in the map when this function is called, and for each key it takes
+    /// the entry that the key has when the stream gets to it. It doesn't keep entries in the map until then.
     pub async fn lock_all_entries<S: Borrow<Self> + Clone>(
         this: S,
     ) -> impl Stream<Item = Guard<K, V, C, S>> {
-        let entries = this.borrow()._entries();
-        // Concurrency: PrimaryArc::clone must happen before we go async, while we still have the lock on `entries`,
-        //              so that invariant 2A is fulfilled (a [ReplicaArc] must only be created while `entries` is locked).
-        let mutexes: Vec<_> = entries
-            .iter()
-            .map(|(key, mutex)| (key.clone(), PrimaryArc::clone(mutex)))
-            .collect();
-        // Drop to ensure that the stream doesn't accidentally capture a lock on `entries`,
-        // so that other threads can keep locking/unlocking while the stream is being processed.
-        std::mem::drop(entries);
+        // The stream only remembers the keys that are in the map now. It doesn't create [ReplicaArc]s for their entries
+        // until it gets to them. If it had a [ReplicaArc] for each entry from the start, an entry that loses its value
+        // before the stream gets to it would have to stay in the map without a value until then (invariant 2), and
+        // it would still count as an entry, e.g. towards a limit.
+        let keys = this.borrow().keys_with_entries_or_locked();
 
-        mutexes
-            .into_iter()
-            .map(|(key, mutex)| {
-                // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
-                // That takes care of it if the stream gets dropped before it locked this entry.
-                // We can only do this now that `entries` is unlocked. If we did it above and creating the
-                // handle for a later entry panicked, e.g. in `key.clone()`, the handles created so far
-                // would get dropped and would try to lock `entries` again.
-                let mut handle = EntryHandle::new(this.clone(), key, mutex);
+        keys.into_iter()
+            .map(|key| {
+                let this = this.clone();
                 async move {
+                    // The stream gets to this key now. Look up the entry that the key has at this moment.
+                    // If it doesn't have one anymore, there is nothing to return for this key.
+                    let mutex = {
+                        let entries = this.borrow()._entries();
+                        // Concurrency: [PrimaryArc::clone] happens while we have the lock on `entries`, see invariant 2A.
+                        // And we look the entry up with [MapLike::peek], which leaves the order of an LRU cache
+                        // as it is. A stream going through all entries isn't a use of those entries.
+                        entries.peek(&key).map(PrimaryArc::clone)
+                    }?;
+                    // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                    // That takes care of it if the stream gets dropped while it waits for this entry.
+                    let mut handle = EntryHandle::new(this, key, mutex);
+
                     // If nobody else has the entry locked, lock it right away instead of going through tokio's lock future.
                     // tokio's lock future makes the task yield when the task has used up its cooperative budget, and
                     // since tokio 1.54 it has already locked the mutex when it does that. [FuturesUnordered] would then

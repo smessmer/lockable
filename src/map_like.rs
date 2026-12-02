@@ -26,6 +26,9 @@ where
 
     fn get(&mut self, key: &K) -> Option<&V>;
 
+    /// Like [Self::get], but this doesn't count as using the entry.
+    fn peek(&self, key: &K) -> Option<&V>;
+
     fn remove(&mut self, key: &K) -> Option<V>;
 
     fn iter(&self) -> Self::ItemIter<'_>;
