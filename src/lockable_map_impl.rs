@@ -446,7 +446,21 @@ where
             .iter()
             .filter_map(
                 |(key, mutex)| match PrimaryArc::clone(mutex).try_lock_owned() {
-                    Ok(guard) => Some(Self::_make_guard(this.clone(), key.clone(), guard)),
+                    Ok(guard) => {
+                        if guard.value.is_some() {
+                            Some(Self::_make_guard(this.clone(), key.clone(), guard))
+                        } else {
+                            // This entry is unlocked but doesn't have a value. Invariant 2 allows that if somebody else has a [ReplicaArc]
+                            // for it, e.g. because they looked it up and are about to lock it. Such an entry semantically doesn't exist
+                            // in the map, so we skip it.
+                            // We must not put it into a [Guard] for that. Dropping a [Guard] locks `entries`, which we're holding.
+                            // Just dropping the [ReplicaOwnedMutexGuard] here without calling [Self::_delete_if_unlocked_and_nobody_waiting_for_lock]
+                            // is fine despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
+                            // Note that we did lock the entry for a moment. If somebody else calls `try_lock` for this key right now, they can
+                            // see it as locked.
+                            None
+                        }
+                    }
                     Err(_) => {
                         // Just dropping the [ReplicaArc] here without calling [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] is fine
                         // despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
