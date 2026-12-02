@@ -1033,9 +1033,12 @@ where
     ) -> impl Iterator<Item = Guard<K, V, LockableLruCacheConfig<Time>, S>> {
         let cutoff = now - duration;
         LockableMapImpl::lock_all_unlocked(this, &move |entry| {
-            let entry = entry.value_raw().expect("There must be a value, otherwise it cannot exist in the map as an 'unlocked' entry");
+            let entry = entry.value_raw().expect(
+                "There must be a value because lock_all_unlocked skips entries that don't have one",
+            );
             entry.last_unlocked <= cutoff
-        }).into_iter()
+        })
+        .into_iter()
     }
 
     #[cfg(test)]
