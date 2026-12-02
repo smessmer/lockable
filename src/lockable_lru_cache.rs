@@ -1892,6 +1892,124 @@ mod tests {
         );
     }
 
+    mod try_lock_while_another_thread_calls_lock_entries_unlocked_for_at_least {
+        // `lock_entries_unlocked_for_at_least` locks some entries for a moment to look at them, while it holds the
+        // map-wide lock: the first unlocked entry that isn't old enough, where it stops, and entries without value,
+        // which it skips. Nobody holds such an entry, so a `try_lock` for its key must still get the lock.
+        //
+        // A race test, see `try_lock_while_another_thread_scans`. It runs in `run_with_timeout`
+        // because a mistake in the code that runs under the map-wide lock can deadlock.
+
+        use super::*;
+        use crate::InfallibleUnwrap;
+
+        // The mocked clock doesn't advance, so no entry is ever old enough
+        type Map = LockableLruCache<i64, String, MockTime>;
+
+        fn scan(map: &Map) {
+            let returned = map
+                .lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                .count();
+            assert_eq!(0, returned);
+        }
+
+        fn try_lock(map: &Map) -> bool {
+            map.try_lock(1, SyncLimit::no_limit())
+                .infallible_unwrap()
+                .is_some()
+        }
+
+        fn try_lock_async(map: &Map) -> bool {
+            futures::executor::block_on(map.try_lock_async(1, AsyncLimit::no_limit()))
+                .infallible_unwrap()
+                .is_some()
+        }
+
+        fn race_on_the_entry_it_stops_at(
+            try_lock_key_1: fn(&Map) -> bool,
+        ) -> crate::tests::TryLockRace {
+            crate::tests::run_with_timeout(Duration::from_secs(60), move || {
+                let map = Map::new();
+                map.blocking_lock(1, SyncLimit::no_limit())
+                    .infallible_unwrap()
+                    .insert(String::from("Value 1"));
+
+                // Key 1 has a value and nobody holds it. It isn't old enough, so the scan stops at it.
+                assert_eq!(
+                    Some(&String::from("Value 1")),
+                    map.try_lock(1, SyncLimit::no_limit())
+                        .infallible_unwrap()
+                        .expect("Key 1 is locked")
+                        .value()
+                );
+                scan(&map);
+
+                let race = crate::tests::try_lock_while_another_thread_scans(
+                    || try_lock_key_1(&map),
+                    || scan(&map),
+                );
+
+                assert_eq!(vec![1], map.keys_with_entries_or_locked());
+                race
+            })
+        }
+
+        fn race_on_an_entry_without_value(
+            try_lock_key_1: fn(&Map) -> bool,
+        ) -> crate::tests::TryLockRace {
+            crate::tests::run_with_timeout(Duration::from_secs(60), move || {
+                let map = Arc::new(Map::new());
+                let guard = map
+                    .blocking_lock(1, SyncLimit::no_limit())
+                    .infallible_unwrap();
+                let reference_to_entry_1 =
+                    LockableMapImpl::hold_entry_without_locking_it(Arc::clone(&map), &1).unwrap();
+                std::mem::drop(guard);
+
+                // Key 1 has an entry without value, and nobody holds it
+                assert_eq!(vec![1], map.keys_with_entries_or_locked());
+                assert_eq!(
+                    None,
+                    map.try_lock(1, SyncLimit::no_limit())
+                        .infallible_unwrap()
+                        .expect("Key 1 is locked")
+                        .value()
+                );
+                scan(&map);
+
+                let race = crate::tests::try_lock_while_another_thread_scans(
+                    || try_lock_key_1(&map),
+                    || scan(&map),
+                );
+
+                // Without the reference, the entry without value gets removed
+                std::mem::drop(reference_to_entry_1);
+                assert_eq!(Vec::<i64>::new(), map.keys_with_entries_or_locked());
+                race
+            })
+        }
+
+        #[test]
+        fn try_lock_on_the_entry_it_stops_at() {
+            race_on_the_entry_it_stops_at(try_lock).assert_every_call_got_the_lock();
+        }
+
+        #[test]
+        fn try_lock_async_on_the_entry_it_stops_at() {
+            race_on_the_entry_it_stops_at(try_lock_async).assert_every_call_got_the_lock();
+        }
+
+        #[test]
+        fn try_lock_on_an_entry_without_value() {
+            race_on_an_entry_without_value(try_lock).assert_every_call_got_the_lock();
+        }
+
+        #[test]
+        fn try_lock_async_on_an_entry_without_value() {
+            race_on_an_entry_without_value(try_lock_async).assert_every_call_got_the_lock();
+        }
+    }
+
     #[tokio::test]
     async fn lock_all_entries_doesnt_change_the_lru_order() {
         use futures::stream::StreamExt;

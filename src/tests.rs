@@ -44,8 +44,6 @@ pub(crate) async fn wait_for_async(mut func: impl FnMut() -> bool, timeout: Dura
 /// If the scenario doesn't finish within `timeout`, this panics and leaves the thread behind.
 /// A test for code that could deadlock should run that code in here, so that a deadlock makes
 /// the test fail instead of blocking the whole test run.
-// So far, only tests for the LRU cache need this
-#[cfg(feature = "lru")]
 pub(crate) fn run_with_timeout<T: Send + 'static>(
     timeout: Duration,
     scenario: impl FnOnce() -> T + Send + 'static,
@@ -64,6 +62,97 @@ pub(crate) fn run_with_timeout<T: Send + 'static>(
             panic!("The scenario panicked")
         }
     }
+}
+
+/// What [try_lock_while_another_thread_scans] saw.
+#[derive(Debug)]
+pub(crate) struct TryLockRace {
+    /// How often `try_lock` was called
+    pub num_calls: u64,
+    /// Whether the last call didn't get the lock. The race stops at the first such call.
+    pub last_call_failed: bool,
+    /// How often the other thread scanned in that time
+    pub num_scans: u64,
+}
+
+impl TryLockRace {
+    #[track_caller]
+    pub fn assert_every_call_got_the_lock(&self) {
+        // The race only shows something if the other thread scanned in the meantime
+        assert!(
+            self.num_scans > 0,
+            "The other thread didn't scan while try_lock was called"
+        );
+        assert!(
+            !self.last_call_failed,
+            "Call number {} didn't get the lock, although nobody else holds the key. The other thread scanned {} times until then.",
+            self.num_calls, self.num_scans,
+        );
+    }
+}
+
+/// Calls `try_lock` over and over on this thread while another thread calls `scan` over and over.
+/// `try_lock` returns whether it got the lock.
+///
+/// Both threads start at the same time. This stops at the first call of `try_lock` that doesn't get
+/// the lock, or after two seconds, and the other thread scans until then.
+///
+/// This is for race tests. Whether a call of `try_lock` and a scan meet at the wrong moment depends
+/// on timing, so a test for that doesn't necessarily fail in every run in which the bug is there.
+pub(crate) fn try_lock_while_another_thread_scans(
+    mut try_lock: impl FnMut() -> bool,
+    scan: impl Fn() + Sync,
+) -> TryLockRace {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const DURATION: Duration = Duration::from_secs(2);
+
+    // Tells the other thread to stop when it gets dropped, also when `try_lock` panics.
+    // The other thread has one too, so that this thread stops when `scan` panics.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let scanning_thread = scope.spawn(|| {
+            let _stop_on_drop = StopOnDrop(&stop);
+            start.wait();
+            let mut num_scans = 0;
+            while !stop.load(Ordering::Relaxed) {
+                scan();
+                num_scans += 1;
+            }
+            num_scans
+        });
+
+        let stop_on_drop = StopOnDrop(&stop);
+        start.wait();
+        let start_time = Instant::now();
+        let mut num_calls = 0;
+        let mut last_call_failed = false;
+        while !stop.load(Ordering::Relaxed) && start_time.elapsed() < DURATION {
+            num_calls += 1;
+            if !try_lock() {
+                last_call_failed = true;
+                break;
+            }
+        }
+        std::mem::drop(stop_on_drop);
+
+        let num_scans = scanning_thread
+            .join()
+            .expect("The scanning thread panicked");
+        TryLockRace {
+            num_calls,
+            last_call_failed,
+            num_scans,
+        }
+    })
 }
 
 pub(crate) trait Guard<K, V> {
@@ -1000,6 +1089,77 @@ macro_rules! instantiate_lockable_tests {
                 }
 
                 assert_eq!(0, pool.num_entries_or_locked());
+            }
+        }
+
+        mod try_lock_while_another_thread_looks_for_entries_to_evict {
+            // A locking call with a limit, on a map that is at its limit, goes through the entries to find some to
+            // evict. It locks entries without value for a moment to look at them, while it holds the map-wide lock,
+            // and skips them. Nobody holds such an entry, so a `try_lock` for its key must still get the lock.
+            //
+            // An entry is in the map, isn't locked, and has no value for as long as somebody has a reference to it
+            // but hasn't locked it. A locking call is in that state between looking the entry up and locking it.
+            // The tests get there with `LockableMapImpl::hold_entry_without_locking_it`.
+            //
+            // A race test, see `try_lock_while_another_thread_scans`. It runs in `run_with_timeout`
+            // because a mistake in the code that runs under the map-wide lock can deadlock.
+
+            use super::*;
+
+            type Map = $lockable_type<isize, String>;
+
+            fn race(try_lock_key_1: fn(&Map) -> bool) -> $crate::tests::TryLockRace {
+                $crate::tests::run_with_timeout(Duration::from_secs(60), move || {
+                    let map = Arc::new(Map::new());
+                    let guard = map.blocking_lock(1, SyncLimit::no_limit()).infallible_unwrap();
+                    let reference_to_entry_1 = $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(Arc::clone(&map), &1)
+                        .unwrap();
+                    std::mem::drop(guard);
+
+                    // Key 1 has an entry without value, and nobody holds it
+                    assert_eq!(vec![1], map.keys_with_entries_or_locked());
+                    assert_eq!(None, map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap().expect("Key 1 is locked").value());
+
+                    // The map is at its limit of one entry, so locking key 2 with that limit looks for an entry to
+                    // evict. It doesn't find one, because entry 1 has no value, and goes above the limit.
+                    let lock_key_2_with_a_limit = || {
+                        let guard = map.try_lock(2, SyncLimit::SoftLimit {
+                            max_entries: 1.try_into().unwrap(),
+                            on_evict: |_entries| -> Result<(), !> {
+                                panic!("There is no entry with a value that could be evicted")
+                            },
+                        }).infallible_unwrap();
+                        assert!(guard.is_some(), "Nobody else locks key 2");
+                    };
+                    lock_key_2_with_a_limit();
+                    assert_eq!(vec![1], map.keys_with_entries_or_locked());
+
+                    let race = $crate::tests::try_lock_while_another_thread_scans(
+                        || try_lock_key_1(&map),
+                        lock_key_2_with_a_limit,
+                    );
+
+                    // Without the reference, the entry without value gets removed
+                    std::mem::drop(reference_to_entry_1);
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    race
+                })
+            }
+
+            #[test]
+            fn try_lock() {
+                race(|map| map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap().is_some())
+                    .assert_every_call_got_the_lock();
+            }
+
+            #[test]
+            fn try_lock_async() {
+                race(|map| {
+                    futures::executor::block_on(map.try_lock_async(1, AsyncLimit::no_limit()))
+                        .infallible_unwrap()
+                        .is_some()
+                })
+                .assert_every_call_got_the_lock();
             }
         }
 
