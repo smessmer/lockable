@@ -663,6 +663,16 @@ where
 
     /// Consumes the hash map and returns an iterator over all of its entries.
     ///
+    /// Panics
+    /// -----
+    /// - The returned iterator panics when it gets to an entry whose [Guard] was leaked, e.g. with [std::mem::forget].
+    ///   A leaked guard never unlocks its entry, so the entry can't be returned. This also happens if the key of the guard has no value.
+    ///   A guard is also leaked if a future that holds it is leaked. For example, with an [AsyncLimit::SoftLimit], a future returned by
+    ///   [LockableHashMap::async_lock] or [LockableHashMap::try_lock_async] can evict other entries: it passes their guards to `on_evict`
+    ///   and waits for the future that `on_evict` returns. If it is leaked while that future still holds the guards, they are leaked with it.
+    /// - It also panics when it gets to an entry that a future returned by [LockableHashMap::async_lock] or a stream returned by
+    ///   [LockableHashMap::lock_all_entries] was waiting to lock when that future or stream was leaked.
+    ///
     /// Examples
     /// -----
     /// ```
