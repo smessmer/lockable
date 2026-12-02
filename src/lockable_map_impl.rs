@@ -77,7 +77,7 @@ where
     //          Exception: Once a lock request has a [ReplicaOwnedMutexGuard] for the entry, it can drop its [ReplicaArc] without locking `entries`. The guard is what goes through (2C) then.
     //      (2C) means that it isn't necessarily the [ReplicaArc] created in (2B) that will clean up the `None` entry, since there could still be other [ReplicaArc]s, but the last [ReplicaArc] will clean it up.
     //      For a [ReplicaArc] that is waiting to lock its entry, [EntryHandle] is the object that fulfills (2C) in its [Drop]. Once the entry is locked, the [EntryHandle] turns into a [Guard].
-    //  TODO Can [Self::try_lock] and the actual [Guard] use [EntryHandle] too, instead of doing the cleanup for 2C themselves? Then 2C would be enforced in one place.
+    //  TODO Can the actual [Guard] use [EntryHandle] too, instead of doing the cleanup for 2C itself? Then 2C would be enforced in one place.
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
 
     config: C,
@@ -155,19 +155,25 @@ where
             .expect("The global mutex protecting the LockableCache is poisoned. This shouldn't happen since there shouldn't be any user code running while this lock is held so no thread should ever panic with it"))
     }
 
-    // WARNING: Call site must be very careful to always fulfill invariant 2C with the returned [ReplicaArc].
-    async fn _load_or_insert_mutex_for_key_async<S, E, F, OnEvictFn>(
-        this: &S,
+    /// Locks `entries` for a locking call for `key`.
+    ///
+    /// With [AsyncLimit::SoftLimit], it first makes room for an entry for `key`, if `key` doesn't have one yet.
+    /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
+    async fn _lock_entries_for_key_async<'s, S, E, F, OnEvictFn>(
+        this: &'s S,
         key: &K,
         limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
-    ) -> Result<LoadOrInsertMutexResult<C::WrappedV<V>>, E>
+    ) -> Result<EntriesGuard<'s, K, V, C>, E>
     where
+        K: 's,
+        V: 's,
+        C: 's,
         S: Borrow<Self> + Clone,
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        // Note: this logic is duplicated in _load_or_insert_mutex_for_key_sync without the .await calls
-        let mut entries = match limit {
+        // Note: this logic is duplicated in _lock_entries_for_key_sync without the .await calls
+        let entries = match limit {
             AsyncLimit::NoLimit { .. } => {
                 // do nothing
                 this.borrow()._entries()
@@ -208,7 +214,7 @@ where
                         // request, even though the map is or goes above the limit.
                         // This is why we call [AsyncLimit::SoftLimit] a "soft" limit.
                         if locked.is_empty() {
-                            // TODO Test that this works, i.e. that the map still correctly works when it's full and doesn't deadlock (and same for the _load_or_insert_mutex_for_key_sync version)
+                            // TODO Test that this works, i.e. that the map still correctly works when it's full and doesn't deadlock (and same for the _lock_entries_for_key_sync version)
                             break entries;
                         }
 
@@ -234,37 +240,27 @@ where
                 }
             }
         };
-        let result = match entries.get_or_insert_none(key) {
-            GetOrInsertNoneResult::Existing(mutex) => LoadOrInsertMutexResult::Existing {
-                // The call site needs to make sure it fulfills invariant 2C when dropping this [ReplicaArc].
-                mutex: PrimaryArc::clone(mutex),
-            },
-            GetOrInsertNoneResult::Inserted(mutex) => {
-                // If we just inserted the new entry, it'll have a `None` value. To fulfill invariant 2B, we need to put it in a [ReplicaOwnedMutexGuard].
-                // The call site needs to make sure it fulfills invariant 2C when dropping that [ReplicaOwnedMutexGuard].
-                let Ok(guard) = PrimaryArc::clone(mutex).try_lock_owned() else {
-                    panic!(
-                        "We're the only one who has seen this mutex so far. Locking can't fail."
-                    );
-                };
-                LoadOrInsertMutexResult::Inserted { guard }
-            }
-        };
-        Ok(result)
+        Ok(entries)
     }
 
-    // WARNING: Call site must be very careful to always fulfill invariant 2C with the returned [ReplicaArc].
-    fn _load_or_insert_mutex_for_key_sync<S, E, OnEvictFn>(
-        this: &S,
+    /// Locks `entries` for a locking call for `key`.
+    ///
+    /// With [SyncLimit::SoftLimit], it first makes room for an entry for `key`, if `key` doesn't have one yet.
+    /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
+    fn _lock_entries_for_key_sync<'s, S, E, OnEvictFn>(
+        this: &'s S,
         key: &K,
         limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
-    ) -> Result<LoadOrInsertMutexResult<C::WrappedV<V>>, E>
+    ) -> Result<EntriesGuard<'s, K, V, C>, E>
     where
+        K: 's,
+        V: 's,
+        C: 's,
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
-        // Note: this logic is duplicated in _load_or_insert_mutex_for_key_sync with some .await calls
-        let mut entries = match limit {
+        // Note: this logic is duplicated in _lock_entries_for_key_async with some .await calls
+        let entries = match limit {
             SyncLimit::NoLimit { .. } => {
                 // do nothing
                 this.borrow()._entries()
@@ -330,7 +326,17 @@ where
                 }
             }
         };
-        let result = match entries.get_or_insert_none(key) {
+        Ok(entries)
+    }
+
+    /// Gets a reference to the entry of `key`, under the lock on `entries` that the caller holds.
+    /// If `key` doesn't have an entry, this inserts one without value and locks it.
+    // WARNING: Call site must be very careful to always fulfill invariant 2C with the returned [ReplicaArc].
+    fn _load_or_insert_mutex_for_key(
+        entries: &mut EntriesGuard<'_, K, V, C>,
+        key: &K,
+    ) -> LoadOrInsertMutexResult<C::WrappedV<V>> {
+        match entries.get_or_insert_none(key) {
             GetOrInsertNoneResult::Existing(mutex) => LoadOrInsertMutexResult::Existing {
                 // The call site needs to make sure it fulfills invariant 2C when dropping this [ReplicaArc].
                 mutex: PrimaryArc::clone(mutex),
@@ -345,8 +351,34 @@ where
                 };
                 LoadOrInsertMutexResult::Inserted { guard }
             }
-        };
-        Ok(result)
+        }
+    }
+
+    /// Locks the entry of `key` if nobody holds it, under the lock on `entries` that the caller holds.
+    /// If `key` doesn't have an entry, this inserts one without value and locks it.
+    /// Returns `None` if somebody holds the entry.
+    ///
+    /// The scans ([Self::lock_all_unlocked] and [Self::_lock_up_to_n_first_unlocked_entries]) lock some entries for a moment
+    /// to look at them, while they hold `entries`. Because this tries to lock the entry while it holds `entries` too, it can't
+    /// see such a lock, so it only returns `None` if somebody really holds the entry. If it unlocked `entries` between looking
+    /// the entry up and trying to lock it, a scan could lock the entry in between.
+    fn _try_lock_mutex_for_key(
+        entries: &mut EntriesGuard<'_, K, V, C>,
+        key: &K,
+    ) -> Option<ReplicaOwnedMutexGuard<EntryValue<C::WrappedV<V>>>> {
+        match Self::_load_or_insert_mutex_for_key(entries, key) {
+            LoadOrInsertMutexResult::Existing { mutex } => match mutex.try_lock_owned() {
+                Ok(guard) => Some(guard),
+                Err(mutex) => {
+                    // Somebody else holds the entry.
+                    // Just dropping the [ReplicaArc] here without calling [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock]
+                    // is fine despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
+                    std::mem::drop(mutex);
+                    None
+                }
+            },
+            LoadOrInsertMutexResult::Inserted { guard } => Some(guard),
+        }
     }
 
     fn _make_guard<S: Borrow<Self>>(
@@ -367,7 +399,10 @@ where
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
-        let mutex = Self::_load_or_insert_mutex_for_key_sync(&this, &key, limit)?;
+        let mutex = {
+            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
+            Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+        };
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
 
         match mutex {
@@ -397,7 +432,10 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let mutex = Self::_load_or_insert_mutex_for_key_async(&this, &key, limit).await?;
+        let mutex = {
+            let mut entries = Self::_lock_entries_for_key_async(&this, &key, limit).await?;
+            Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+        };
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
 
         match mutex {
@@ -426,32 +464,14 @@ where
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
-        let mutex = Self::_load_or_insert_mutex_for_key_sync(&this, &key, limit)?;
-        // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
-        // The following tries to lock the mutex.
-
-        match mutex {
-            LoadOrInsertMutexResult::Existing { mutex } => match mutex.try_lock_owned() {
-                Ok(guard) => {
-                    // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
-                    Ok(Some(Self::_make_guard(this, key, guard)))
-                }
-                Err(replica_arc) => {
-                    // To fulfill invariant 2C, we need to call [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] here.
-                    let mut entries = this.borrow()._entries();
-                    Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
-                        &mut entries,
-                        &key,
-                        replica_arc,
-                    );
-                    Ok(None)
-                }
-            },
-            LoadOrInsertMutexResult::Inserted { guard } => {
-                // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
-                Ok(Some(Self::_make_guard(this, key, guard)))
-            }
-        }
+        let guard = {
+            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
+            Self::_try_lock_mutex_for_key(&mut entries, &key)
+        };
+        // Now the global mutex is unlocked again so other threads can access the cache.
+        // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
+        // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
+        Ok(guard.map(|guard| Self::_make_guard(this, key, guard)))
     }
 
     #[inline]
@@ -465,33 +485,14 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let mutex = Self::_load_or_insert_mutex_for_key_async(&this, &key, limit).await?;
-        // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
-        // The following tries to lock the mutex.
-
-        match mutex {
-            LoadOrInsertMutexResult::Existing { mutex } => match mutex.try_lock_owned() {
-                Ok(guard) => {
-                    // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
-                    Ok(Some(Self::_make_guard(this, key, guard)))
-                }
-                Err(replica_arc) => {
-                    // TODO Deduplicate this code with the try_lock method
-                    // To fulfill invariant 2C, we need to call [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] here.
-                    let mut entries = this.borrow()._entries();
-                    Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
-                        &mut entries,
-                        &key,
-                        replica_arc,
-                    );
-                    Ok(None)
-                }
-            },
-            LoadOrInsertMutexResult::Inserted { guard } => {
-                // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
-                Ok(Some(Self::_make_guard(this, key, guard)))
-            }
-        }
+        let guard = {
+            let mut entries = Self::_lock_entries_for_key_async(&this, &key, limit).await?;
+            Self::_try_lock_mutex_for_key(&mut entries, &key)
+        };
+        // Now the global mutex is unlocked again so other threads can access the cache.
+        // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
+        // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
+        Ok(guard.map(|guard| Self::_make_guard(this, key, guard)))
     }
 
     /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
@@ -522,8 +523,9 @@ where
                         // which we're holding, and it counts as the user having unlocked the entry.
                         // Just dropping the [ReplicaOwnedMutexGuard] here without calling [Self::_delete_if_unlocked_and_nobody_waiting_for_lock]
                         // is fine despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
-                        // Note that we did lock the entry for a moment. If somebody else calls `try_lock` for this key right now, they can
-                        // see it as locked.
+                        // Note that we did lock the entry for a moment. [Self::try_lock] and [Self::try_lock_async] can't see that, because
+                        // they try to lock an entry while they hold `entries` too. A lock request that looked the entry up before and locks
+                        // it without holding `entries`, e.g. [Self::async_lock], can find it locked and then waits for that moment.
                         break;
                     }
                     None => {
