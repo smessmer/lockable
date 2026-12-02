@@ -2732,6 +2732,220 @@ macro_rules! instantiate_lockable_tests {
 
                 $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
             }
+
+            mod stream_only_locks_what_it_returns {
+                // The stream must not lock an entry before it returns it, unless it had to wait for that entry.
+                // Otherwise entries are locked for as long as the consumer takes for the entries before them, and
+                // if the consumer stops in the middle and keeps the stream, they stay locked.
+                //
+                // A tokio task has a budget of operations per poll. When it has used up that budget, tokio's mutex
+                // returns `Pending` to make the task yield, and since tokio 1.54 it has locked the mutex at that point.
+
+                use super::*;
+
+                async fn new_map_with_entries(num_entries: isize) -> $lockable_type<isize, String> {
+                    let map = $lockable_type::<isize, String>::new();
+                    for key in 0..num_entries {
+                        map.async_lock(key, AsyncLimit::no_limit()).await.unwrap().insert(format!("Value {key}"));
+                    }
+                    map
+                }
+
+                /// The keys in `0..num_entries` that are locked at the moment, not counting `except`
+                fn locked_keys(map: &$lockable_type<isize, String>, num_entries: isize, except: Option<isize>) -> Vec<isize> {
+                    (0..num_entries)
+                        .filter(|key| Some(*key) != except)
+                        .filter(|key| map.try_lock(*key, SyncLimit::no_limit()).unwrap().is_none())
+                        .collect()
+                }
+
+                /// The number of operations that tokio lets the current task do in one poll before it makes the task yield.
+                /// When this returns, the task has a new budget.
+                async fn budget_of_this_task() -> isize {
+                    // Start with a new budget
+                    tokio::task::yield_now().await;
+                    let mut budget = 0;
+                    while tokio::task::coop::has_budget_remaining() {
+                        tokio::task::coop::consume_budget().await;
+                        budget += 1;
+                        assert!(budget < 100_000, "Test setup failed: The task doesn't seem to have a budget");
+                    }
+                    // And leave with a new budget
+                    tokio::task::yield_now().await;
+                    assert!(tokio::task::coop::has_budget_remaining(), "Test setup failed: The task didn't get a new budget");
+                    budget
+                }
+
+                /// Uses up the budget that tokio gave the current task for this poll
+                async fn use_up_the_budget_of_this_task() {
+                    for _ in 0..100_000 {
+                        if !tokio::task::coop::has_budget_remaining() {
+                            break;
+                        }
+                        tokio::task::coop::consume_budget().await;
+                    }
+                    assert!(!tokio::task::coop::has_budget_remaining(), "Test setup failed: The task still has budget");
+                }
+
+                #[tokio::test]
+                async fn while_it_gets_consumed() {
+                    // More entries than the budget of a task
+                    const NUM_ENTRIES: isize = 150;
+                    let budget = budget_of_this_task().await;
+                    assert!(budget + 10 <= NUM_ENTRIES, "Test setup failed: This test needs more entries than the budget of a task, which is {budget}");
+                    let map = new_map_with_entries(NUM_ENTRIES).await;
+
+                    let mut stream = map.lock_all_entries().await;
+                    let mut num_returned = 0;
+                    while let Some(guard) = stream.next().await {
+                        num_returned += 1;
+                        // We only look around the point where the task runs out of budget and after it. Looking is expensive.
+                        if num_returned + 10 >= budget {
+                            assert_eq!(
+                                Vec::<isize>::new(),
+                                locked_keys(&map, NUM_ENTRIES, Some(*guard.key())),
+                                "The stream has returned {num_returned} entries so far, but it has locked other entries too",
+                            );
+                        }
+                    }
+                    assert_eq!(NUM_ENTRIES, num_returned);
+                }
+
+                #[tokio::test]
+                async fn while_it_gets_consumed_owned() {
+                    // More entries than the budget of a task
+                    const NUM_ENTRIES: isize = 150;
+                    let budget = budget_of_this_task().await;
+                    assert!(budget + 10 <= NUM_ENTRIES, "Test setup failed: This test needs more entries than the budget of a task, which is {budget}");
+                    let map = Arc::new(new_map_with_entries(NUM_ENTRIES).await);
+
+                    let mut stream = map.lock_all_entries_owned().await;
+                    let mut num_returned = 0;
+                    while let Some(guard) = stream.next().await {
+                        num_returned += 1;
+                        // We only look around the point where the task runs out of budget and after it. Looking is expensive.
+                        if num_returned + 10 >= budget {
+                            assert_eq!(
+                                Vec::<isize>::new(),
+                                locked_keys(&map, NUM_ENTRIES, Some(*guard.key())),
+                                "The stream has returned {num_returned} entries so far, but it has locked other entries too",
+                            );
+                        }
+                    }
+                    assert_eq!(NUM_ENTRIES, num_returned);
+                }
+
+                #[tokio::test]
+                async fn when_the_task_has_used_up_its_budget() {
+                    const NUM_ENTRIES: isize = 10;
+                    let map = new_map_with_entries(NUM_ENTRIES).await;
+                    let mut stream = map.lock_all_entries().await;
+
+                    use_up_the_budget_of_this_task().await;
+
+                    // Whether the stream returns an entry now or makes the task yield first, it must not lock more than it returns
+                    let returned = futures::poll!(stream.next());
+                    let returned_key = match &returned {
+                        std::task::Poll::Ready(Some(guard)) => Some(*guard.key()),
+                        std::task::Poll::Ready(None) => panic!("The stream ended without returning any entries"),
+                        std::task::Poll::Pending => None,
+                    };
+                    assert_eq!(
+                        Vec::<isize>::new(),
+                        locked_keys(&map, NUM_ENTRIES, returned_key),
+                        "The stream has locked entries that it hasn't returned",
+                    );
+                    std::mem::drop(returned);
+
+                    // And it still returns all entries
+                    let mut num_returned = if returned_key.is_some() { 1 } else { 0 };
+                    while let Some(_guard) = stream.next().await {
+                        num_returned += 1;
+                    }
+                    assert_eq!(NUM_ENTRIES, num_returned);
+                }
+
+                #[tokio::test]
+                async fn when_the_consumer_stops_in_the_middle() {
+                    // More entries than the budget of a task
+                    const NUM_ENTRIES: isize = 150;
+                    const NUM_ENTRIES_BEFORE_STOPPING: usize = 140;
+                    let budget = budget_of_this_task().await;
+                    assert!(budget + 10 <= NUM_ENTRIES_BEFORE_STOPPING as isize, "Test setup failed: This test needs more entries than the budget of a task, which is {budget}");
+                    let map = new_map_with_entries(NUM_ENTRIES).await;
+
+                    let mut stream = map.lock_all_entries().await;
+                    let mut returned_keys = vec![];
+                    while returned_keys.len() < NUM_ENTRIES_BEFORE_STOPPING {
+                        returned_keys.push(*stream.next().await.unwrap().key());
+                    }
+
+                    // The consumer keeps the stream but doesn't hold any entry. Everybody else must be able to lock all entries now.
+                    assert_eq!(
+                        Vec::<isize>::new(),
+                        locked_keys(&map, NUM_ENTRIES, None),
+                        "The stream has locked entries that it hasn't returned",
+                    );
+
+                    // The stream returns the remaining entries when the consumer continues
+                    while let Some(guard) = stream.next().await {
+                        returned_keys.push(*guard.key());
+                    }
+                    $crate::tests::assert_vec_eq_unordered((0..NUM_ENTRIES).collect::<Vec<isize>>(), returned_keys);
+                }
+
+                #[tokio::test]
+                async fn entries_it_has_to_wait_for_are_still_returned() {
+                    // This test passes without the fix too. It is here so that the stream keeps waiting for entries that are locked.
+                    const NUM_ENTRIES: isize = 150;
+                    let map = new_map_with_entries(NUM_ENTRIES).await;
+                    let guard_7 = map.async_lock(7, AsyncLimit::no_limit()).await.unwrap();
+                    let guard_140 = map.async_lock(140, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut stream = map.lock_all_entries().await;
+                    let mut returned_keys = vec![];
+                    while returned_keys.len() < 148 {
+                        returned_keys.push(*stream.next().await.unwrap().key());
+                    }
+                    // The stream now waits for the two entries that are locked
+                    assert!(futures::poll!(stream.next()).is_pending());
+                    assert_eq!(vec![7, 140], locked_keys(&map, NUM_ENTRIES, None));
+
+                    std::mem::drop(guard_140);
+                    returned_keys.push(*stream.next().await.unwrap().key());
+                    std::mem::drop(guard_7);
+                    returned_keys.push(*stream.next().await.unwrap().key());
+                    assert!(stream.next().await.is_none());
+
+                    assert_eq!(vec![140, 7], returned_keys[148..].to_vec());
+                    $crate::tests::assert_vec_eq_unordered((0..NUM_ENTRIES).collect::<Vec<isize>>(), returned_keys);
+                }
+
+                #[tokio::test]
+                async fn entry_it_had_to_wait_for_is_still_returned_when_the_task_has_used_up_its_budget() {
+                    // This test passes without the fix too. An entry that the stream had to wait for still goes
+                    // through tokio's mutex, and so through the budget of the task.
+                    const NUM_ENTRIES: isize = 10;
+                    let map = new_map_with_entries(NUM_ENTRIES).await;
+                    let guard_7 = map.async_lock(7, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut stream = map.lock_all_entries().await;
+                    let mut returned_keys = vec![];
+                    while returned_keys.len() < 9 {
+                        returned_keys.push(*stream.next().await.unwrap().key());
+                    }
+                    assert!(futures::poll!(stream.next()).is_pending());
+
+                    std::mem::drop(guard_7);
+                    use_up_the_budget_of_this_task().await;
+
+                    returned_keys.push(*stream.next().await.unwrap().key());
+                    assert!(stream.next().await.is_none());
+                    assert_eq!(7, returned_keys[9]);
+                    $crate::tests::assert_vec_eq_unordered((0..NUM_ENTRIES).collect::<Vec<isize>>(), returned_keys);
+                }
+            }
+
             // TODO Duplicate the lock_all_entries test cases for lock_all_entries_owned (or use some macro to do it)
         }
 

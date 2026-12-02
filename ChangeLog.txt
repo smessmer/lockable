@@ -5,6 +5,8 @@ Version 0.3.0
 * Internal code modernizations, use never type
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
 * Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
+* Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
+* lock_all_entries streams don't make the task yield anymore between entries that aren't locked (https://github.com/smessmer/lockable/pull/14)
 
 
 Version 0.2.0
