@@ -1,7 +1,16 @@
 [intralinks]
-# cargo-rdme pins its own nightly toolchain for resolving intralinks, but that one is older than
-# our MSRV (see `rust-version` in Cargo.toml) and refuses to build this crate. So we pin a newer one.
-# It has to be a nightly whose rustdoc JSON format is still understood by cargo-rdme. When updating
-# cargo-rdme, try removing this override (once its own pin is >= our MSRV) or bump the date.
-# gen_readme.sh reads this value and installs the toolchain.
+# cargo-rdme resolves intralinks with rustdoc's JSON output, which needs a nightly toolchain.
+# cargo-rdme pins its own nightly for that, but the one that cargo-rdme 2.2.3 pins
+# (nightly-2026-08-05, rustc 1.99) is older than our MSRV (see `rust-version` in Cargo.toml) and
+# refuses to build this crate. So we pin a newer one here. gen_readme.sh reads this value and
+# installs the toolchain.
+#
+# cargo-rdme only accepts the version of rustdoc's JSON format that it was built for (2.2.3:
+# format version 61, which this nightly writes), and newer nightlies can write a newer one. So
+# change this nightly and the cargo-rdme version together. The cargo-rdme version is pinned in
+# .github/workflows/ci.yml (job sync_readme) and in .devcontainer/install_rust_utils.sh. Install
+# that version locally (`cargo install cargo-rdme --version <version> --locked`), then run
+# ./gen_readme.sh: it fails if the two don't fit together, and a new cargo-rdme version may change
+# README.md. Once the nightly that cargo-rdme pins itself is not older than our MSRV, remove this
+# setting instead; gen_readme.sh then installs that nightly.
 rustdoc-toolchain = "nightly-2026-11-23"
