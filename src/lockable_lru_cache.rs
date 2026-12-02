@@ -1049,7 +1049,12 @@ where
         now: Instant,
         duration: Duration,
     ) -> impl Iterator<Item = Guard<K, V, LockableLruCacheConfig<Time>, S>> {
-        let cutoff = now - duration;
+        // An [Instant] can't go back from `now` by an arbitrary duration. How far it can go depends on the platform,
+        // and `now - duration` panics if it can't, for example for [Duration::MAX]. The cutoff would then be earlier
+        // than any [Instant] that an entry can carry, so no entry was unlocked for that long.
+        let Some(cutoff) = now.checked_sub(duration) else {
+            return Vec::new().into_iter();
+        };
         LockableMapImpl::lock_all_unlocked(this, &move |entry: &CacheEntry<V>| {
             entry.last_unlocked <= cutoff
         })
@@ -1838,6 +1843,33 @@ mod tests {
                     .map(|guard| *guard.key())
                     .collect();
                 assert_eq!(Vec::<i64>::new(), old_enough);
+            }
+
+            #[tokio::test]
+            async fn duration_longer_than_the_clock_can_go_back() {
+                // No clock can go back from now by `Duration::MAX`, so `now - duration` can't be computed.
+                // No entry can have been unlocked for that long, and the call has to return nothing.
+                let map = $create_map;
+                for key in [1, 2] {
+                    map.async_lock(key, AsyncLimit::no_limit())
+                        .await
+                        .unwrap()
+                        .insert(format!("Value {key}"));
+                }
+                map.time_provider().advance_time(Duration::from_secs(1));
+
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::MAX)
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(Vec::<i64>::new(), old_enough);
+
+                // And that call left the entries as they were
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                crate::tests::assert_vec_eq_unordered(vec![1, 2], old_enough);
             }
         };
     }
