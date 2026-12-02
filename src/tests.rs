@@ -2946,6 +2946,286 @@ macro_rules! instantiate_lockable_tests {
                 }
             }
 
+            mod stream_doesnt_keep_entries_in_the_map {
+                // While a stream is alive, an entry that loses its value before the stream got to it must be gone
+                // from the map, like it would be without the stream. If the stream kept it in the map, it would
+                // still count as an entry: for `num_entries_or_locked`, for `keys_with_entries_or_locked`, and for
+                // a locking call with a limit, which would see a map that doesn't get smaller when it evicts
+                // something and would go on evicting.
+
+                use super::*;
+
+                async fn new_map_with_entries(num_entries: isize) -> $lockable_type<isize, String> {
+                    let map = $lockable_type::<isize, String>::new();
+                    for key in 0..num_entries {
+                        map.async_lock(key, AsyncLimit::no_limit()).await.unwrap().insert(format!("Value {key}"));
+                    }
+                    map
+                }
+
+                async fn remove_entry(map: &$lockable_type<isize, String>, key: isize) {
+                    let mut guard = map.async_lock(key, AsyncLimit::no_limit()).await.unwrap();
+                    assert!(guard.remove().is_some(), "Test setup failed: Key {key} had no value");
+                }
+
+                mod when_an_entry_gets_removed {
+                    use super::*;
+
+                    #[tokio::test]
+                    async fn it_isnt_counted_anymore() {
+                        let map = new_map_with_entries(3).await;
+                        let _stream = map.lock_all_entries().await;
+
+                        remove_entry(&map, 1).await;
+
+                        assert_eq!(2, map.num_entries_or_locked(), "The entry that was removed still counts");
+                        $crate::tests::assert_vec_eq_unordered(vec![0, 2], map.keys_with_entries_or_locked());
+                    }
+
+                    #[tokio::test]
+                    async fn it_isnt_counted_anymore_owned() {
+                        let map = Arc::new(new_map_with_entries(3).await);
+                        let _stream = map.lock_all_entries_owned().await;
+
+                        remove_entry(&map, 1).await;
+
+                        assert_eq!(2, map.num_entries_or_locked(), "The entry that was removed still counts");
+                        $crate::tests::assert_vec_eq_unordered(vec![0, 2], map.keys_with_entries_or_locked());
+                    }
+
+                    #[tokio::test]
+                    async fn it_isnt_counted_anymore_after_the_stream_returned_other_entries() {
+                        let map = new_map_with_entries(4).await;
+                        let mut stream = map.lock_all_entries().await;
+                        let returned_key = *stream.next().await.unwrap().key();
+                        // Any key that the stream hasn't returned yet
+                        let key_to_remove = (0..4).find(|key| *key != returned_key).unwrap();
+
+                        remove_entry(&map, key_to_remove).await;
+
+                        assert_eq!(3, map.num_entries_or_locked(), "The entry that was removed still counts");
+                        let expected_keys: Vec<isize> = (0..4).filter(|key| *key != key_to_remove).collect();
+                        $crate::tests::assert_vec_eq_unordered(expected_keys, map.keys_with_entries_or_locked());
+                    }
+
+                    #[tokio::test]
+                    async fn a_stream_that_gets_created_afterwards_doesnt_get_its_key() {
+                        // A stream returns the entries of the keys that are in the map when it gets created.
+                        // The key of the removed entry isn't in the map anymore then, also if an older stream is still alive.
+                        let map = new_map_with_entries(3).await;
+                        let _older_stream = map.lock_all_entries().await;
+
+                        remove_entry(&map, 1).await;
+                        let mut stream = map.lock_all_entries().await;
+                        // The key gets an entry again, but that is after the stream got created.
+                        map.async_lock(1, AsyncLimit::no_limit()).await.unwrap().insert(String::from("New value"));
+
+                        let mut returned_keys = vec![];
+                        while let Some(guard) = stream.next().await {
+                            returned_keys.push(*guard.key());
+                        }
+                        $crate::tests::assert_vec_eq_unordered(vec![0, 2], returned_keys);
+                    }
+
+                    #[tokio::test]
+                    async fn the_stream_doesnt_return_it() {
+                        // This test passes without the fix too. It is here so that it stays that way.
+                        let map = new_map_with_entries(3).await;
+                        let mut stream = map.lock_all_entries().await;
+
+                        remove_entry(&map, 1).await;
+
+                        let mut returned_keys = vec![];
+                        while let Some(guard) = stream.next().await {
+                            returned_keys.push(*guard.key());
+                        }
+                        $crate::tests::assert_vec_eq_unordered(vec![0, 2], returned_keys);
+                    }
+
+                    #[tokio::test]
+                    async fn the_stream_returns_the_new_entry_if_the_key_gets_one() {
+                        // This test passes without the fix too. It is here so that it stays that way: The stream returns
+                        // what a key has when the stream gets to it.
+                        let map = new_map_with_entries(3).await;
+                        let mut stream = map.lock_all_entries().await;
+
+                        remove_entry(&map, 1).await;
+                        map.async_lock(1, AsyncLimit::no_limit()).await.unwrap().insert(String::from("New value"));
+
+                        let mut returned = vec![];
+                        while let Some(guard) = stream.next().await {
+                            returned.push((*guard.key(), guard.value().unwrap().clone()));
+                        }
+                        $crate::tests::assert_vec_eq_unordered(
+                            vec![(0, String::from("Value 0")), (1, String::from("New value")), (2, String::from("Value 2"))],
+                            returned,
+                        );
+                    }
+                }
+
+                mod when_a_locking_call_with_a_limit_has_to_evict {
+                    // Five entries, a limit of five, and a new key gets locked: one entry has to go, not more.
+
+                    use super::*;
+                    use std::cell::RefCell;
+
+                    const NUM_ENTRIES: isize = 5;
+
+                    #[tokio::test]
+                    async fn async_lock_evicts_one_entry() {
+                        let map = new_map_with_entries(NUM_ENTRIES).await;
+                        let _stream = map.lock_all_entries().await;
+
+                        let evicted_keys = RefCell::new(vec![]);
+                        let guard = map.async_lock(
+                            NUM_ENTRIES,
+                            AsyncLimit::SoftLimit {
+                                max_entries: (NUM_ENTRIES as usize).try_into().unwrap(),
+                                on_evict: async |entries| {
+                                    for mut entry in entries {
+                                        evicted_keys.borrow_mut().push(*entry.key());
+                                        entry.remove();
+                                    }
+                                    Ok::<(), !>(())
+                                },
+                            },
+                        ).await.infallible_unwrap();
+
+                        assert_eq!(1, evicted_keys.borrow().len(), "Evicted the entries of the keys {:?}", evicted_keys.borrow());
+                        assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
+                        std::mem::drop(guard);
+                    }
+
+                    #[tokio::test]
+                    async fn async_lock_evicts_one_entry_owned() {
+                        let map = Arc::new(new_map_with_entries(NUM_ENTRIES).await);
+                        let _stream = map.lock_all_entries_owned().await;
+
+                        let evicted_keys = RefCell::new(vec![]);
+                        let guard = map.async_lock_owned(
+                            NUM_ENTRIES,
+                            AsyncLimit::SoftLimit {
+                                max_entries: (NUM_ENTRIES as usize).try_into().unwrap(),
+                                on_evict: async |entries| {
+                                    for mut entry in entries {
+                                        evicted_keys.borrow_mut().push(*entry.key());
+                                        entry.remove();
+                                    }
+                                    Ok::<(), !>(())
+                                },
+                            },
+                        ).await.infallible_unwrap();
+
+                        assert_eq!(1, evicted_keys.borrow().len(), "Evicted the entries of the keys {:?}", evicted_keys.borrow());
+                        assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
+                        std::mem::drop(guard);
+                    }
+
+                    #[tokio::test]
+                    async fn try_lock_evicts_one_entry() {
+                        let map = new_map_with_entries(NUM_ENTRIES).await;
+                        let _stream = map.lock_all_entries().await;
+
+                        let mut evicted_keys = vec![];
+                        let guard = map.try_lock(
+                            NUM_ENTRIES,
+                            SyncLimit::SoftLimit {
+                                max_entries: (NUM_ENTRIES as usize).try_into().unwrap(),
+                                on_evict: |entries| {
+                                    for mut entry in entries {
+                                        evicted_keys.push(*entry.key());
+                                        entry.remove();
+                                    }
+                                    Ok::<(), !>(())
+                                },
+                            },
+                        ).infallible_unwrap().unwrap();
+
+                        assert_eq!(1, evicted_keys.len(), "Evicted the entries of the keys {:?}", evicted_keys);
+                        assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
+                        std::mem::drop(guard);
+                    }
+
+                    #[test]
+                    fn blocking_lock_evicts_one_entry() {
+                        let map = futures::executor::block_on(new_map_with_entries(NUM_ENTRIES));
+                        let _stream = futures::executor::block_on(map.lock_all_entries());
+
+                        let mut evicted_keys = vec![];
+                        let guard = map.blocking_lock(
+                            NUM_ENTRIES,
+                            SyncLimit::SoftLimit {
+                                max_entries: (NUM_ENTRIES as usize).try_into().unwrap(),
+                                on_evict: |entries| {
+                                    for mut entry in entries {
+                                        evicted_keys.push(*entry.key());
+                                        entry.remove();
+                                    }
+                                    Ok::<(), !>(())
+                                },
+                            },
+                        ).infallible_unwrap();
+
+                        assert_eq!(1, evicted_keys.len(), "Evicted the entries of the keys {:?}", evicted_keys);
+                        assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
+                        std::mem::drop(guard);
+                    }
+
+                    #[tokio::test]
+                    async fn async_lock_evicts_one_entry_while_the_consumer_of_the_stream_has_an_entry() {
+                        let map = new_map_with_entries(NUM_ENTRIES).await;
+                        let mut stream = map.lock_all_entries().await;
+                        // The consumer of the stream is busy with the first entry. That one can't get evicted,
+                        // so the entry to evict is one that the stream hasn't returned yet.
+                        let _guard_of_the_consumer = stream.next().await.unwrap();
+
+                        let evicted_keys = RefCell::new(vec![]);
+                        let guard = map.async_lock(
+                            NUM_ENTRIES,
+                            AsyncLimit::SoftLimit {
+                                max_entries: (NUM_ENTRIES as usize).try_into().unwrap(),
+                                on_evict: async |entries| {
+                                    for mut entry in entries {
+                                        evicted_keys.borrow_mut().push(*entry.key());
+                                        entry.remove();
+                                    }
+                                    Ok::<(), !>(())
+                                },
+                            },
+                        ).await.infallible_unwrap();
+
+                        assert_eq!(1, evicted_keys.borrow().len(), "Evicted the entries of the keys {:?}", evicted_keys.borrow());
+                        assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
+                        std::mem::drop(guard);
+                    }
+
+                    #[tokio::test]
+                    async fn async_lock_evicts_one_entry_when_there_is_no_stream() {
+                        // This test passes without the fix too. It shows what the other tests in this module compare against.
+                        let map = new_map_with_entries(NUM_ENTRIES).await;
+
+                        let evicted_keys = RefCell::new(vec![]);
+                        let guard = map.async_lock(
+                            NUM_ENTRIES,
+                            AsyncLimit::SoftLimit {
+                                max_entries: (NUM_ENTRIES as usize).try_into().unwrap(),
+                                on_evict: async |entries| {
+                                    for mut entry in entries {
+                                        evicted_keys.borrow_mut().push(*entry.key());
+                                        entry.remove();
+                                    }
+                                    Ok::<(), !>(())
+                                },
+                            },
+                        ).await.infallible_unwrap();
+
+                        assert_eq!(1, evicted_keys.borrow().len(), "Evicted the entries of the keys {:?}", evicted_keys.borrow());
+                        assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
+                        std::mem::drop(guard);
+                    }
+                }
+            }
+
             // TODO Duplicate the lock_all_entries test cases for lock_all_entries_owned (or use some macro to do it)
         }
 
@@ -3112,11 +3392,11 @@ macro_rules! instantiate_lockable_tests {
                     // The stream is going to lock the entry, but not before it gets polled
                     let stream = map.lock_all_entries().await;
 
-                    // The entry gets removed. It has to stay in the map for the stream.
+                    // The entry gets removed. The stream hasn't gotten to it yet, so the stream doesn't keep it in the map.
                     map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().remove();
-                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
 
-                    // But the stream never gets polled
+                    // And the stream never gets polled
                     std::mem::drop(stream);
 
                     assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
@@ -3131,8 +3411,9 @@ macro_rules! instantiate_lockable_tests {
 
                     let stream = map.lock_all_entries().await;
 
+                    // The stream hasn't gotten to the key yet, so the stream doesn't keep it in the map.
                     std::mem::drop(guard);
-                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
 
                     std::mem::drop(stream);
 
@@ -3169,9 +3450,9 @@ macro_rules! instantiate_lockable_tests {
                     let returned_key = *stream.next().await.unwrap().key();
                     let other_key = if returned_key == 4 { 5 } else { 4 };
 
-                    // The other entry gets removed. It has to stay in the map for the stream.
+                    // The other entry gets removed. The stream hasn't gotten to it yet, so the stream doesn't keep it in the map.
                     map.async_lock(other_key, AsyncLimit::no_limit()).await.unwrap().remove();
-                    $crate::tests::assert_vec_eq_unordered(vec![4, 5], map.keys_with_entries_or_locked());
+                    assert_eq!(vec![returned_key], map.keys_with_entries_or_locked());
 
                     std::mem::drop(stream);
 
@@ -3184,7 +3465,9 @@ macro_rules! instantiate_lockable_tests {
                     let map = $lockable_type::<isize, String>::new();
                     let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
 
-                    let stream = map.lock_all_entries().await;
+                    // The stream starts waiting for the key
+                    let mut stream = map.lock_all_entries().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
 
                     std::mem::drop(stream);
                     assert_eq!(vec![4], map.keys_with_entries_or_locked());
@@ -3206,11 +3489,11 @@ macro_rules! instantiate_lockable_tests {
                     // The stream is going to lock the entry, but not before it gets polled
                     let stream = map.lock_all_entries_owned().await;
 
-                    // The entry gets removed. It has to stay in the map for the stream.
+                    // The entry gets removed. The stream hasn't gotten to it yet, so the stream doesn't keep it in the map.
                     map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().remove();
-                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
 
-                    // But the stream never gets polled
+                    // And the stream never gets polled
                     std::mem::drop(stream);
 
                     assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
@@ -3224,6 +3507,25 @@ macro_rules! instantiate_lockable_tests {
                     let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
 
                     let stream = map.lock_all_entries_owned().await;
+
+                    // The stream hasn't gotten to the key yet, so the stream doesn't keep it in the map.
+                    std::mem::drop(guard);
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+
+                    std::mem::drop(stream);
+
+                    assert_eq!(Vec::<isize>::new(), map.keys_with_entries_or_locked());
+                    assert_eq!(0, map.num_entries_or_locked());
+                }
+
+                #[tokio::test]
+                async fn after_it_was_polled_while_the_key_was_locked() {
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // The stream starts waiting for the key
+                    let mut stream = map.lock_all_entries_owned().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
 
                     std::mem::drop(guard);
                     assert_eq!(vec![4], map.keys_with_entries_or_locked());
