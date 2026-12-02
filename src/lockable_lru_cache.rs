@@ -115,8 +115,9 @@ where
         v.value
     }
 
-    // on_unlock ensures that whenever we unlock an entry, its last_unlocked
-    // timestamp gets updated
+    // on_unlock ensures that whenever the guard for an entry gets dropped, its last_unlocked
+    // timestamp gets updated. A scan that only looks at an entry (see [LockableMapImpl::lock_all_unlocked])
+    // doesn't count as unlocking it.
     fn on_unlock<V>(&self, v: Option<&mut CacheEntry<V>>) {
         if let Some(v) = v {
             v.last_unlocked = self.time_provider.now();
@@ -1032,10 +1033,7 @@ where
         duration: Duration,
     ) -> impl Iterator<Item = Guard<K, V, LockableLruCacheConfig<Time>, S>> {
         let cutoff = now - duration;
-        LockableMapImpl::lock_all_unlocked(this, &move |entry| {
-            let entry = entry.value_raw().expect(
-                "There must be a value because lock_all_unlocked skips entries that don't have one",
-            );
+        LockableMapImpl::lock_all_unlocked(this, &move |entry: &CacheEntry<V>| {
             entry.last_unlocked <= cutoff
         })
         .into_iter()
