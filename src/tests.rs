@@ -39,6 +39,33 @@ pub(crate) async fn wait_for_async(mut func: impl FnMut() -> bool, timeout: Dura
     }
 }
 
+/// Runs `scenario` on its own thread and returns its result.
+///
+/// If the scenario doesn't finish within `timeout`, this panics and leaves the thread behind.
+/// A test for code that could deadlock should run that code in here, so that a deadlock makes
+/// the test fail instead of blocking the whole test run.
+// So far, only tests for the LRU cache need this
+#[cfg(feature = "lru")]
+pub(crate) fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    scenario: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Sending can only fail if the receiver already ran into the timeout and is gone
+        let _ = sender.send(scenario());
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("The scenario didn't finish within {timeout:?}, it is probably deadlocked")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("The scenario panicked")
+        }
+    }
+}
+
 pub(crate) trait Guard<K, V> {
     fn key(&self) -> &K;
     fn value(&self) -> Option<&V>;

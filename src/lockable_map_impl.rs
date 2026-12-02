@@ -34,8 +34,10 @@ pub trait LockableMapConfig {
 
 #[derive(Debug)]
 pub struct EntryValue<V> {
-    // While unlocked, an entry is always Some. While locked, it can be temporarily None
-    // since we enter None values into the map to lock keys that actually don't exist in the map.
+    // This is None if the key doesn't have a value in the map but still needs an entry, because we enter
+    // None values into the map to lock keys that actually don't exist in the map.
+    // Note that a None entry isn't necessarily locked. It stays in the map for as long as somebody has
+    // a [ReplicaArc] for it, e.g. because they are about to lock it. See invariant 2 in [LockableMapImpl].
     pub(super) value: Option<V>,
 }
 
@@ -67,7 +69,7 @@ where
     //      2C) Anybody dropping a [ReplicaArc]/[ReplicaOwnedMutexGuard] must first get a lock on `entries`, then drop the ReplicaArc, then, if it is None,
     //          call [Self::_delete_if_unlocked_and_nobody_waiting_for_lock] or [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] to clean up the `None` entry.
     //          The easiest way to do this is to put the [ReplicaArg] into a [Guard] object that will do this correctly in its [Drop].
-    //          Exception: If the same lock on `entries` that was present when the [ReplicaArc] was created is still held, i.e. no other thread could have dropped their instance of the [ReplicaArc] inbetween, then it's ok to just drop it without any `None` checks.
+    //          Exception: If the same lock on `entries` that was present when the [ReplicaArc]/[ReplicaOwnedMutexGuard] was created is still held, i.e. no other thread could have dropped their instance of the [ReplicaArc] inbetween, then it's ok to just drop it without any `None` checks.
     //      (2C) means that it isn't necessarily the [ReplicaArc] created in (2B) that will clean up the `None` entry, since there could still be other [ReplicaArc]s, but the last [ReplicaArc] will clean it up.
     //  TODO Can 2C be enforced with some kind of Guard that isn't about locking but just about cleaning up the `None` entry? The actual [Guard] could then maybe hold this inner guard.
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
@@ -437,6 +439,12 @@ where
         }
     }
 
+    /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
+    /// for as long as they fulfill `take_while_condition`. It stops at the first unlocked entry that doesn't
+    /// fulfill the condition and returns the guards for the entries before it.
+    ///
+    /// Entries that are currently locked are skipped, and so are entries that don't have a value.
+    /// That means `take_while_condition` only gets called for entries that have a value.
     pub fn lock_all_unlocked<S: Borrow<Self> + Clone>(
         this: S,
         take_while_condition: &impl Fn(&Guard<K, V, C, S>) -> bool,
@@ -446,7 +454,21 @@ where
             .iter()
             .filter_map(
                 |(key, mutex)| match PrimaryArc::clone(mutex).try_lock_owned() {
-                    Ok(guard) => Some(Self::_make_guard(this.clone(), key.clone(), guard)),
+                    Ok(guard) => {
+                        if guard.value.is_some() {
+                            Some(Self::_make_guard(this.clone(), key.clone(), guard))
+                        } else {
+                            // This entry is unlocked but doesn't have a value. Invariant 2 allows that if somebody else has a [ReplicaArc]
+                            // for it, e.g. because they looked it up and are about to lock it. Such an entry semantically doesn't exist
+                            // in the map, so we skip it.
+                            // We must not put it into a [Guard] for that. Dropping a [Guard] locks `entries`, which we're holding.
+                            // Just dropping the [ReplicaOwnedMutexGuard] here without calling [Self::_delete_if_unlocked_and_nobody_waiting_for_lock]
+                            // is fine despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
+                            // Note that we did lock the entry for a moment. If somebody else calls `try_lock` for this key right now, they can
+                            // see it as locked.
+                            None
+                        }
+                    }
                     Err(_) => {
                         // Just dropping the [ReplicaArc] here without calling [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] is fine
                         // despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
