@@ -57,28 +57,38 @@ impl<T> Deref for ReplicaArc<T> {
 }
 
 impl<T> ReplicaArc<Mutex<T>> {
-    /// Lock the mutex and return a [OwnedMutexGuard].
+    /// Lock the mutex and return a [ReplicaOwnedMutexGuard].
+    ///
+    /// This doesn't consume the [ReplicaArc]. The caller keeps it while waiting for the lock, so they
+    /// are still the one responsible for it if waiting ends without getting the lock, i.e. if the
+    /// returned future gets dropped.
     #[inline]
-    pub async fn lock_owned(self) -> ReplicaOwnedMutexGuard<T> {
+    pub async fn lock_owned(&self) -> ReplicaOwnedMutexGuard<T> {
+        // This `Arc::clone` isn't a [ReplicaArc] of its own, see the exception in invariant 2A in [LockableMapImpl].
+        // While we wait for the lock, `self` still exists next to it and is the one that is responsible for
+        // the cleanup. And if we get the lock, the clone becomes the [ReplicaOwnedMutexGuard].
         ReplicaOwnedMutexGuard {
-            inner: self.inner.lock_owned().await,
+            inner: Arc::clone(&self.inner).lock_owned().await,
         }
     }
 
+    /// Like [Self::lock_owned] but blocks the thread while waiting for the lock.
+    /// The caller is still responsible for the [ReplicaArc] if this panics.
     #[inline]
-    pub fn blocking_lock_owned(self) -> ReplicaOwnedMutexGuard<T> {
+    pub fn blocking_lock_owned(&self) -> ReplicaOwnedMutexGuard<T> {
+        // This `Arc::clone` isn't a [ReplicaArc] of its own, see the exception in invariant 2A in [LockableMapImpl].
+        // While we wait for the lock, `self` still exists next to it and is the one that is responsible for
+        // the cleanup. And if we get the lock, the clone becomes the [ReplicaOwnedMutexGuard].
         ReplicaOwnedMutexGuard {
-            inner: self.inner.blocking_lock_owned(),
+            inner: Arc::clone(&self.inner).blocking_lock_owned(),
         }
     }
 
     #[inline]
     pub fn try_lock_owned(self) -> Result<ReplicaOwnedMutexGuard<T>, Self> {
-        // TODO This `Arc::clone` is violating our invariant. Even though we immediately drop it or ourselves, it's still a clone.
-        //      It's currently fine because all call sites make sure to call [LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock],
-        //      so the `None` entry isn't left behind, but it still violates the invariant.
-
-        // This function is in `PrimaryArc` not `ReplicaArc` because it needs to call `Arc::clone`.
+        // This `Arc::clone` isn't a [ReplicaArc] of its own, see the exception in invariant 2A in [LockableMapImpl].
+        // If we don't get the lock, it gets dropped right here and the caller gets `self` back and is still responsible for it.
+        // If we get the lock, the clone becomes the [ReplicaOwnedMutexGuard] and `self` isn't needed anymore.
         let locked = Arc::clone(&self.inner).try_lock_owned();
         match locked {
             Ok(inner) => Ok(ReplicaOwnedMutexGuard { inner }),
