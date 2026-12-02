@@ -120,8 +120,9 @@ where
         v.value
     }
 
-    // on_unlock ensures that whenever we unlock an entry, its last_unlocked
-    // timestamp gets updated
+    // on_unlock ensures that whenever the guard for an entry gets dropped, its last_unlocked
+    // timestamp gets updated. A scan that only looks at an entry (see [LockableMapImpl::lock_all_unlocked])
+    // doesn't count as unlocking it.
     fn on_unlock<V>(&self, v: Option<&mut CacheEntry<V>>) {
         if let Some(v) = v {
             v.last_unlocked = self.time_provider.now();
@@ -1049,10 +1050,7 @@ where
         duration: Duration,
     ) -> impl Iterator<Item = Guard<K, V, LockableLruCacheConfig<Time>, S>> {
         let cutoff = now - duration;
-        LockableMapImpl::lock_all_unlocked(this, &move |entry| {
-            let entry = entry.value_raw().expect(
-                "There must be a value because lock_all_unlocked skips entries that don't have one",
-            );
+        LockableMapImpl::lock_all_unlocked(this, &move |entry: &CacheEntry<V>| {
             entry.last_unlocked <= cutoff
         })
         .into_iter()
@@ -1698,6 +1696,148 @@ mod tests {
                     vec![(2, String::from("Value 2")), (3, String::from("Value 3"))],
                     old_enough,
                 );
+            }
+
+            // The call has to look at the first entry that isn't old enough to know where to stop.
+            // The following tests are about that entry: Looking at it must not count as having unlocked it.
+
+            #[tokio::test]
+            async fn entry_that_is_not_old_enough_keeps_its_age() {
+                let map = $create_map;
+                map.async_lock(1, AsyncLimit::no_limit())
+                    .await
+                    .unwrap()
+                    .insert(String::from("Value 1"));
+
+                // The entry was unlocked 400ms ago, which isn't old enough
+                map.time_provider().advance_time(Duration::from_millis(400));
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(Vec::<i64>::new(), old_enough);
+
+                // Now it was unlocked 800ms ago
+                map.time_provider().advance_time(Duration::from_millis(400));
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(vec![1], old_enough);
+            }
+
+            #[tokio::test]
+            async fn entry_behind_the_returned_ones_keeps_its_age() {
+                let map = $create_map;
+                map.async_lock(1, AsyncLimit::no_limit())
+                    .await
+                    .unwrap()
+                    .insert(String::from("Value 1"));
+                map.time_provider().advance_time(Duration::from_millis(300));
+                map.async_lock(2, AsyncLimit::no_limit())
+                    .await
+                    .unwrap()
+                    .insert(String::from("Value 2"));
+                map.time_provider().advance_time(Duration::from_millis(300));
+
+                // Entry 1 was unlocked 600ms ago and entry 2 300ms ago.
+                // The call returns entry 1, which we remove, and stops at entry 2.
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|mut guard| {
+                        guard.remove();
+                        *guard.key()
+                    })
+                    .collect();
+                assert_eq!(vec![1], old_enough);
+
+                // Now entry 2 was unlocked 600ms ago
+                map.time_provider().advance_time(Duration::from_millis(300));
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(vec![2], old_enough);
+            }
+
+            #[tokio::test]
+            async fn calling_it_more_often_than_the_duration() {
+                let map = $create_map;
+                for key in [1, 2, 3] {
+                    map.async_lock(key, AsyncLimit::no_limit())
+                        .await
+                        .unwrap()
+                        .insert(format!("Value {key}"));
+                }
+
+                // Every 100ms, remove the entries that were unlocked for at least 500ms
+                let mut removed = vec![];
+                for round in 1..=10 {
+                    map.time_provider().advance_time(Duration::from_millis(100));
+                    for mut guard in
+                        map.$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    {
+                        removed.push((round, *guard.key()));
+                        guard.remove();
+                    }
+                }
+                // Nothing in the first four rounds, and everything in the fifth one
+                crate::tests::assert_vec_eq_unordered(vec![(5, 1), (5, 2), (5, 3)], removed);
+            }
+
+            #[tokio::test]
+            async fn entry_behind_a_locked_entry_keeps_its_age() {
+                let map = $create_map;
+                // Entry 1 stays locked and is in front of entry 2 in the LRU order
+                let mut guard1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+                guard1.insert(String::from("Value 1"));
+                map.async_lock(2, AsyncLimit::no_limit())
+                    .await
+                    .unwrap()
+                    .insert(String::from("Value 2"));
+                assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
+
+                // Entry 2 was unlocked 400ms ago, which isn't old enough
+                map.time_provider().advance_time(Duration::from_millis(400));
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(Vec::<i64>::new(), old_enough);
+
+                // Now it was unlocked 800ms ago. The call skips entry 1, which is locked, and returns entry 2.
+                map.time_provider().advance_time(Duration::from_millis(400));
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(vec![2], old_enough);
+            }
+
+            #[tokio::test]
+            async fn returned_entry_counts_as_unlocked_when_its_guard_gets_dropped() {
+                // Unlike an entry that the call only looked at, an entry that it returned was locked for the caller
+                let map = $create_map;
+                map.async_lock(1, AsyncLimit::no_limit())
+                    .await
+                    .unwrap()
+                    .insert(String::from("Value 1"));
+                map.time_provider().advance_time(Duration::from_secs(1));
+
+                let guards: Vec<_> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .collect();
+                assert_eq!(1, guards.len());
+                map.time_provider().advance_time(Duration::from_millis(300));
+                std::mem::drop(guards);
+
+                // 300ms after the guard got dropped, the entry isn't old enough
+                map.time_provider().advance_time(Duration::from_millis(300));
+                let old_enough: Vec<i64> = map
+                    .$lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+                    .map(|guard| *guard.key())
+                    .collect();
+                assert_eq!(Vec::<i64>::new(), old_enough);
             }
         };
     }

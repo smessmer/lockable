@@ -1,5 +1,4 @@
 use futures::stream::{FuturesUnordered, Stream, StreamExt};
-use itertools::Itertools;
 use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -25,7 +24,8 @@ pub trait LockableMapConfig {
     fn wrap_value<V>(&self, v: V) -> Self::WrappedV<V>;
     fn unwrap_value<V>(v: Self::WrappedV<V>) -> V;
 
-    /// This gets executed every time a value is unlocked.
+    /// This gets executed every time a [Guard] gets dropped, i.e. when the user unlocks an entry.
+    /// It doesn't get executed when [LockableMapImpl] itself locks an entry for a moment just to look at it.
     /// The `v` parameter is the value that is being unlocked.
     /// It is `None` if we locked and then unlocked a key that
     /// actually doesn't have an entry in the map.
@@ -481,65 +481,53 @@ where
     }
 
     /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
-    /// for as long as they fulfill `take_while_condition`. It stops at the first unlocked entry that doesn't
-    /// fulfill the condition and returns the guards for the entries before it.
+    /// for as long as their values fulfill `take_while_condition`. It stops at the first unlocked entry whose value
+    /// doesn't fulfill the condition and returns the guards for the entries before it.
     ///
     /// Entries that are currently locked are skipped, and so are entries that don't have a value.
-    /// That means `take_while_condition` only gets called for entries that have a value.
+    ///
+    /// The entry it stops at is only looked at. It doesn't get a [Guard], so [LockableMapConfig::on_unlock] isn't called for it.
     pub fn lock_all_unlocked<S: Borrow<Self> + Clone>(
         this: S,
-        take_while_condition: &impl Fn(&Guard<K, V, C, S>) -> bool,
+        take_while_condition: &impl Fn(&C::WrappedV<V>) -> bool,
     ) -> Vec<Guard<K, V, C, S>> {
         let entries = this.borrow()._entries();
-        let mut previously_unlocked_entries = entries
-            .iter()
-            .filter_map(
-                |(key, mutex)| match PrimaryArc::clone(mutex).try_lock_owned() {
-                    Ok(guard) => {
-                        if guard.value.is_some() {
-                            Some(Self::_make_guard(this.clone(), key.clone(), guard))
-                        } else {
-                            // This entry is unlocked but doesn't have a value. Invariant 2 allows that if somebody else has a [ReplicaArc]
-                            // for it, e.g. because they looked it up and are about to lock it. Such an entry semantically doesn't exist
-                            // in the map, so we skip it.
-                            // We must not put it into a [Guard] for that. Dropping a [Guard] locks `entries`, which we're holding.
-                            // Just dropping the [ReplicaOwnedMutexGuard] here without calling [Self::_delete_if_unlocked_and_nobody_waiting_for_lock]
-                            // is fine despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
-                            // Note that we did lock the entry for a moment. If somebody else calls `try_lock` for this key right now, they can
-                            // see it as locked.
-                            None
-                        }
+        let mut previously_unlocked_entries = Vec::new();
+        for (key, mutex) in entries.iter() {
+            match PrimaryArc::clone(mutex).try_lock_owned() {
+                Ok(guard) => match guard.value.as_ref().map(take_while_condition) {
+                    Some(true) => {
+                        previously_unlocked_entries.push(Self::_make_guard(
+                            this.clone(),
+                            key.clone(),
+                            guard,
+                        ));
                     }
-                    Err(_) => {
-                        // Just dropping the [ReplicaArc] here without calling [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] is fine
-                        // despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
-                        None
+                    Some(false) => {
+                        // This is the entry we stop at. We must not put it into a [Guard] for that. Dropping a [Guard] locks `entries`,
+                        // which we're holding, and it counts as the user having unlocked the entry.
+                        // Just dropping the [ReplicaOwnedMutexGuard] here without calling [Self::_delete_if_unlocked_and_nobody_waiting_for_lock]
+                        // is fine despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
+                        // Note that we did lock the entry for a moment. If somebody else calls `try_lock` for this key right now, they can
+                        // see it as locked.
+                        break;
+                    }
+                    None => {
+                        // This entry is unlocked but doesn't have a value. Invariant 2 allows that if somebody else has a [ReplicaArc]
+                        // for it, e.g. because they looked it up and are about to lock it. Such an entry semantically doesn't exist
+                        // in the map, so we skip it. What the comment above says about just dropping the [ReplicaOwnedMutexGuard]
+                        // applies here too.
                     }
                 },
-            )
-            .take_while_inclusive(take_while_condition)
-            // Collecting into a Vec so that we don't have to keep `entries` locked
-            // while the returned iterator is alive.
-            .collect::<Vec<_>>();
-
-        // We now have all entries fulfilling the `take_while_condition` plus one entry that probably does not
-        // (however, it might fulfill the condition if all entries fulfill it).
-        // We need to remove that last entry and drop it, but before we can do that, we need to drop
-        // `entries` because otherwise we'd have a deadlock when the entry tries to unlock itself.
-        // This whole issue is actually the reason why we used `take_while_inclusive` instead of just
-        // `take_while` above. `take_while` would drop this entry while the stream is being processed
-        // and cause this very deadlock.
-
-        std::mem::drop(entries);
-        if let Some(last_entry) = previously_unlocked_entries.pop()
-            && take_while_condition(&last_entry)
-        {
-            // It actually fulfilled the take_while_condition.
-            // This can happen if all entries in the map fulfill the condition and this was the overall last map element.
-            // We actually want to return it, so add it back to the return value.
-            previously_unlocked_entries.push(last_entry);
+                Err(_) => {
+                    // The entry is locked, we skip it.
+                    // Just dropping the [ReplicaArc] here without calling [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] is fine
+                    // despite invariant 2C, because we hold a lock on `entries` and had that lock since the call to [PrimaryArc::clone].
+                }
+            }
         }
 
+        // We return a Vec and not an iterator so that we don't have to keep `entries` locked while the caller goes through the result.
         previously_unlocked_entries
     }
 
