@@ -65,13 +65,19 @@ where
     //      It is fulfilled through the following rules
     //      2A) Any of the [PrimaryArc] entries in the map can only be cloned (i.e. have the refcount increased) while `entries` is locked. Cloning them will create a [ReplicaArc] that cannot be cloned further.
     //          However, while holding a [ReplicaArc], other threads can come in, lock `entries`, and create their own [ReplicaArc] to the same entry.
+    //          Exception: Whoever has a [ReplicaArc] may make a temporary clone of its `Arc` without having `entries` locked, to hand it to tokio for locking,
+    //          see [ReplicaArc::lock_owned], [ReplicaArc::blocking_lock_owned] and [ReplicaArc::try_lock_owned]. That clone only exists next to the [ReplicaArc]
+    //          it was made from. It either becomes the [ReplicaOwnedMutexGuard] or it gets dropped before that [ReplicaArc]. So while `entries` is locked, the exact
+    //          refcount of an entry can change, but not whether somebody else has a reference to it.
     //      2B) Code creating a new `None` [PrimaryArc] in the map must always create a [ReplicaArc]/[ReplicaOwnedMutexGuard] for it.
     //      2C) Anybody dropping a [ReplicaArc]/[ReplicaOwnedMutexGuard] must first get a lock on `entries`, then drop the ReplicaArc, then, if it is None,
     //          call [Self::_delete_if_unlocked_and_nobody_waiting_for_lock] or [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] to clean up the `None` entry.
     //          The easiest way to do this is to put the [ReplicaArg] into a [Guard] object that will do this correctly in its [Drop].
     //          Exception: If the same lock on `entries` that was present when the [ReplicaArc]/[ReplicaOwnedMutexGuard] was created is still held, i.e. no other thread could have dropped their instance of the [ReplicaArc] inbetween, then it's ok to just drop it without any `None` checks.
+    //          Exception: Once a lock request has a [ReplicaOwnedMutexGuard] for the entry, it can drop its [ReplicaArc] without locking `entries`. The guard is what goes through (2C) then.
     //      (2C) means that it isn't necessarily the [ReplicaArc] created in (2B) that will clean up the `None` entry, since there could still be other [ReplicaArc]s, but the last [ReplicaArc] will clean it up.
-    //  TODO Can 2C be enforced with some kind of Guard that isn't about locking but just about cleaning up the `None` entry? The actual [Guard] could then maybe hold this inner guard.
+    //      For a [ReplicaArc] that is waiting to lock its entry, [EntryHandle] is the object that fulfills (2C) in its [Drop]. Once the entry is locked, the [EntryHandle] turns into a [Guard].
+    //  TODO Can [Self::try_lock] and the actual [Guard] use [EntryHandle] too, instead of doing the cleanup for 2C themselves? Then 2C would be enforced in one place.
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
 
     config: C,
@@ -113,6 +119,29 @@ where
     #[inline]
     pub fn config_mut(&mut self) -> &mut C {
         &mut self.config
+    }
+
+    /// Gets a reference to the entry that `key` has, the way a locking call does it before it locks the entry,
+    /// and holds on to it until the returned object gets dropped. It doesn't lock the entry.
+    /// Returns `None` if `key` doesn't have an entry.
+    ///
+    /// This is for tests that need an entry that is in the map, isn't locked and doesn't have a value.
+    /// An entry that loses its value stays in the map for as long as somebody has a reference to it.
+    /// Outside of tests, a locking call is in that state between looking an entry up and locking it.
+    #[cfg(test)]
+    pub fn hold_entry_without_locking_it<S: Borrow<Self> + Clone>(
+        this: S,
+        key: &K,
+    ) -> Option<impl Sized> {
+        let mutex = {
+            let entries = this.borrow()._entries();
+            // We don't use [MapLike::get] here because that would count as using the entry.
+            entries
+                .iter()
+                .find(|(entry_key, _)| *entry_key == key)
+                .map(|(_, mutex)| PrimaryArc::clone(mutex))
+        }?;
+        Some(EntryHandle::new(this, key.clone(), mutex))
     }
 
     #[inline]
@@ -326,15 +355,21 @@ where
     {
         let mutex = Self::_load_or_insert_mutex_for_key_sync(&this, &key, limit)?;
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
-        // The following blocks the thread until the mutex for this key is acquired.
 
-        let guard = match mutex {
-            LoadOrInsertMutexResult::Existing { mutex } => mutex.blocking_lock_owned(),
-            LoadOrInsertMutexResult::Inserted { guard } => guard,
-        };
-
-        // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
-        Ok(Self::_make_guard(this, key, guard))
+        match mutex {
+            LoadOrInsertMutexResult::Existing { mutex } => {
+                // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                // It cleans up if we don't get the lock, i.e. if the following panics because we're in an async context.
+                let handle = EntryHandle::new(this, key, mutex);
+                // The following blocks the thread until the mutex for this key is acquired.
+                let guard = handle.mutex().blocking_lock_owned();
+                Ok(handle.into_guard(guard))
+            }
+            LoadOrInsertMutexResult::Inserted { guard } => {
+                // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
+                Ok(Self::_make_guard(this, key, guard))
+            }
+        }
     }
 
     #[inline]
@@ -350,15 +385,21 @@ where
     {
         let mutex = Self::_load_or_insert_mutex_for_key_async(&this, &key, limit).await?;
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
-        // The following blocks the task until the mutex for this key is acquired.
 
-        let guard = match mutex {
-            LoadOrInsertMutexResult::Existing { mutex } => mutex.lock_owned().await,
-            LoadOrInsertMutexResult::Inserted { guard } => guard,
-        };
-
-        // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
-        Ok(Self::_make_guard(this, key, guard))
+        match mutex {
+            LoadOrInsertMutexResult::Existing { mutex } => {
+                // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
+                let handle = EntryHandle::new(this, key, mutex);
+                // The following blocks the task until the mutex for this key is acquired.
+                let guard = handle.mutex().lock_owned().await;
+                Ok(handle.into_guard(guard))
+            }
+            LoadOrInsertMutexResult::Inserted { guard } => {
+                // To fulfill invariant 2C, we immediately put the [ReplicaOwnedMutexGuard] into a [Guard] object.
+                Ok(Self::_make_guard(this, key, guard))
+            }
+        }
     }
 
     #[inline]
@@ -500,23 +541,58 @@ where
     /// *Warning*: This locks in an arbitrary order and is prone to deadlocks if processing any stream entry
     /// waits for other locks. A common pitfall is calling `.collect()` on the stream, which holds locks until
     /// all locks, in an arbitrary order, are locked.
+    ///
+    /// The stream only locks an entry when it returns it, unless it has to wait for the entry. And it doesn't make
+    /// the task yield between entries that it can lock right away.
+    ///
+    /// The stream goes through the keys that are in the map when this function is called, and for each key it takes
+    /// the entry that the key has when the stream gets to it. It doesn't keep entries in the map until then.
     pub async fn lock_all_entries<S: Borrow<Self> + Clone>(
         this: S,
     ) -> impl Stream<Item = Guard<K, V, C, S>> {
-        let entries = this.borrow()._entries();
-        let stream = entries
-            .iter()
-            .map(|(key, mutex)| {
+        // The stream only remembers the keys that are in the map now. It doesn't create [ReplicaArc]s for their entries
+        // until it gets to them. If it had a [ReplicaArc] for each entry from the start, an entry that loses its value
+        // before the stream gets to it would have to stay in the map without a value until then (invariant 2), and
+        // it would still count as an entry, e.g. towards a limit.
+        let keys = this.borrow().keys_with_entries_or_locked();
+
+        keys.into_iter()
+            .map(|key| {
                 let this = this.clone();
-                let key = key.clone();
-                // Concurrency: PrimaryArc::clone must happen before we go async, while we still have the lock on `entries`,
-                //              so that invariant 2A is fulfilled (refcount must only be increased while `entries` is locked).
-                //              The refcount will only be decreased through the Guard, which means it will also only happen
-                //              while `entries` is locked and invariant 2C is fulfilled.
-                let mutex = PrimaryArc::clone(mutex);
                 async move {
-                    let guard = mutex.lock_owned().await;
-                    let guard = Self::_make_guard(this, key, guard);
+                    // The stream gets to this key now. Look up the entry that the key has at this moment.
+                    // If it doesn't have one anymore, there is nothing to return for this key.
+                    let mutex = {
+                        let entries = this.borrow()._entries();
+                        // Concurrency: [PrimaryArc::clone] happens while we have the lock on `entries`, see invariant 2A.
+                        // And we look the entry up with [MapLike::peek], which leaves the order of an LRU cache
+                        // as it is. A stream going through all entries isn't a use of those entries.
+                        entries.peek(&key).map(PrimaryArc::clone)
+                    }?;
+                    // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                    // That takes care of it if the stream gets dropped while it waits for this entry.
+                    let mut handle = EntryHandle::new(this, key, mutex);
+
+                    // If nobody else has the entry locked, lock it right away instead of going through tokio's lock future.
+                    // tokio's lock future makes the task yield when the task has used up its cooperative budget, and
+                    // since tokio 1.54 it has already locked the mutex when it does that. [FuturesUnordered] would then
+                    // go on to the futures of other entries, which would lock their entries the same way, long before
+                    // the stream returns them. It would also poll them again each time the task comes back, which made
+                    // consuming the stream take quadratic time.
+                    let guard = match handle.try_lock() {
+                        Ok(guard) => guard,
+                        Err(unchanged_handle) => {
+                            // Somebody else has the entry locked. We have to wait for it, and that does go through
+                            // tokio's lock future. So what is said above still holds for entries that the stream
+                            // has to wait for and then gets while the task has no budget left.
+                            //
+                            // The handle goes back into the variable it came from, so that this future doesn't need
+                            // space for a second handle.
+                            handle = unchanged_handle;
+                            let guard = handle.mutex().lock_owned().await;
+                            handle.into_guard(guard)
+                        }
+                    };
                     if guard.value().is_some() {
                         Some(guard)
                     } else {
@@ -527,11 +603,7 @@ where
             })
             .collect::<FuturesUnordered<_>>()
             // Filter out entries that were removed or not-preexisting and not created while locked
-            .filter_map(futures::future::ready);
-        // Drop to ensure that the stream doesn't accidentally capture a lock on `entries`,
-        // so that other threads can keep locking/unlocking while the stream is being processed.
-        std::mem::drop(entries);
-        stream
+            .filter_map(futures::future::ready)
     }
 
     pub(super) fn _unlock(
@@ -568,8 +640,8 @@ where
             .get(key)
             .expect("This entry must exist or this function shouldn't have been called");
         // We have a lock on `entries` and invariant 2A ensures that no other threads or tasks can currently
-        // increase num_replicas (i.e. `Arc::strong_count`) or create clones of this Arc. This means that if num_replicas == 0,
-        // we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
+        // create a [ReplicaArc] for this entry, and a temporary clone can only be made by somebody who has one. This means that
+        // if num_replicas == 0, we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
         if mutex.num_replicas() == 0 {
             // TODO Combine the `get` above and `remove` here into a single hashing operation, using the hash map's entry API
             let remove_result = entries.remove(key);
@@ -591,8 +663,8 @@ where
         entry: ReplicaArc<tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
     ) {
         // We have a lock on `entries` and invariant 2A ensures that no other threads or tasks can currently
-        // increase num_replicas (i.e. `Arc::strong_count`) or create clones of this Arc. This means that if num_replicas == 1,
-        // we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
+        // create a [ReplicaArc] for this entry, and a temporary clone can only be made by somebody who has one. This means that
+        // if num_replicas == 1, we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
         if entry.num_replicas() == 1 {
             let locked = entry
                 .try_lock()
@@ -664,7 +736,9 @@ where
                 Err(_replica_arc) => {
                     // Invariant 2C:
                     // A failed try_lock means we currently have another lock and we can rely on that one
-                    // calling _unlock and potentially deleting an item if it is None. So we don't need
+                    // calling _unlock and potentially deleting an item if it is None. If it is a waiting lock
+                    // request that was just handed the lock, it has an [EntryHandle], which does the same if it
+                    // gets dropped instead of turning into a [Guard]. So we don't need
                     // to create a guard object here. Because we have a lock on `entries`, there are no
                     // race conditions with that _unlock.
                     // It's ok to just drop the [ReplicaArc] without calling _delete_if_unlocked_none_and_nobody_waiting_for_lock
@@ -677,6 +751,122 @@ where
             }
         }
         result
+    }
+}
+
+/// A handle to an entry of the map that was looked up to get locked, but isn't locked yet.
+///
+/// It holds the [ReplicaArc] for the entry and fulfills invariant 2C when it gets dropped: It locks `entries`,
+/// drops the [ReplicaArc], and removes the entry from the map if it is `None` and nobody else has a [ReplicaArc] for it.
+/// That is what happens if a lock request ends without having gotten the lock, e.g. because the future returned by
+/// [LockableMapImpl::async_lock] or the stream returned by [LockableMapImpl::lock_all_entries] gets dropped,
+/// or because [LockableMapImpl::blocking_lock] panics.
+///
+/// If the lock request does get the lock, [Self::try_lock] or [Self::into_guard] turns the [EntryHandle] into a [Guard], which then is responsible for the entry.
+///
+/// Dropping an [EntryHandle] locks `entries`, so it must not get dropped while the current thread holds a lock on `entries`.
+/// That includes user code that runs while we hold `entries`, e.g. the waker that gets called when we unlock an entry
+/// that somebody is waiting for: If it dropped a waiting lock request for this map, that would deadlock.
+/// And like dropping a [Guard], dropping an [EntryHandle] panics if `entries` is poisoned.
+struct EntryHandle<K, V, C, S>
+where
+    K: Eq + PartialEq + Hash + Clone,
+    C: LockableMapConfig + Clone,
+    S: Borrow<LockableMapImpl<K, V, C>>,
+{
+    // Invariant: Is always Some unless the handle got turned into a [Guard] or is in the middle of destruction
+    inner: Option<EntryHandleInner<K, V, C, S>>,
+}
+
+struct EntryHandleInner<K, V, C, S>
+where
+    K: Eq + PartialEq + Hash + Clone,
+    C: LockableMapConfig + Clone,
+    S: Borrow<LockableMapImpl<K, V, C>>,
+{
+    map: S,
+    key: K,
+    mutex: ReplicaArc<tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
+}
+
+impl<K, V, C, S> EntryHandle<K, V, C, S>
+where
+    K: Eq + PartialEq + Hash + Clone,
+    C: LockableMapConfig + Clone,
+    S: Borrow<LockableMapImpl<K, V, C>>,
+{
+    #[inline]
+    fn new(
+        map: S,
+        key: K,
+        mutex: ReplicaArc<tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
+    ) -> Self {
+        Self {
+            inner: Some(EntryHandleInner { map, key, mutex }),
+        }
+    }
+
+    /// The mutex of the entry. Lock it with [ReplicaArc::lock_owned] or [ReplicaArc::blocking_lock_owned],
+    /// which leave the [ReplicaArc] in this handle, and then call [Self::into_guard] with the result.
+    #[inline]
+    fn mutex(&self) -> &ReplicaArc<tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>> {
+        &self
+            .inner
+            .as_ref()
+            .expect("The self.inner field must always be set unless this was already destructed")
+            .mutex
+    }
+
+    /// Lock the entry if it isn't locked at the moment and turn the handle into a [Guard].
+    /// If the entry is locked, this returns the handle unchanged.
+    #[inline]
+    fn try_lock(mut self) -> Result<Guard<K, V, C, S>, Self> {
+        let EntryHandleInner { map, key, mutex } = self
+            .inner
+            .take()
+            .expect("The self.inner field must always be set unless this was already destructed");
+        match mutex.try_lock_owned() {
+            Ok(guard) => Ok(Guard::new(map, key, guard)),
+            Err(mutex) => {
+                self.inner = Some(EntryHandleInner { map, key, mutex });
+                Err(self)
+            }
+        }
+    }
+
+    /// Turn the handle into a [Guard]. `guard` must be the result of locking [Self::mutex].
+    #[inline]
+    fn into_guard(
+        mut self,
+        guard: ReplicaOwnedMutexGuard<EntryValue<C::WrappedV<V>>>,
+    ) -> Guard<K, V, C, S> {
+        let inner = self
+            .inner
+            .take()
+            .expect("The self.inner field must always be set unless this was already destructed");
+        // We're dropping our [ReplicaArc] here without the cleanup from invariant 2C. That's fine because the entry
+        // is locked by `guard` now. `guard` goes into a [Guard] object, which will do the cleanup when it gets dropped.
+        Guard::new(inner.map, inner.key, guard)
+    }
+}
+
+impl<K, V, C, S> Drop for EntryHandle<K, V, C, S>
+where
+    K: Eq + PartialEq + Hash + Clone,
+    C: LockableMapConfig + Clone,
+    S: Borrow<LockableMapImpl<K, V, C>>,
+{
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            // To fulfill invariant 2C, we get the lock on `entries` first, then drop the [ReplicaArc] and clean up.
+            let mut entries = inner.map.borrow()._entries();
+            LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
+                &mut entries,
+                &inner.key,
+                inner.mutex,
+            );
+        }
     }
 }
 
@@ -781,5 +971,89 @@ mod tests {
     fn test_debug() {
         let map = LockableMapImpl::<i64, String, LockableHashMapConfig>::new(LockableHashMapConfig);
         assert_eq!("LockableMapImpl", format!("{:?}", map));
+    }
+
+    /// One thread keeps dropping an `async_lock` future right after that future was handed the lock.
+    /// Another thread keeps making locking calls with a limit, so it keeps looking for entries to evict.
+    /// The key always has a value, so no entry without value is involved.
+    ///
+    /// This is a regression test for a race: The eviction scan found the entry locked, then the lock
+    /// future gave up the lock and its handle to the entry without synchronizing with the scan, and the
+    /// scan then saw an entry that seemed locked but that nobody had a handle to.
+    ///
+    /// The race doesn't hit every time. The test gives it two seconds. Without the fix, that was enough
+    /// in every run on an idle machine and in about three of four runs on a busy one.
+    #[test]
+    fn dropping_a_pending_async_lock_while_another_thread_looks_for_entries_to_evict() {
+        use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Context;
+        use std::time::{Duration, Instant};
+
+        let map = Arc::new(LockableHashMap::<i64, String>::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let dropping_thread = std::thread::spawn({
+            let map = Arc::clone(&map);
+            let stop = Arc::clone(&stop);
+            move || {
+                let waker = futures::task::noop_waker();
+                let mut context = Context::from_waker(&waker);
+                let mut round = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    round = round.wrapping_add(1);
+                    let mut guard = map
+                        .blocking_lock(1, SyncLimit::no_limit())
+                        .infallible_unwrap();
+                    guard.insert(String::from("value"));
+                    let mut waiter = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
+                    assert!(waiter.as_mut().poll(&mut context).is_pending());
+                    // The lock goes to the waiter ...
+                    std::mem::drop(guard);
+                    for _ in 0..(round % 32) {
+                        std::hint::spin_loop();
+                    }
+                    // ... who gives up
+                    std::mem::drop(waiter);
+                }
+            }
+        });
+        let evicting_thread = std::thread::spawn({
+            let map = Arc::clone(&map);
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = map.try_lock(
+                        2,
+                        SyncLimit::SoftLimit {
+                            max_entries: 1.try_into().unwrap(),
+                            // Keep the entry and give up on locking key 2
+                            on_evict: |_entries| Err::<(), ()>(()),
+                        },
+                    );
+                }
+            }
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2)
+            && !dropping_thread.is_finished()
+            && !evicting_thread.is_finished()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let evicting_thread_result = evicting_thread.join();
+        let dropping_thread_result = dropping_thread.join();
+        assert!(
+            evicting_thread_result.is_ok(),
+            "The thread making locking calls with a limit panicked"
+        );
+        assert!(
+            dropping_thread_result.is_ok(),
+            "The thread dropping lock futures panicked"
+        );
     }
 }
