@@ -1032,7 +1032,12 @@ where
         now: Instant,
         duration: Duration,
     ) -> impl Iterator<Item = Guard<K, V, LockableLruCacheConfig<Time>, S>> {
-        let cutoff = now - duration;
+        // An [Instant] can't go back from `now` by an arbitrary duration. How far it can go depends on the platform,
+        // and `now - duration` panics if it can't, for example for [Duration::MAX]. The cutoff would then be earlier
+        // than any [Instant] that an entry can carry, so no entry was unlocked for that long.
+        let Some(cutoff) = now.checked_sub(duration) else {
+            return Vec::new().into_iter();
+        };
         LockableMapImpl::lock_all_unlocked(this, &move |entry: &CacheEntry<V>| {
             entry.last_unlocked <= cutoff
         })
