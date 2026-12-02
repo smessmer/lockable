@@ -4,6 +4,7 @@ Version 0.3.0
 * Updated dependency versions
 * Internal code modernizations, use never type
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
+* Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
 
 
 Version 0.2.0
