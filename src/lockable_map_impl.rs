@@ -530,6 +530,9 @@ where
     /// *Warning*: This locks in an arbitrary order and is prone to deadlocks if processing any stream entry
     /// waits for other locks. A common pitfall is calling `.collect()` on the stream, which holds locks until
     /// all locks, in an arbitrary order, are locked.
+    ///
+    /// The stream only locks an entry when it returns it, unless it has to wait for the entry. And it doesn't make
+    /// the task yield between entries that it can lock right away.
     pub async fn lock_all_entries<S: Borrow<Self> + Clone>(
         this: S,
     ) -> impl Stream<Item = Guard<K, V, C, S>> {
@@ -552,10 +555,28 @@ where
                 // We can only do this now that `entries` is unlocked. If we did it above and creating the
                 // handle for a later entry panicked, e.g. in `key.clone()`, the handles created so far
                 // would get dropped and would try to lock `entries` again.
-                let handle = EntryHandle::new(this.clone(), key, mutex);
+                let mut handle = EntryHandle::new(this.clone(), key, mutex);
                 async move {
-                    let guard = handle.mutex().lock_owned().await;
-                    let guard = handle.into_guard(guard);
+                    // If nobody else has the entry locked, lock it right away instead of going through tokio's lock future.
+                    // tokio's lock future makes the task yield when the task has used up its cooperative budget, and
+                    // since tokio 1.54 it has already locked the mutex when it does that. [FuturesUnordered] would then
+                    // go on to the futures of other entries, which would lock their entries the same way, long before
+                    // the stream returns them. It would also poll them again each time the task comes back, which made
+                    // consuming the stream take quadratic time.
+                    let guard = match handle.try_lock() {
+                        Ok(guard) => guard,
+                        Err(unchanged_handle) => {
+                            // Somebody else has the entry locked. We have to wait for it, and that does go through
+                            // tokio's lock future. So what is said above still holds for entries that the stream
+                            // has to wait for and then gets while the task has no budget left.
+                            //
+                            // The handle goes back into the variable it came from, so that this future doesn't need
+                            // space for a second handle.
+                            handle = unchanged_handle;
+                            let guard = handle.mutex().lock_owned().await;
+                            handle.into_guard(guard)
+                        }
+                    };
                     if guard.value().is_some() {
                         Some(guard)
                     } else {
@@ -725,7 +746,7 @@ where
 /// [LockableMapImpl::async_lock] or the stream returned by [LockableMapImpl::lock_all_entries] gets dropped,
 /// or because [LockableMapImpl::blocking_lock] panics.
 ///
-/// If the lock request does get the lock, [Self::into_guard] turns the [EntryHandle] into a [Guard], which then is responsible for the entry.
+/// If the lock request does get the lock, [Self::try_lock] or [Self::into_guard] turns the [EntryHandle] into a [Guard], which then is responsible for the entry.
 ///
 /// Dropping an [EntryHandle] locks `entries`, so it must not get dropped while the current thread holds a lock on `entries`.
 /// That includes user code that runs while we hold `entries`, e.g. the waker that gets called when we unlock an entry
@@ -778,6 +799,23 @@ where
             .as_ref()
             .expect("The self.inner field must always be set unless this was already destructed")
             .mutex
+    }
+
+    /// Lock the entry if it isn't locked at the moment and turn the handle into a [Guard].
+    /// If the entry is locked, this returns the handle unchanged.
+    #[inline]
+    fn try_lock(mut self) -> Result<Guard<K, V, C, S>, Self> {
+        let EntryHandleInner { map, key, mutex } = self
+            .inner
+            .take()
+            .expect("The self.inner field must always be set unless this was already destructed");
+        match mutex.try_lock_owned() {
+            Ok(guard) => Ok(Guard::new(map, key, guard)),
+            Err(mutex) => {
+                self.inner = Some(EntryHandleInner { map, key, mutex });
+                Err(self)
+            }
+        }
     }
 
     /// Turn the handle into a [Guard]. `guard` must be the result of locking [Self::mutex].

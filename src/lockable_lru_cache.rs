@@ -824,6 +824,12 @@ where
     /// - If that thread/task removes the entry => the stream will not return it
     /// - If the entry was not pre-existing and that thread/task does not create it => the stream will not return it.
     ///
+    /// The stream doesn't make your task yield between entries that it can lock right away. A loop over
+    /// the stream that doesn't await anything else therefore runs until the stream is over or every entry
+    /// that is left is locked by somebody else. In that time, other tasks on the same thread don't get to
+    /// run and a timeout around the loop can't interrupt it. If you process many entries this way, yield
+    /// now and then, for example with `tokio::task::yield_now().await`.
+    ///
     /// *Warning:* This function is risky for deadlocks since it locks in an arbitrary order.
     /// This is fine if you process all stream entries without waiting for other locks and immedately
     /// free the locked entries, but if processing a stream entry waits for other locks (or you do
@@ -876,6 +882,12 @@ where
     /// an `Arc<LockableLruCache>` instead of a [LockableLruCache] and returns a
     /// [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that
     /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around or cloned.
+    ///
+    /// The stream doesn't make your task yield between entries that it can lock right away. A loop over
+    /// the stream that doesn't await anything else therefore runs until the stream is over or every entry
+    /// that is left is locked by somebody else. In that time, other tasks on the same thread don't get to
+    /// run and a timeout around the loop can't interrupt it. If you process many entries this way, yield
+    /// now and then, for example with `tokio::task::yield_now().await`.
     ///
     /// *Warning:* This function is risky for deadlocks since it locks in an arbitrary order.
     /// This is fine if you process all stream entries without waiting for other locks and immedately
