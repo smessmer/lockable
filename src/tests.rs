@@ -2651,6 +2651,105 @@ macro_rules! instantiate_lockable_tests {
 
                 $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
             }
+
+            mod after_a_leak {
+                // A guard can get leaked, e.g. with `std::mem::forget`, and so can a future or stream that is waiting to lock an entry.
+                // Their destructors never run, so they never give up their reference to the entry, and a leaked guard never unlocks it.
+                // `into_entries_unordered` can't return such an entry. It panics when it gets to it, and the message has to say why.
+
+                use super::*;
+
+                #[test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                fn guard_of_an_entry_with_value() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let mut guard = map.blocking_lock(4, SyncLimit::no_limit()).unwrap();
+                    guard.insert(String::from("Value"));
+                    std::mem::forget(guard);
+
+                    // The entry is still in the map, and the leaked guard still has it locked
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert!(map.try_lock(4, SyncLimit::no_limit()).unwrap().is_none(), "The entry isn't locked anymore");
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                fn guard_of_an_entry_without_value() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.blocking_lock(4, SyncLimit::no_limit()).unwrap();
+                    assert!(guard.value().is_none());
+                    std::mem::forget(guard);
+
+                    // The entry is still in the map although it doesn't have a value, and the leaked guard still has it locked
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert!(map.try_lock(4, SyncLimit::no_limit()).unwrap().is_none(), "The entry isn't locked anymore");
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[tokio::test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                async fn async_lock_future_that_was_waiting_for_the_lock() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // Somebody else starts waiting for the same key, and that future gets leaked
+                    let mut waiter = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+                    std::mem::forget(waiter);
+
+                    // The key gets unlocked without having gotten a value. Its entry stays in the map because the leaked
+                    // future still has a reference to it.
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[tokio::test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                async fn lock_all_entries_stream_that_was_waiting_for_a_lock() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // A stream starts waiting for the key, and the stream gets leaked
+                    let mut stream = map.lock_all_entries().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
+                    std::mem::forget(stream);
+
+                    // The key gets unlocked without having gotten a value. Its entry stays in the map because the leaked
+                    // stream still has a reference to it.
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[test]
+                fn owned_guard_keeps_the_map_in_its_arc() {
+                    // An owned guard has a reference to the Arc of the map. After one got leaked, the map can't be
+                    // taken out of its Arc anymore, so `into_entries_unordered` can't be called and can't panic for it.
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    let mut guard = map.blocking_lock_owned(4, SyncLimit::no_limit()).unwrap();
+                    guard.insert(String::from("Value"));
+                    std::mem::forget(guard);
+
+                    // The leaked guard still has the entry locked
+                    assert!(map.try_lock(4, SyncLimit::no_limit()).unwrap().is_none(), "The entry isn't locked anymore");
+
+                    assert!(Arc::into_inner(map).is_none(), "The map could be taken out of its Arc");
+                }
+            }
         }
 
         mod lock_all_entries {
