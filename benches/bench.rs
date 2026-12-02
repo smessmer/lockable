@@ -1,6 +1,10 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use lockable::LockPool;
+use futures::StreamExt;
+#[cfg(feature = "lru")]
+use lockable::LockableLruCache;
+use lockable::{InfallibleUnwrap, LockPool, LockableHashMap, SyncLimit};
 use std::hint::black_box;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -97,6 +101,147 @@ pub fn multi_thread_lock_unlock(c: &mut Criterion) {
     });
 }
 
+pub fn lock_all_entries(c: &mut Criterion) {
+    const NUM_ENTRIES: i64 = 1000;
+
+    let mut g = c.benchmark_group("lock_all_entries (1000 entries, consume the stream)");
+    g.bench_function("LockableHashMap", |b| {
+        let map = hash_map_with_entries(NUM_ENTRIES);
+        b.iter(|| {
+            futures::executor::block_on(async {
+                let stream = map.lock_all_entries().await;
+                black_box(stream.count().await)
+            })
+        })
+    });
+    #[cfg(feature = "lru")]
+    g.bench_function("LockableLruCache", |b| {
+        let cache = lru_cache_with_entries(NUM_ENTRIES);
+        b.iter(|| {
+            futures::executor::block_on(async {
+                let stream = cache.lock_all_entries().await;
+                black_box(stream.count().await)
+            })
+        })
+    });
+    // In a tokio task, the task's cooperative budget comes into play
+    g.bench_function("LockableHashMap (owned, in a tokio task)", |b| {
+        let map = Arc::new(hash_map_with_entries(NUM_ENTRIES));
+        b.to_async(tokio::runtime::Runtime::new().unwrap())
+            .iter(|| {
+                let map = Arc::clone(&map);
+                async move {
+                    let task = tokio::spawn(async move {
+                        let stream = map.lock_all_entries_owned().await;
+                        stream.count().await
+                    });
+                    black_box(task.await.unwrap())
+                }
+            })
+    });
+    g.finish();
+}
+
+/// A [SyncLimit::SoftLimit] of `$max_entries` entries. The entries that it evicts get removed.
+macro_rules! soft_limit {
+    ($max_entries: expr) => {
+        SyncLimit::SoftLimit {
+            max_entries: $max_entries,
+            on_evict: |entries| {
+                for mut entry in entries {
+                    entry.remove();
+                }
+                Ok::<(), !>(())
+            },
+        }
+    };
+}
+
+pub fn lock_with_soft_limit(c: &mut Criterion) {
+    const NUM_ENTRIES: i64 = 1000;
+    let limit = NonZeroUsize::new(NUM_ENTRIES as usize).unwrap();
+
+    let mut g = c.benchmark_group("blocking_lock with SoftLimit (1000 entries, limit 1000)");
+    g.bench_function("LockableHashMap (new key, evicts one)", |b| {
+        let map = hash_map_with_entries(NUM_ENTRIES);
+        let mut next_key = NUM_ENTRIES;
+        b.iter(|| {
+            let mut guard = map
+                .blocking_lock(black_box(next_key), soft_limit!(limit))
+                .infallible_unwrap();
+            guard.insert(next_key);
+            next_key += 1;
+        })
+    });
+    // Locking a key that has an entry doesn't add an entry, so nothing gets evicted
+    g.bench_function("LockableHashMap (existing key)", |b| {
+        let map = hash_map_with_entries(NUM_ENTRIES);
+        let mut key = 0;
+        b.iter(|| {
+            let guard = map
+                .blocking_lock(black_box(key), soft_limit!(limit))
+                .infallible_unwrap();
+            black_box(guard.value());
+            key = (key + 1) % NUM_ENTRIES;
+        })
+    });
+    #[cfg(feature = "lru")]
+    g.bench_function("LockableLruCache (new key, evicts one)", |b| {
+        let cache = lru_cache_with_entries(NUM_ENTRIES);
+        let mut next_key = NUM_ENTRIES;
+        b.iter(|| {
+            let mut guard = cache
+                .blocking_lock(black_box(next_key), soft_limit!(limit))
+                .infallible_unwrap();
+            guard.insert(next_key);
+            next_key += 1;
+        })
+    });
+    #[cfg(feature = "lru")]
+    g.bench_function("LockableLruCache (existing key)", |b| {
+        let cache = lru_cache_with_entries(NUM_ENTRIES);
+        let mut key = 0;
+        b.iter(|| {
+            let guard = cache
+                .blocking_lock(black_box(key), soft_limit!(limit))
+                .infallible_unwrap();
+            black_box(guard.value());
+            key = (key + 1) % NUM_ENTRIES;
+        })
+    });
+    #[cfg(feature = "lru")]
+    g.bench_function("LockableLruCache (new key, 500 locked)", |b| {
+        let cache = LockableLruCache::<i64, i64>::new();
+        // The first 500 keys stay locked. They are the least recently used entries, so each call
+        // steps over them before it finds an entry that it can evict.
+        let locked_guards: Vec<_> = (0..NUM_ENTRIES / 2)
+            .map(|key| {
+                let mut guard = cache
+                    .blocking_lock(key, SyncLimit::no_limit())
+                    .infallible_unwrap();
+                guard.insert(key);
+                guard
+            })
+            .collect();
+        for key in NUM_ENTRIES / 2..NUM_ENTRIES {
+            cache
+                .blocking_lock(key, SyncLimit::no_limit())
+                .infallible_unwrap()
+                .insert(key);
+        }
+        let mut next_key = NUM_ENTRIES;
+        b.iter(|| {
+            let mut guard = cache
+                .blocking_lock(black_box(next_key), soft_limit!(limit))
+                .infallible_unwrap();
+            guard.insert(next_key);
+            next_key += 1;
+        });
+        std::mem::drop(locked_guards);
+    });
+    g.finish();
+}
+
 fn spawn_threads(num: usize, func: impl Fn(usize) + Send + Sync) {
     thread::scope(|s| {
         for _ in 0..num {
@@ -105,10 +250,36 @@ fn spawn_threads(num: usize, func: impl Fn(usize) + Send + Sync) {
     });
 }
 
+/// A map with the keys `0..num_entries`, each with its key as value
+fn hash_map_with_entries(num_entries: i64) -> LockableHashMap<i64, i64> {
+    let map = LockableHashMap::new();
+    for key in 0..num_entries {
+        map.blocking_lock(key, SyncLimit::no_limit())
+            .infallible_unwrap()
+            .insert(key);
+    }
+    map
+}
+
+/// A cache with the keys `0..num_entries`, each with its key as value
+#[cfg(feature = "lru")]
+fn lru_cache_with_entries(num_entries: i64) -> LockableLruCache<i64, i64> {
+    let cache = LockableLruCache::new();
+    for key in 0..num_entries {
+        cache
+            .blocking_lock(key, SyncLimit::no_limit())
+            .infallible_unwrap()
+            .insert(key);
+    }
+    cache
+}
+
 criterion_group!(
     benches,
     hashmap,
     single_thread_lock_unlock,
     multi_thread_lock_unlock,
+    lock_all_entries,
+    lock_with_soft_limit,
 );
 criterion_main!(benches);
