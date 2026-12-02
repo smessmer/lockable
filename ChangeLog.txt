@@ -12,6 +12,7 @@ Version 0.3.0
 * Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
 * Fix a panic in LockableLruCache::lock_entries_unlocked_for_at_least for durations that can't be subtracted from the current time, e.g. Duration::MAX (https://github.com/smessmer/lockable/pull/16)
 * Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
+* LockableHashMap, LockableLruCache, LockPool, their guards and the futures of their async functions can now be used from other threads with keys and values that are Send but not Sync (https://github.com/smessmer/lockable/pull/22)
 
 
 Version 0.2.0
