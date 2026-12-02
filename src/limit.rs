@@ -46,7 +46,7 @@ use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
 /// // Lock a third entry but set a limit of 2 entries
 /// // Collect any evicted entries in the `evicted` vector
 /// let evicted = Rc::new(RefCell::new(vec![]));
-/// let guard = lockable_map.async_lock(4, AsyncLimit::SoftLimit {
+/// let guard = lockable_map.async_lock(6, AsyncLimit::SoftLimit {
 ///   max_entries: 2.try_into().unwrap(),
 ///   on_evict: async |entries| {
 ///     let evicted = Rc::clone(&evicted);
@@ -199,7 +199,7 @@ where
 /// // Lock a third entry but set a limit of 2 entries
 /// // Collect any evicted entries in the `evicted` vector
 /// let mut evicted = vec![];
-/// let guard = lockable_map.blocking_lock(4, SyncLimit::SoftLimit {
+/// let guard = lockable_map.blocking_lock(6, SyncLimit::SoftLimit {
 ///   max_entries: 2.try_into().unwrap(),
 ///   on_evict: |entries| {
 ///     for mut entry in entries {
