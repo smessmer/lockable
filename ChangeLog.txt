@@ -7,6 +7,7 @@ Version 0.3.0
 * Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
 * Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
 * lock_all_entries streams don't make the task yield anymore between entries that aren't locked (https://github.com/smessmer/lockable/pull/14)
+* Fix a locking call with a limit evicting all entries instead of one while a lock_all_entries stream is alive (https://github.com/smessmer/lockable/pull/15)
 
 
 Version 0.2.0
