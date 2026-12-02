@@ -19,6 +19,8 @@ impl<T> PrimaryArc<T> {
     /// Clone the [PrimaryArc] into a [ReplicaArc].
     #[inline]
     pub fn clone(&self) -> ReplicaArc<T> {
+        #[cfg(test)]
+        NUM_REPLICAS_MADE_ON_THIS_THREAD.with(|num| num.set(num.get() + 1));
         ReplicaArc {
             inner: Arc::clone(&self.inner),
         }
@@ -33,6 +35,20 @@ impl<T> PrimaryArc<T> {
     pub fn into_inner(this: Self) -> Option<T> {
         Arc::into_inner(this.inner)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NUM_REPLICAS_MADE_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of [ReplicaArc]s that [PrimaryArc::clone] has made on the current thread so far.
+///
+/// Each of them costs an atomic increment and later an atomic decrement of the reference count of an entry.
+/// Tests use this to find out for how many entries some code did that.
+#[cfg(test)]
+pub fn num_replicas_made_on_this_thread() -> usize {
+    NUM_REPLICAS_MADE_ON_THIS_THREAD.with(|num| num.get())
 }
 
 /// A [ReplicaArc] is an [Arc] that cannot be cloned further.

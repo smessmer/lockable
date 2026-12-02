@@ -2481,6 +2481,252 @@ macro_rules! instantiate_lockable_tests {
 
                 $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
             }
+
+            mod locked_entries_in_front_of_the_entry_to_evict {
+                // A locking call with a limit goes through the entries in the order in which they get evicted, and it
+                // steps over the ones that are locked. It holds the map-wide mutex while it does that, and there can be
+                // many locked entries in front of the first one that it can evict. It must not make a reference to each
+                // of them, which costs an atomic increment and decrement of the entry's reference count.
+                //
+                // The tests count these references: The locking call must make as many of them as the same call
+                // makes in a map that has only the entry that gets evicted.
+
+                use super::*;
+
+                const NUM_LOCKED: isize = 100;
+
+                /// Sets up a map with `num_locked` locked entries that come first in the order in which entries get
+                /// evicted, and one unlocked entry after them. Then it locks a new key with a limit that makes the call
+                /// evict one entry, which has to be the unlocked one.
+                /// Returns the number of references to entries that the locking call made.
+                fn evict_the_entry_behind_the_locked_ones_sync<S>(locking: &impl SyncLocking<S, isize, String>, num_locked: isize) -> usize
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    for key in 0..=num_locked {
+                        locking.lock(&map, key).insert(format!("Value {key}"));
+                    }
+                    let keys_in_eviction_order = map.borrow().keys_with_entries_or_locked();
+                    let unlocked_key = *keys_in_eviction_order.last().unwrap();
+                    let guards: Vec<_> = keys_in_eviction_order[..num_locked as usize]
+                        .iter()
+                        .map(|key| locking.lock(&map, *key))
+                        .collect();
+                    // In an LRU cache, locking the other entries made them the most recently used ones.
+                    // Using the entry that stays unlocked puts it behind them again.
+                    std::mem::drop(locking.lock(&map, unlocked_key));
+                    assert_eq!(Some(&unlocked_key), map.borrow().keys_with_entries_or_locked().last());
+                    assert_eq!(num_locked as usize + 1, map.borrow().num_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let replicas_before = $crate::utils::primary_arc::num_replicas_made_on_this_thread();
+                    let guard = locking.lock_with_limit(&map, num_locked + 1, num_locked as usize + 1, &mut evicted).expect("The key is locked");
+                    let replicas_made = $crate::utils::primary_arc::num_replicas_made_on_this_thread() - replicas_before;
+                    assert_eq!(vec![unlocked_key], evicted);
+                    std::mem::drop(guard);
+                    std::mem::drop(guards);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        (0..=num_locked).filter(|key| *key != unlocked_key).map(|key| (key, format!("Value {key}"))).collect(),
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                    replicas_made
+                }
+
+                /// See [evict_the_entry_behind_the_locked_ones_sync]
+                async fn evict_the_entry_behind_the_locked_ones_async<S>(locking: &impl AsyncLocking<S, isize, String>, num_locked: isize) -> usize
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    for key in 0..=num_locked {
+                        locking.lock(&map, key).await.insert(format!("Value {key}"));
+                    }
+                    let keys_in_eviction_order = map.borrow().keys_with_entries_or_locked();
+                    let unlocked_key = *keys_in_eviction_order.last().unwrap();
+                    let mut guards = vec![];
+                    for key in &keys_in_eviction_order[..num_locked as usize] {
+                        guards.push(locking.lock(&map, *key).await);
+                    }
+                    // In an LRU cache, locking the other entries made them the most recently used ones.
+                    // Using the entry that stays unlocked puts it behind them again.
+                    std::mem::drop(locking.lock(&map, unlocked_key).await);
+                    assert_eq!(Some(&unlocked_key), map.borrow().keys_with_entries_or_locked().last());
+                    assert_eq!(num_locked as usize + 1, map.borrow().num_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let replicas_before = $crate::utils::primary_arc::num_replicas_made_on_this_thread();
+                    let guard = locking.lock_with_limit(&map, num_locked + 1, num_locked as usize + 1, &mut evicted).await.expect("The key is locked");
+                    let replicas_made = $crate::utils::primary_arc::num_replicas_made_on_this_thread() - replicas_before;
+                    assert_eq!(vec![unlocked_key], evicted);
+                    std::mem::drop(guard);
+                    std::mem::drop(guards);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        (0..=num_locked).filter(|key| *key != unlocked_key).map(|key| (key, format!("Value {key}"))).collect(),
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                    replicas_made
+                }
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let replicas_made_without_locked_entries = evict_the_entry_behind_the_locked_ones_sync(&locking, 0);
+                    let replicas_made_with_locked_entries = evict_the_entry_behind_the_locked_ones_sync(&locking, NUM_LOCKED);
+                    assert_eq!(
+                        replicas_made_without_locked_entries,
+                        replicas_made_with_locked_entries,
+                        "The locking call made references to the {NUM_LOCKED} locked entries that it stepped over",
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let replicas_made_without_locked_entries = evict_the_entry_behind_the_locked_ones_async(&locking, 0).await;
+                    let replicas_made_with_locked_entries = evict_the_entry_behind_the_locked_ones_async(&locking, NUM_LOCKED).await;
+                    assert_eq!(
+                        replicas_made_without_locked_entries,
+                        replicas_made_with_locked_entries,
+                        "The locking call made references to the {NUM_LOCKED} locked entries that it stepped over",
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod unlocked_entry_that_a_lock_request_has_a_reference_to {
+                // A lock request that has looked an entry up but hasn't locked it yet has a reference to it.
+                // That entry isn't locked, so it can get evicted like any other entry that isn't locked.
+                // The tests get there with `LockableMapImpl::hold_entry_without_locking_it`.
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+                    let guard_2 = locking.lock(&map, 2);
+                    // Somebody has a reference to entry 1 but hasn't locked it
+                    let reference_to_entry_1 = $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(&map.borrow().map_impl, &1).unwrap();
+                    assert_eq!(2, map.borrow().num_entries_or_locked());
+
+                    // Entry 2 is locked, so entry 1 is the only one that can get evicted.
+                    let mut evicted = vec![];
+                    let guard_3 = locking.lock_with_limit(&map, 3, 2, &mut evicted).expect("The key is locked");
+                    assert_eq!(vec![1], evicted);
+                    std::mem::drop(guard_3);
+                    std::mem::drop(reference_to_entry_1);
+                    std::mem::drop(guard_2);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+                    let guard_2 = locking.lock(&map, 2).await;
+                    // Somebody has a reference to entry 1 but hasn't locked it
+                    let reference_to_entry_1 = $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(&map.borrow().map_impl, &1).unwrap();
+                    assert_eq!(2, map.borrow().num_entries_or_locked());
+
+                    // Entry 2 is locked, so entry 1 is the only one that can get evicted.
+                    let mut evicted = vec![];
+                    let guard_3 = locking.lock_with_limit(&map, 3, 2, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(vec![1], evicted);
+                    std::mem::drop(guard_3);
+                    std::mem::drop(reference_to_entry_1);
+                    std::mem::drop(guard_2);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![(2, String::from("Value 2"))],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
+            mod unlocked_entry_without_value_in_front_of_the_entry_to_evict {
+                // An entry that has no value and isn't locked is in the map while a lock request has a reference to
+                // it. It doesn't count as an entry that can get evicted, so it gets skipped.
+
+                use super::*;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).insert(String::from("Value 1"));
+                    locking.lock(&map, 2).insert(String::from("Value 2"));
+                    let keys_in_eviction_order = map.borrow().keys_with_entries_or_locked();
+                    let (first_key, second_key) = (keys_in_eviction_order[0], keys_in_eviction_order[1]);
+                    // Somebody has a reference to the first entry but hasn't locked it
+                    let reference_to_first_entry = $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(&map.borrow().map_impl, &first_key).unwrap();
+                    // The first entry loses its value. It still has to stay in the map for as long as somebody has a reference to it.
+                    locking.lock(&map, first_key).remove();
+                    // In an LRU cache, that made the first entry the most recently used one. Using the second entry puts it behind it again.
+                    std::mem::drop(locking.lock(&map, second_key));
+                    assert_eq!(vec![first_key, second_key], map.borrow().keys_with_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let guard_3 = locking.lock_with_limit(&map, 3, 2, &mut evicted).expect("The key is locked");
+                    assert_eq!(vec![second_key], evicted);
+                    std::mem::drop(guard_3);
+                    std::mem::drop(reference_to_first_entry);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    locking.lock(&map, 1).await.insert(String::from("Value 1"));
+                    locking.lock(&map, 2).await.insert(String::from("Value 2"));
+                    let keys_in_eviction_order = map.borrow().keys_with_entries_or_locked();
+                    let (first_key, second_key) = (keys_in_eviction_order[0], keys_in_eviction_order[1]);
+                    // Somebody has a reference to the first entry but hasn't locked it
+                    let reference_to_first_entry = $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(&map.borrow().map_impl, &first_key).unwrap();
+                    // The first entry loses its value. It still has to stay in the map for as long as somebody has a reference to it.
+                    locking.lock(&map, first_key).await.remove();
+                    // In an LRU cache, that made the first entry the most recently used one. Using the second entry puts it behind it again.
+                    std::mem::drop(locking.lock(&map, second_key).await);
+                    assert_eq!(vec![first_key, second_key], map.borrow().keys_with_entries_or_locked());
+
+                    let mut evicted = vec![];
+                    let guard_3 = locking.lock_with_limit(&map, 3, 2, &mut evicted).await.expect("The key is locked");
+                    assert_eq!(vec![second_key], evicted);
+                    std::mem::drop(guard_3);
+                    std::mem::drop(reference_to_first_entry);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        vec![],
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
         }
 
         mod keys_with_entries_or_locked {
