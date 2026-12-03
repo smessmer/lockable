@@ -181,7 +181,6 @@ impl LockableMapConfig for LockableHashMapConfig {
 ///
 /// Under the hood, a [LockableHashMap] is a [std::collections::HashMap] of [Mutex](tokio::sync::Mutex)es, with some logic making sure that
 /// empty entries can also be locked and that there aren't any race conditions when adding or removing entries.
-#[derive(Debug)]
 pub struct LockableHashMap<K, V>
 where
     K: Eq + PartialEq + Hash + Clone,
@@ -558,16 +557,18 @@ where
     /// # Ok::<(), !>(())}).unwrap();
     /// ```
     #[inline]
-    pub async fn try_lock_owned_async<E, F, OnEvictFn>(
+    pub fn try_lock_owned_async<E, F, OnEvictFn>(
         self: &Arc<Self>,
         key: K,
         limit: <Self as Lockable<K, V>>::AsyncLimitOwned<OnEvictFn, E, F>,
-    ) -> Result<Option<<Self as Lockable<K, V>>::OwnedGuard>, E>
+    ) -> impl Future<Output = Result<Option<<Self as Lockable<K, V>>::OwnedGuard>, E>>
+    + use<K, V, E, F, OnEvictFn>
     where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<<Self as Lockable<K, V>>::OwnedGuard>) -> F,
     {
-        LockableMapImpl::try_lock_async(Arc::clone(self), key, limit).await
+        // This isn't an `async fn` because its future would borrow `self`. This future has its own clone of the [Arc].
+        LockableMapImpl::try_lock_async(Arc::clone(self), key, limit)
     }
 
     /// Lock a key and return a guard with any potential map entry for that key.
@@ -649,16 +650,17 @@ where
     /// # Ok::<(), !>(())}).unwrap();
     /// ```
     #[inline]
-    pub async fn async_lock_owned<E, F, OnEvictFn>(
+    pub fn async_lock_owned<E, F, OnEvictFn>(
         self: &Arc<Self>,
         key: K,
         limit: <Self as Lockable<K, V>>::AsyncLimitOwned<OnEvictFn, E, F>,
-    ) -> Result<<Self as Lockable<K, V>>::OwnedGuard, E>
+    ) -> impl Future<Output = Result<<Self as Lockable<K, V>>::OwnedGuard, E>> + use<K, V, E, F, OnEvictFn>
     where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<<Self as Lockable<K, V>>::OwnedGuard>) -> F,
     {
-        LockableMapImpl::async_lock(Arc::clone(self), key, limit).await
+        // This isn't an `async fn` because its future would borrow `self`. This future has its own clone of the [Arc].
+        LockableMapImpl::async_lock(Arc::clone(self), key, limit)
     }
 
     /// Consumes the hash map and returns an iterator over all of its entries.
@@ -862,10 +864,12 @@ where
     /// assert!(entries.contains(&(5, String::from("Value 5"))));
     /// # Ok::<(), !>(())}).unwrap();
     /// ```
-    pub async fn lock_all_entries_owned(
+    pub fn lock_all_entries_owned(
         self: &Arc<Self>,
-    ) -> impl Stream<Item = <Self as Lockable<K, V>>::OwnedGuard> + use<K, V> {
-        LockableMapImpl::lock_all_entries(Arc::clone(self)).await
+    ) -> impl Future<Output = impl Stream<Item = <Self as Lockable<K, V>>::OwnedGuard> + use<K, V>>
+    + use<K, V> {
+        // This isn't an `async fn` because its future would borrow `self`. This future has its own clone of the [Arc].
+        LockableMapImpl::lock_all_entries(Arc::clone(self))
     }
 }
 
@@ -875,6 +879,20 @@ where
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Not derived: `#[derive(Debug)]` would require `K: Debug` and `V: Debug`, but the output shows neither keys nor values.
+// The output is the same as that of the derived implementation. It must not lock the map-wide mutex, because `Debug`
+// can get called from anywhere, also from code that runs while that mutex is locked.
+impl<K, V> Debug for LockableHashMap<K, V>
+where
+    K: Eq + PartialEq + Hash + Clone,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockableHashMap")
+            .field("map_impl", &self.map_impl)
+            .finish()
     }
 }
 
