@@ -3,6 +3,7 @@ Version 0.3.0
 * MSRV is now Rust 1.100
 * Updated dependency versions
 * Internal code modernizations
+* Minor performance optimizations
 * Breaking change: remove the lockable::Never type, locking calls with SyncLimit::no_limit() or AsyncLimit::no_limit() now return Result<_, !> instead of Result<_, Never>. Code that names lockable::Never has to use ! instead, which is the same type as std::convert::Infallible (https://github.com/smessmer/lockable/pull/29)
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
 * Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
@@ -15,6 +16,7 @@ Version 0.3.0
 * Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
 * The futures of async_lock_owned, try_lock_owned_async and lock_all_entries_owned don't borrow the Arc anymore, so they can be spawned (https://github.com/smessmer/lockable/pull/17)
 * LockableHashMap and LockableLruCache implement Debug without K: Debug and V: Debug, and LockPool implements Debug (https://github.com/smessmer/lockable/pull/17)
+* LockableHashMap, LockableLruCache, LockPool, their guards and the futures of their async functions can now be used from other threads with keys and values that are Send but not Sync (https://github.com/smessmer/lockable/pull/22)
 * Fix try_lock returning None for a key that nobody has locked while LockableLruCache::lock_entries_unlocked_for_at_least or a locking call with a limit looks at its entry (https://github.com/smessmer/lockable/pull/26)
 
 
