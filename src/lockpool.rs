@@ -1,8 +1,10 @@
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 
+use super::guard::Guard;
 use super::limit::{AsyncLimit, SyncLimit};
-use super::lockable_hash_map::LockableHashMap;
+use super::lockable_hash_map::{LockableHashMap, LockableHashMapConfig};
+use super::lockable_map_impl::LockableMapImpl;
 use super::lockable_trait::Lockable;
 use super::utils::never::InfallibleUnwrap;
 
@@ -44,6 +46,17 @@ use super::utils::never::InfallibleUnwrap;
 /// Under the hood, a [LockPool] is a [LockableHashMap] with `()` as a value type, i.e. `LockPool<K>` is just a wrapper
 /// around `LockableHashMap<K, ()>` with a simpler API. If you need more complex functionalities, please look at
 /// [LockableHashMap].
+///
+/// A guard of a [LockPool] only holds the lock for its key. Unlike a guard of a [LockableHashMap], it has no value
+/// that could be read, inserted or removed:
+///
+/// ```compile_fail,E0599
+/// use lockable::LockPool;
+///
+/// let pool = LockPool::new();
+/// let mut guard = pool.blocking_lock(4);
+/// guard.insert(());
+/// ```
 pub struct LockPool<K>
 where
     K: Eq + PartialEq + Hash + Clone,
@@ -55,33 +68,42 @@ impl<K> Lockable<K, ()> for LockPool<K>
 where
     K: Eq + PartialEq + Hash + Clone,
 {
+    /// The guard returned by [LockPool::blocking_lock], [LockPool::try_lock] and [LockPool::async_lock],
+    /// see [LockPoolGuard].
     type Guard<'a>
-        = <LockableHashMap<K, ()> as Lockable<K, ()>>::Guard<'a>
+        = LockPoolGuard<'a, K>
     where
         K: 'a;
 
-    type OwnedGuard = <LockableHashMap<K, ()> as Lockable<K, ()>>::OwnedGuard;
+    // Owned locking functions would need a guard type of their own that wraps the owned guard of the
+    // map, as LockPoolGuard does for the borrowed one, so that they don't hand out its value API.
+    /// [LockPool] has no functions that return an owned guard, so this is the never type `!`.
+    type OwnedGuard = !;
 
+    /// The functions of [LockPool] don't take a limit, so this is the never type `!`.
     type SyncLimit<'a, OnEvictFn, E>
-        = <LockableHashMap<K, ()> as Lockable<K, ()>>::SyncLimit<'a, OnEvictFn, E>
+        = !
     where
         OnEvictFn: FnMut(Vec<Self::Guard<'a>>) -> Result<(), E>,
         K: 'a;
 
+    /// The functions of [LockPool] don't take a limit, so this is the never type `!`.
     type SyncLimitOwned<OnEvictFn, E>
-        = <LockableHashMap<K, ()> as Lockable<K, ()>>::SyncLimitOwned<OnEvictFn, E>
+        = !
     where
         OnEvictFn: FnMut(Vec<Self::OwnedGuard>) -> Result<(), E>;
 
+    /// The functions of [LockPool] don't take a limit, so this is the never type `!`.
     type AsyncLimit<'a, OnEvictFn, E, F>
-        = <LockableHashMap<K, ()> as Lockable<K, ()>>::AsyncLimit<'a, OnEvictFn, E, F>
+        = !
     where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Self::Guard<'a>>) -> F,
         K: 'a;
 
+    /// The functions of [LockPool] don't take a limit, so this is the never type `!`.
     type AsyncLimitOwned<OnEvictFn, E, F>
-        = <LockableHashMap<K, ()> as Lockable<K, ()>>::AsyncLimitOwned<OnEvictFn, E, F>
+        = !
     where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Self::OwnedGuard>) -> F;
@@ -137,7 +159,7 @@ where
         self.map.num_entries_or_locked()
     }
 
-    /// Lock a key and return a guard for it.
+    /// Lock a key and return a [LockPoolGuard] for it.
     ///
     /// Locking a key prevents any other threads from locking the same key.
     /// If the lock with this key is currently locked by a different thread, then the current thread blocks until it becomes available.
@@ -179,9 +201,11 @@ where
     /// ```
     #[inline]
     pub fn blocking_lock(&self, key: K) -> <Self as Lockable<K, ()>>::Guard<'_> {
-        self.map
-            .blocking_lock(key, SyncLimit::no_limit())
-            .infallible_unwrap()
+        LockPoolGuard::new(
+            self.map
+                .blocking_lock(key, SyncLimit::no_limit())
+                .infallible_unwrap(),
+        )
     }
 
     // TOOD Add this
@@ -218,11 +242,8 @@ where
     //         .infallible_unwrap()
     // }
 
-    /// Attempts to acquire the lock with the given key.
-    /// Any changes to that entry will be persisted in the map.
-    /// Locking a key prevents any other threads from locking the same key, but the action of locking a key doesn't insert
-    /// a map entry by itself. Map entries can be inserted and removed using [Guard::insert](crate::Guard::insert) and
-    /// [Guard::remove](crate::Guard::remove) on the returned entry guard.
+    /// Attempts to acquire the lock with the given key and to return a [LockPoolGuard] for it.
+    /// Locking a key prevents any other threads or tasks from locking the same key.
     ///
     /// If the lock could not be acquired because it is already locked, then [None] is returned. Otherwise, a RAII guard is returned.
     /// The lock will be unlocked when the guard is dropped.
@@ -254,6 +275,7 @@ where
         self.map
             .try_lock(key, SyncLimit::no_limit())
             .infallible_unwrap()
+            .map(LockPoolGuard::new)
     }
 
     // TODO Add this
@@ -295,7 +317,7 @@ where
     //         .infallible_unwrap()
     // }
 
-    /// Lock a key and return a guard for it.
+    /// Lock a key and return a [LockPoolGuard] for it.
     ///
     /// Locking a key prevents any other tasks from locking the same key.
     ///
@@ -323,10 +345,12 @@ where
     /// ```
     #[inline]
     pub async fn async_lock(&self, key: K) -> <Self as Lockable<K, ()>>::Guard<'_> {
-        self.map
-            .async_lock(key, AsyncLimit::no_limit())
-            .await
-            .infallible_unwrap()
+        LockPoolGuard::new(
+            self.map
+                .async_lock(key, AsyncLimit::no_limit())
+                .await
+                .infallible_unwrap(),
+        )
     }
 
     // TODO Add this
@@ -428,10 +452,189 @@ where
     }
 }
 
+/// A RAII implementation of a scoped lock for a key in a [LockPool]. When this instance is dropped (falls out of scope),
+/// the key will be unlocked.
+///
+/// This is the guard type of [LockPool], `<LockPool<K> as Lockable<K, ()>>::Guard<'a>`. It is returned by
+/// [LockPool::blocking_lock], [LockPool::try_lock] and [LockPool::async_lock]. While it exists, its key
+/// is counted by [LockPool::num_locked] and listed by [LockPool::locked_keys].
+///
+/// It only holds the lock. Unlike a [Guard](crate::Guard) of a [LockableHashMap], it has no value.
+#[must_use = "if unused the Mutex will immediately unlock"]
+pub struct LockPoolGuard<'a, K>
+where
+    K: Eq + PartialEq + Hash + Clone + 'a,
+{
+    // This is `<LockableHashMap<K, ()> as Lockable<K, ()>>::Guard<'a>` written out. With the projection as its
+    // field type, this struct would be invariant in 'a, but it should be covariant in 'a like the guard of the
+    // map. `new` takes the projection, so this doesn't compile if the two types ever differ.
+    guard: Guard<K, (), LockableHashMapConfig, &'a LockableMapImpl<K, (), LockableHashMapConfig>>,
+}
+
+impl<'a, K> LockPoolGuard<'a, K>
+where
+    K: Eq + PartialEq + Hash + Clone + 'a,
+{
+    #[inline]
+    fn new(guard: <LockableHashMap<K, ()> as Lockable<K, ()>>::Guard<'a>) -> Self {
+        Self { guard }
+    }
+
+    /// Returns the key that was locked with this guard.
+    ///
+    /// Examples
+    /// -----
+    /// ```
+    /// use lockable::LockPool;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let pool = LockPool::<i64>::new();
+    /// let guard = pool.async_lock(4).await;
+    ///
+    /// assert_eq!(4, *guard.key());
+    /// # Ok::<(), !>(())}).unwrap();
+    /// ```
+    #[inline]
+    pub fn key(&self) -> &K {
+        self.guard.key()
+    }
+}
+
+impl<'a, K> Debug for LockPoolGuard<'a, K>
+where
+    K: Eq + PartialEq + Hash + Clone + Debug + 'a,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Same output as the guards of the maps
+        Debug::fmt(&self.guard, f)
+    }
+}
+
 // TODO More tests for `LockPool`
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::assert_vec_eq_unordered;
+    use std::time::Duration;
+
+    type PoolGuard<'a> = <LockPool<isize> as Lockable<isize, ()>>::Guard<'a>;
+
+    /// Checks what users of a [LockPool] rely on, given two guards of `pool` for the keys 4 and 5:
+    /// While a guard exists, its key counts as locked and can't be locked again.
+    /// Dropping the guard unlocks the key, and then it doesn't count as locked anymore.
+    fn check_guards_for_4_and_5(
+        pool: &LockPool<isize>,
+        guard4: PoolGuard<'_>,
+        guard5: PoolGuard<'_>,
+    ) {
+        assert_eq!(4, *guard4.key());
+        assert_eq!(5, *guard5.key());
+        assert_eq!(2, pool.num_locked());
+        assert_vec_eq_unordered(vec![4, 5], pool.locked_keys());
+        assert!(pool.try_lock(4).is_none());
+        assert!(pool.try_lock(5).is_none());
+
+        std::mem::drop(guard4);
+        assert_eq!(1, pool.num_locked());
+        assert_eq!(vec![5], pool.locked_keys());
+        assert!(pool.try_lock(5).is_none());
+
+        std::mem::drop(guard5);
+        assert_eq!(0, pool.num_locked());
+        assert_eq!(Vec::<isize>::new(), pool.locked_keys());
+
+        // Both keys can be locked again
+        let guard4 = pool.try_lock(4).expect("Key 4 should be unlocked");
+        let guard5 = pool.try_lock(5).expect("Key 5 should be unlocked");
+        assert_eq!(2, pool.num_locked());
+        std::mem::drop(guard4);
+        std::mem::drop(guard5);
+        assert_eq!(0, pool.num_locked());
+    }
+
+    #[test]
+    fn blocking_lock_locks_until_the_guard_is_dropped() {
+        let pool = LockPool::<isize>::new();
+        assert_eq!(0, pool.num_locked());
+        let guard4 = pool.blocking_lock(4);
+        let guard5 = pool.blocking_lock(5);
+        check_guards_for_4_and_5(&pool, guard4, guard5);
+    }
+
+    #[test]
+    fn try_lock_locks_until_the_guard_is_dropped() {
+        let pool = LockPool::<isize>::new();
+        assert_eq!(0, pool.num_locked());
+        let guard4 = pool.try_lock(4).expect("Key 4 should be unlocked");
+        let guard5 = pool.try_lock(5).expect("Key 5 should be unlocked");
+        check_guards_for_4_and_5(&pool, guard4, guard5);
+    }
+
+    #[tokio::test]
+    async fn async_lock_locks_until_the_guard_is_dropped() {
+        let pool = LockPool::<isize>::new();
+        assert_eq!(0, pool.num_locked());
+        let guard4 = pool.async_lock(4).await;
+        let guard5 = pool.async_lock(5).await;
+        check_guards_for_4_and_5(&pool, guard4, guard5);
+    }
+
+    #[tokio::test]
+    async fn async_lock_waits_until_the_key_is_unlocked() {
+        let pool = LockPool::<isize>::new();
+        let guard = pool.async_lock(4).await;
+
+        let mut waiter = Box::pin(pool.async_lock(4));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(1, pool.num_locked());
+        assert_eq!(vec![4], pool.locked_keys());
+
+        // Unlocking passes the lock on to the waiter
+        std::mem::drop(guard);
+        let guard = tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("async_lock should get the lock once the key is unlocked");
+        assert_eq!(4, *guard.key());
+        assert_eq!(1, pool.num_locked());
+        assert_eq!(vec![4], pool.locked_keys());
+
+        std::mem::drop(guard);
+        assert_eq!(0, pool.num_locked());
+        assert_eq!(Vec::<isize>::new(), pool.locked_keys());
+    }
+
+    #[test]
+    fn guard_debug_output() {
+        let pool = LockPool::<isize>::new();
+        let guard = pool.blocking_lock(4);
+        assert_eq!("Guard(4)", format!("{guard:?}"));
+    }
+
+    #[test]
+    fn guard_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PoolGuard<'static>>();
+    }
+
+    #[test]
+    fn guard_is_covariant_in_its_lifetime() {
+        // A guard can be used where a guard with a shorter lifetime is expected, as with the guards of
+        // the maps, e.g. a `PoolGuard<'static>` of a pool in a `static` together with the guards of a
+        // local pool in one `Vec`. This only compiles if the guard type is covariant in its lifetime.
+        fn shorten<'s, 'l: 's>(guard: PoolGuard<'l>) -> PoolGuard<'s> {
+            guard
+        }
+        let pool = LockPool::<isize>::new();
+        let guard = shorten(pool.blocking_lock(4));
+        assert_eq!(4, *guard.key());
+    }
+
+    #[test]
+    fn async_lock_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let pool = LockPool::<isize>::new();
+        assert_send(&pool.async_lock(4));
+    }
 
     #[tokio::test]
     async fn dropping_a_pending_async_lock_after_the_key_got_unlocked() {

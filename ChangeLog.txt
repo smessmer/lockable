@@ -17,6 +17,7 @@ Version 0.3.0
 * The futures of async_lock_owned, try_lock_owned_async and lock_all_entries_owned don't borrow the Arc anymore, so they can be spawned (https://github.com/smessmer/lockable/pull/17)
 * LockableHashMap and LockableLruCache implement Debug without K: Debug and V: Debug, and LockPool implements Debug (https://github.com/smessmer/lockable/pull/17)
 * LockableHashMap, LockableLruCache, LockPool, their guards and the futures of their async functions can now be used from other threads with keys and values that are Send but not Sync (https://github.com/smessmer/lockable/pull/22)
+* Fix LockPool guards having insert() and the other value functions, which kept the key counted as locked after unlocking. LockPool guards are now of the new type LockPoolGuard (breaking change) (https://github.com/smessmer/lockable/pull/20)
 
 
 Version 0.2.0
