@@ -1075,7 +1075,13 @@ where
     C: LockableMapConfig + Clone,
 {
     fn drop(&mut self) {
-        Self::assert_invariant(&self.entries);
+        // Not while a panic is unwinding. User code runs while we hold `entries`, e.g. `K::hash` when we remove an entry
+        // that has no value and that nobody else references. If it panics there, the entry is still in the map, which
+        // invariant 2 only allows while `entries` is locked. The check would panic again, and a panic while unwinding
+        // aborts the process.
+        if !std::thread::panicking() {
+            Self::assert_invariant(&self.entries);
+        }
     }
 }
 
