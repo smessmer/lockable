@@ -157,7 +157,7 @@ where
 
     /// Locks `entries` for a locking call for `key`.
     ///
-    /// With [AsyncLimit::SoftLimit], it first makes room for an entry for `key`, if `key` doesn't have one yet.
+    /// With [AsyncLimit::SoftLimit], it first evicts entries if the map, with an entry for `key`, has more than `max_entries` entries.
     /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
     ///
     /// Unlike [Self::_lock_entries_for_key_sync], this takes the key by value and hands it back. An async fn
@@ -250,7 +250,7 @@ where
 
     /// Locks `entries` for a locking call for `key`.
     ///
-    /// With [SyncLimit::SoftLimit], it first makes room for an entry for `key`, if `key` doesn't have one yet.
+    /// With [SyncLimit::SoftLimit], it first evicts entries if the map, with an entry for `key`, has more than `max_entries` entries.
     /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
     fn _lock_entries_for_key_sync<'s, S, E, OnEvictFn>(
         this: &'s S,
