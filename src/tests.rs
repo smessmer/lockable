@@ -2864,7 +2864,7 @@ macro_rules! instantiate_lockable_tests {
                         let child2 = LockingThread::launch_thread_sync_lock(&locking, &pool, 5);
 
                         child1.wait_for_lock();
-                        child1.wait_for_lock();
+                        child2.wait_for_lock();
 
                         let mut guards_stream =
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
@@ -2900,7 +2900,7 @@ macro_rules! instantiate_lockable_tests {
                         let child2 = LockingThread::launch_thread_async_lock(&locking, &pool, 5).await;
 
                         child1.wait_for_lock_async().await;
-                        child1.wait_for_lock_async().await;
+                        child2.wait_for_lock_async().await;
 
                         let mut guards_stream =
                             pool.deref().borrow().lock_all_entries()
@@ -3122,6 +3122,9 @@ macro_rules! instantiate_lockable_tests {
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
 
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::executor::block_on(async { futures::poll!(guards_stream.next()) }).is_pending());
+
                         child.release_and_wait();
 
                         // Assert there are no entries
@@ -3145,6 +3148,9 @@ macro_rules! instantiate_lockable_tests {
                             pool.deref().borrow().lock_all_entries()
                                 .await
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
+
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::poll!(guards_stream.next()).is_pending());
 
                         child.release_and_wait();
 
@@ -3172,6 +3178,9 @@ macro_rules! instantiate_lockable_tests {
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
 
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::executor::block_on(async { futures::poll!(guards_stream.next()) }).is_pending());
+
                         child.release_and_wait();
 
                         // Assert there are no entries
@@ -3192,6 +3201,9 @@ macro_rules! instantiate_lockable_tests {
                             pool.deref().borrow().lock_all_entries()
                                 .await
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
+
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::poll!(guards_stream.next()).is_pending());
 
                         child.release_and_wait();
 
