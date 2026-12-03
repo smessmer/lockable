@@ -4,6 +4,8 @@
 #
 # Note that this currently only supports the following types of links:
 # - [Name](crate::...)
+# - [Name], with a definition `[Name]: crate::...` on a `//!` line (not in a `cfg_attr`, which
+#   cargo-rdme ignores)
 #
 set -e
 

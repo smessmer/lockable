@@ -2864,7 +2864,7 @@ macro_rules! instantiate_lockable_tests {
                         let child2 = LockingThread::launch_thread_sync_lock(&locking, &pool, 5);
 
                         child1.wait_for_lock();
-                        child1.wait_for_lock();
+                        child2.wait_for_lock();
 
                         let mut guards_stream =
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
@@ -2900,7 +2900,7 @@ macro_rules! instantiate_lockable_tests {
                         let child2 = LockingThread::launch_thread_async_lock(&locking, &pool, 5).await;
 
                         child1.wait_for_lock_async().await;
-                        child1.wait_for_lock_async().await;
+                        child2.wait_for_lock_async().await;
 
                         let mut guards_stream =
                             pool.deref().borrow().lock_all_entries()
@@ -3122,6 +3122,9 @@ macro_rules! instantiate_lockable_tests {
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
 
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::executor::block_on(async { futures::poll!(guards_stream.next()) }).is_pending());
+
                         child.release_and_wait();
 
                         // Assert there are no entries
@@ -3145,6 +3148,9 @@ macro_rules! instantiate_lockable_tests {
                             pool.deref().borrow().lock_all_entries()
                                 .await
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
+
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::poll!(guards_stream.next()).is_pending());
 
                         child.release_and_wait();
 
@@ -3172,6 +3178,9 @@ macro_rules! instantiate_lockable_tests {
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
 
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::executor::block_on(async { futures::poll!(guards_stream.next()) }).is_pending());
+
                         child.release_and_wait();
 
                         // Assert there are no entries
@@ -3192,6 +3201,9 @@ macro_rules! instantiate_lockable_tests {
                             pool.deref().borrow().lock_all_entries()
                                 .await
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
+
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::poll!(guards_stream.next()).is_pending());
 
                         child.release_and_wait();
 
@@ -3829,6 +3841,113 @@ macro_rules! instantiate_lockable_tests {
                         assert_eq!(NUM_ENTRIES as usize, map.num_entries_or_locked());
                         std::mem::drop(guard);
                     }
+                }
+            }
+
+            mod stream_skips_entries_without_value {
+                // The stream only returns entries that have a value. When it has locked an entry and finds no value,
+                // it must unlock the entry without returning it and go on with the other entries. Unlocking removes
+                // the entry from the map unless somebody else still has a reference to it.
+
+                use super::*;
+
+                #[tokio::test]
+                async fn that_lost_its_value_while_the_stream_waited_for_it() {
+                    // Somebody else has keys 1 and 2 locked when the stream gets to them, so the stream waits for both
+                    let map = $lockable_type::<isize, String>::new();
+                    let mut guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+                    guard_1.insert(String::from("Value 1"));
+                    let mut guard_2 = map.async_lock(2, AsyncLimit::no_limit()).await.unwrap();
+                    guard_2.insert(String::from("Value 2"));
+                    let mut stream = map.lock_all_entries().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
+
+                    // Key 1 loses its value, and both keys get unlocked. tokio hands both locks to the stream, key 1 first.
+                    assert!(guard_1.remove().is_some());
+                    std::mem::drop(guard_1);
+                    std::mem::drop(guard_2);
+                    assert!(
+                        map.try_lock(1, SyncLimit::no_limit()).unwrap().is_none(),
+                        "Test setup failed: The stream didn't wait for key 1"
+                    );
+
+                    // The stream skips key 1 and returns key 2 in the same poll. FuturesUnordered yields woken futures in
+                    // the order they were woken, so the stream gets key 1 first; that's what makes a missing `continue`
+                    // after skipping it show up here.
+                    let std::task::Poll::Ready(Some(guard)) = futures::poll!(stream.next()) else {
+                        panic!("The stream didn't return key 2 although it has its lock");
+                    };
+                    assert_eq!(2, *guard.key());
+                    assert_eq!(Some(&String::from("Value 2")), guard.value());
+                    std::mem::drop(guard);
+                    assert!(stream.next().await.is_none());
+
+                    assert_eq!(vec![2], map.keys_with_entries_or_locked(), "The stream kept the entry of key 1 in the map");
+                }
+
+                #[tokio::test]
+                async fn that_nobody_has_locked() {
+                    // An entry without value is only in the map while somebody has a reference to it. If nobody has it
+                    // locked, then somebody has looked it up to lock it and hasn't locked it yet. Outside of tests, that
+                    // is a locking call in another thread, or (before tokio 1.54) a task whose lock future ran out of
+                    // its coop budget before it got in line. `hold_entry_without_locking_it` keeps the map in that state.
+                    // This macro gets expanded in the module of `$lockable_type`, so the test can get to its `map_impl`.
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+                    let reference_to_entry_1 =
+                        $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(&map.map_impl, &1).unwrap();
+                    std::mem::drop(guard_1);
+                    map.async_lock(2, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value 2"));
+                    $crate::tests::assert_vec_eq_unordered(vec![1, 2], map.keys_with_entries_or_locked());
+
+                    // The stream locks entry 1 right away, finds no value, and doesn't return it
+                    let mut stream = map.lock_all_entries().await;
+                    let mut returned = vec![];
+                    while let Some(guard) = stream.next().await {
+                        returned.push((*guard.key(), guard.value().cloned()));
+                    }
+                    assert_eq!(vec![(2, Some(String::from("Value 2")))], returned);
+
+                    // It unlocked entry 1, so the entry goes away once nobody has a reference to it anymore
+                    assert!(map.try_lock(1, SyncLimit::no_limit()).unwrap().is_some(), "The stream kept entry 1 locked");
+                    std::mem::drop(reference_to_entry_1);
+                    assert_eq!(vec![2], map.keys_with_entries_or_locked());
+                }
+            }
+
+            mod size_hint_of_the_stream {
+                // The upper bound is the number of keys that the stream hasn't gotten to yet plus the number of
+                // entries that it waits for. The stream returns at most one entry for each of them.
+
+                use super::*;
+                use futures::stream::Stream;
+
+                #[tokio::test]
+                async fn counts_the_keys_that_are_left_and_the_entries_it_waits_for() {
+                    let map = $lockable_type::<isize, String>::new();
+                    for key in [1, 2, 3] {
+                        map.async_lock(key, AsyncLimit::no_limit()).await.unwrap().insert(format!("Value {key}"));
+                    }
+                    let guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut stream = map.lock_all_entries().await;
+                    assert_eq!((0, Some(3)), stream.size_hint());
+
+                    // Whatever the order of the keys, the stream returns keys 2 and 3 and waits for key 1
+                    let first_key = *stream.next().await.unwrap().key();
+                    assert_eq!((0, Some(2)), stream.size_hint());
+                    let second_key = *stream.next().await.unwrap().key();
+                    assert_eq!((0, Some(1)), stream.size_hint());
+                    $crate::tests::assert_vec_eq_unordered(vec![2, 3], vec![first_key, second_key]);
+                    assert!(futures::poll!(stream.next()).is_pending());
+                    // No keys are left, and the stream waits for key 1
+                    assert_eq!((0, Some(1)), stream.size_hint());
+
+                    std::mem::drop(guard_1);
+                    assert_eq!(1, *stream.next().await.unwrap().key());
+                    assert_eq!((0, Some(0)), stream.size_hint());
+                    assert!(stream.next().await.is_none());
+                    assert_eq!((0, Some(0)), stream.size_hint());
                 }
             }
 

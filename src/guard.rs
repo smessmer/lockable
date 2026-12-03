@@ -9,7 +9,9 @@ use crate::utils::primary_arc::ReplicaOwnedMutexGuard;
 
 use super::lockable_map_impl::LockableMapImpl;
 
-/// A RAII implementation of a scoped lock for locks from a [LockableHashMap](super::LockableHashMap) or [LockableLruCache](super::LockableLruCache). When this instance is dropped (falls out of scope), the lock will be unlocked.
+/// A RAII implementation of a scoped lock for locks from a [LockableHashMap](super::LockableHashMap) or [LockableLruCache][crate::LockableLruCache]. When this instance is dropped (falls out of scope), the lock will be unlocked.
+///
+#[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
 #[must_use = "if unused the Mutex will immediately unlock"]
 pub struct Guard<K, V, C, P>
 where
