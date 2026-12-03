@@ -4332,6 +4332,53 @@ macro_rules! instantiate_lockable_tests {
             assert!(guard.is_some());
         }
 
+        /// The futures returned by the `_owned` functions have a reference to the map of their own.
+        /// They don't borrow the [Arc] that they were called on, so they can be spawned as tasks.
+        mod owned_futures_can_be_spawned {
+            use super::*;
+
+            #[tokio::test]
+            async fn async_lock_owned() {
+                let map = Arc::new($lockable_type::<isize, String>::new());
+                let task = tokio::spawn(map.async_lock_owned(4, AsyncLimit::no_limit()));
+                let guard = task.await.unwrap().infallible_unwrap();
+                assert_eq!(4, *guard.key());
+                assert_eq!(vec![4], map.keys_with_entries_or_locked());
+            }
+
+            #[tokio::test]
+            async fn try_lock_owned_async() {
+                let map = Arc::new($lockable_type::<isize, String>::new());
+                let task = tokio::spawn(map.try_lock_owned_async(4, AsyncLimit::no_limit()));
+                let guard = task.await.unwrap().infallible_unwrap().expect("Nobody else has the key locked");
+                assert_eq!(4, *guard.key());
+                assert_eq!(vec![4], map.keys_with_entries_or_locked());
+            }
+
+            #[tokio::test]
+            async fn lock_all_entries_owned() {
+                let map = Arc::new($lockable_type::<isize, String>::new());
+                map.async_lock(4, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value 4"));
+                map.async_lock(5, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value 5"));
+                let task = tokio::spawn(map.lock_all_entries_owned());
+                let stream = task.await.unwrap();
+                let keys: Vec<isize> = stream.map(|guard| *guard.key()).collect().await;
+                $crate::tests::assert_vec_eq_unordered(vec![4, 5], keys);
+            }
+        }
+
+        #[test]
+        fn debug_doesnt_need_the_key_and_value_to_be_debug() {
+            #[derive(PartialEq, Eq, Hash, Clone)]
+            struct NotDebug;
+
+            let map = $lockable_type::<NotDebug, NotDebug>::new();
+            assert_eq!(
+                format!("{} {{ map_impl: LockableMapImpl }}", stringify!($lockable_type)),
+                format!("{map:?}"),
+            );
+        }
+
         fn assert_is_send(_v: impl Send) {}
 
         #[tokio::test]
