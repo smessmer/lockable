@@ -746,6 +746,16 @@ where
 
     /// Consumes the cache and returns an iterator over all of its entries.
     ///
+    /// Panics
+    /// -----
+    /// - The returned iterator panics when it gets to an entry whose [Guard] was leaked, e.g. with [std::mem::forget].
+    ///   A leaked guard never unlocks its entry, so the entry can't be returned. This also happens if the key of the guard has no value.
+    ///   A guard is also leaked if a future that holds it is leaked. For example, with an [AsyncLimit::SoftLimit], a future returned by
+    ///   [LockableLruCache::async_lock] or [LockableLruCache::try_lock_async] can evict other entries: it passes their guards to `on_evict`
+    ///   and waits for the future that `on_evict` returns. If it is leaked while that future still holds the guards, they are leaked with it.
+    /// - It also panics when it gets to an entry that a future returned by [LockableLruCache::async_lock] or a stream returned by
+    ///   [LockableLruCache::lock_all_entries] was waiting to lock when that future or stream was leaked.
+    ///
     /// Examples
     /// -----
     /// ```
@@ -1951,9 +1961,80 @@ mod tests {
         assert_eq!(vec![1, 2, 3], map.keys_with_entries_or_locked());
     }
 
+    #[tokio::test]
+    async fn lock_all_entries_returns_an_entry_it_waited_for_before_the_keys_that_are_left() {
+        use futures::stream::StreamExt;
+
+        // The stream holds the lock of an entry that it waited for from the moment the entry gets unlocked.
+        // It must not hold it while it goes on with other keys. This test needs the order of the LRU cache:
+        // the stream goes through the keys in that order, so the entry it waits for can be in the middle.
+        let map = LockableLruCache::<i64, String>::new();
+        let mut guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+        guard_1.insert(String::from("Value 1"));
+        for key in [2, 3] {
+            map.async_lock(key, AsyncLimit::no_limit())
+                .await
+                .unwrap()
+                .insert(format!("Value {key}"));
+        }
+        assert_eq!(vec![1, 2, 3], map.keys_with_entries_or_locked());
+
+        // Key 1 is locked, so the stream starts waiting for it and returns key 2
+        let mut stream = map.lock_all_entries().await;
+        assert_eq!(2, *stream.next().await.unwrap().key());
+
+        // Key 1 gets unlocked. The stream was waiting for it, so it has its lock now. It hasn't locked key 3.
+        std::mem::drop(guard_1);
+        assert!(
+            map.try_lock(1, SyncLimit::no_limit()).unwrap().is_none(),
+            "Test setup failed: The stream didn't wait for key 1"
+        );
+        assert!(
+            map.try_lock(3, SyncLimit::no_limit()).unwrap().is_some(),
+            "Test setup failed: Key 3 is locked"
+        );
+
+        // The stream returns key 1 before it goes on with key 3
+        let guard = stream.next().await.unwrap();
+        assert_eq!(
+            1,
+            *guard.key(),
+            "The stream went on with the keys that are left while it had the lock of key 1"
+        );
+        assert!(
+            map.try_lock(3, SyncLimit::no_limit()).unwrap().is_some(),
+            "The stream has locked key 3, which it hasn't returned"
+        );
+        std::mem::drop(guard);
+        assert_eq!(3, *stream.next().await.unwrap().key());
+        assert!(stream.next().await.is_none());
+    }
+
     #[test]
     fn test_default() {
         let lockable_map: LockableLruCache<i64, String> = Default::default();
         assert_eq!(0, lockable_map.num_entries_or_locked());
+    }
+
+    /// The iterators of guards that only [LockableLruCache] has. See the module `send_and_sync` of the test macro
+    /// for the rest of the API.
+    mod lock_entries_unlocked_for_at_least_send_and_sync {
+        use super::*;
+        use crate::tests::{SendButNotSyncKey, assert_send};
+        use std::cell::Cell;
+
+        #[test]
+        fn values_that_are_send_but_not_sync() {
+            let map = Arc::new(LockableLruCache::<i64, Cell<i64>>::new());
+            assert_send(&map.lock_entries_unlocked_for_at_least(Duration::ZERO));
+            assert_send(&map.lock_entries_unlocked_for_at_least_owned(Duration::ZERO));
+        }
+
+        #[test]
+        fn keys_that_are_send_but_not_sync() {
+            let map = Arc::new(LockableLruCache::<SendButNotSyncKey, String>::new());
+            assert_send(&map.lock_entries_unlocked_for_at_least(Duration::ZERO));
+            assert_send(&map.lock_entries_unlocked_for_at_least_owned(Duration::ZERO));
+        }
     }
 }

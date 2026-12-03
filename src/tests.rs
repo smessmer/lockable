@@ -66,6 +66,72 @@ pub(crate) fn run_with_timeout<T: Send + 'static>(
     }
 }
 
+/// Only compiles if the type of the argument is [Send].
+pub(crate) fn assert_send<T: Send>(_: &T) {}
+
+/// Only compiles if the type of the argument is [Sync].
+pub(crate) fn assert_sync<T: Sync>(_: &T) {}
+
+/// Only compiles if `$type` does *not* implement `$trait`.
+///
+/// It names a function of a helper trait that has two impls: one for all types, and one for all types
+/// that implement `$trait`. If `$type` implements `$trait`, both impls apply, and the compiler can't
+/// tell which one is meant (error E0283, type annotations needed).
+macro_rules! assert_not_impl {
+    ($type:ty: $trait:path) => {
+        const _: fn() = || {
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            struct Invalid;
+            impl<T: ?Sized + $trait> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$type as AmbiguousIfImpl<_>>::some_item;
+        };
+    };
+}
+pub(crate) use assert_not_impl;
+
+/// A key type that is [Send] but not [Sync], for the tests that check which auto traits the maps need.
+/// [Cell](std::cell::Cell) doesn't implement [Hash], so this implements [Hash], [Eq] and [Clone] by hand.
+pub(crate) struct SendButNotSyncKey(std::cell::Cell<i64>);
+
+impl SendButNotSyncKey {
+    pub(crate) fn new(key: i64) -> Self {
+        Self(std::cell::Cell::new(key))
+    }
+}
+
+impl Clone for SendButNotSyncKey {
+    fn clone(&self) -> Self {
+        Self::new(self.0.get())
+    }
+}
+
+impl PartialEq for SendButNotSyncKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for SendButNotSyncKey {}
+
+impl Hash for SendButNotSyncKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.get().hash(state);
+    }
+}
+
+// The tests that use these types rely on them being `Send` but not `Sync`.
+// For `Cell`, the standard library guarantees that, `SendButNotSyncKey` gets it from its `Cell`.
+const _: fn() = || {
+    fn assert_send_type<T: Send>() {}
+    assert_send_type::<SendButNotSyncKey>();
+    assert_send_type::<std::cell::Cell<i64>>();
+};
+assert_not_impl!(SendButNotSyncKey: Sync);
+assert_not_impl!(std::cell::Cell<i64>: Sync);
+
 pub(crate) trait Guard<K, V> {
     fn key(&self) -> &K;
     fn value(&self) -> Option<&V>;
@@ -2651,6 +2717,105 @@ macro_rules! instantiate_lockable_tests {
 
                 $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
             }
+
+            mod after_a_leak {
+                // A guard can get leaked, e.g. with `std::mem::forget`, and so can a future or stream that is waiting to lock an entry.
+                // Their destructors never run, so they never give up their reference to the entry, and a leaked guard never unlocks it.
+                // `into_entries_unordered` can't return such an entry. It panics when it gets to it, and the message has to say why.
+
+                use super::*;
+
+                #[test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                fn guard_of_an_entry_with_value() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let mut guard = map.blocking_lock(4, SyncLimit::no_limit()).unwrap();
+                    guard.insert(String::from("Value"));
+                    std::mem::forget(guard);
+
+                    // The entry is still in the map, and the leaked guard still has it locked
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert!(map.try_lock(4, SyncLimit::no_limit()).unwrap().is_none(), "The entry isn't locked anymore");
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                fn guard_of_an_entry_without_value() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.blocking_lock(4, SyncLimit::no_limit()).unwrap();
+                    assert!(guard.value().is_none());
+                    std::mem::forget(guard);
+
+                    // The entry is still in the map although it doesn't have a value, and the leaked guard still has it locked
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+                    assert!(map.try_lock(4, SyncLimit::no_limit()).unwrap().is_none(), "The entry isn't locked anymore");
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[tokio::test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                async fn async_lock_future_that_was_waiting_for_the_lock() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // Somebody else starts waiting for the same key, and that future gets leaked
+                    let mut waiter = Box::pin(map.async_lock(4, AsyncLimit::no_limit()));
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+                    std::mem::forget(waiter);
+
+                    // The key gets unlocked without having gotten a value. Its entry stays in the map because the leaked
+                    // future still has a reference to it.
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[tokio::test]
+                #[should_panic(
+                    expected = "into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"
+                )]
+                async fn lock_all_entries_stream_that_was_waiting_for_a_lock() {
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard = map.async_lock(4, AsyncLimit::no_limit()).await.unwrap();
+
+                    // A stream starts waiting for the key, and the stream gets leaked
+                    let mut stream = map.lock_all_entries().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
+                    std::mem::forget(stream);
+
+                    // The key gets unlocked without having gotten a value. Its entry stays in the map because the leaked
+                    // stream still has a reference to it.
+                    std::mem::drop(guard);
+                    assert_eq!(vec![4], map.keys_with_entries_or_locked());
+
+                    let _ = map.into_entries_unordered().count();
+                }
+
+                #[test]
+                fn owned_guard_keeps_the_map_in_its_arc() {
+                    // An owned guard has a reference to the Arc of the map. After one got leaked, the map can't be
+                    // taken out of its Arc anymore, so `into_entries_unordered` can't be called and can't panic for it.
+                    let map = Arc::new($lockable_type::<isize, String>::new());
+                    let mut guard = map.blocking_lock_owned(4, SyncLimit::no_limit()).unwrap();
+                    guard.insert(String::from("Value"));
+                    std::mem::forget(guard);
+
+                    // The leaked guard still has the entry locked
+                    assert!(map.try_lock(4, SyncLimit::no_limit()).unwrap().is_none(), "The entry isn't locked anymore");
+
+                    assert!(Arc::into_inner(map).is_none(), "The map could be taken out of its Arc");
+                }
+            }
         }
 
         mod lock_all_entries {
@@ -2864,7 +3029,7 @@ macro_rules! instantiate_lockable_tests {
                         let child2 = LockingThread::launch_thread_sync_lock(&locking, &pool, 5);
 
                         child1.wait_for_lock();
-                        child1.wait_for_lock();
+                        child2.wait_for_lock();
 
                         let mut guards_stream =
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
@@ -2900,7 +3065,7 @@ macro_rules! instantiate_lockable_tests {
                         let child2 = LockingThread::launch_thread_async_lock(&locking, &pool, 5).await;
 
                         child1.wait_for_lock_async().await;
-                        child1.wait_for_lock_async().await;
+                        child2.wait_for_lock_async().await;
 
                         let mut guards_stream =
                             pool.deref().borrow().lock_all_entries()
@@ -3122,6 +3287,9 @@ macro_rules! instantiate_lockable_tests {
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
 
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::executor::block_on(async { futures::poll!(guards_stream.next()) }).is_pending());
+
                         child.release_and_wait();
 
                         // Assert there are no entries
@@ -3145,6 +3313,9 @@ macro_rules! instantiate_lockable_tests {
                             pool.deref().borrow().lock_all_entries()
                                 .await
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
+
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::poll!(guards_stream.next()).is_pending());
 
                         child.release_and_wait();
 
@@ -3172,6 +3343,9 @@ macro_rules! instantiate_lockable_tests {
                             futures::executor::block_on(pool.deref().borrow().lock_all_entries())
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
 
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::executor::block_on(async { futures::poll!(guards_stream.next()) }).is_pending());
+
                         child.release_and_wait();
 
                         // Assert there are no entries
@@ -3192,6 +3366,9 @@ macro_rules! instantiate_lockable_tests {
                             pool.deref().borrow().lock_all_entries()
                                 .await
                                 .map(|guard| (*guard.key(), guard.value().cloned()));
+
+                        // The stream gets to the entry while it is locked and waits for it
+                        assert!(futures::poll!(guards_stream.next()).is_pending());
 
                         child.release_and_wait();
 
@@ -3832,6 +4009,113 @@ macro_rules! instantiate_lockable_tests {
                 }
             }
 
+            mod stream_skips_entries_without_value {
+                // The stream only returns entries that have a value. When it has locked an entry and finds no value,
+                // it must unlock the entry without returning it and go on with the other entries. Unlocking removes
+                // the entry from the map unless somebody else still has a reference to it.
+
+                use super::*;
+
+                #[tokio::test]
+                async fn that_lost_its_value_while_the_stream_waited_for_it() {
+                    // Somebody else has keys 1 and 2 locked when the stream gets to them, so the stream waits for both
+                    let map = $lockable_type::<isize, String>::new();
+                    let mut guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+                    guard_1.insert(String::from("Value 1"));
+                    let mut guard_2 = map.async_lock(2, AsyncLimit::no_limit()).await.unwrap();
+                    guard_2.insert(String::from("Value 2"));
+                    let mut stream = map.lock_all_entries().await;
+                    assert!(futures::poll!(stream.next()).is_pending());
+
+                    // Key 1 loses its value, and both keys get unlocked. tokio hands both locks to the stream, key 1 first.
+                    assert!(guard_1.remove().is_some());
+                    std::mem::drop(guard_1);
+                    std::mem::drop(guard_2);
+                    assert!(
+                        map.try_lock(1, SyncLimit::no_limit()).unwrap().is_none(),
+                        "Test setup failed: The stream didn't wait for key 1"
+                    );
+
+                    // The stream skips key 1 and returns key 2 in the same poll. FuturesUnordered yields woken futures in
+                    // the order they were woken, so the stream gets key 1 first; that's what makes a missing `continue`
+                    // after skipping it show up here.
+                    let std::task::Poll::Ready(Some(guard)) = futures::poll!(stream.next()) else {
+                        panic!("The stream didn't return key 2 although it has its lock");
+                    };
+                    assert_eq!(2, *guard.key());
+                    assert_eq!(Some(&String::from("Value 2")), guard.value());
+                    std::mem::drop(guard);
+                    assert!(stream.next().await.is_none());
+
+                    assert_eq!(vec![2], map.keys_with_entries_or_locked(), "The stream kept the entry of key 1 in the map");
+                }
+
+                #[tokio::test]
+                async fn that_nobody_has_locked() {
+                    // An entry without value is only in the map while somebody has a reference to it. If nobody has it
+                    // locked, then somebody has looked it up to lock it and hasn't locked it yet. Outside of tests, that
+                    // is a locking call in another thread, or (before tokio 1.54) a task whose lock future ran out of
+                    // its coop budget before it got in line. `hold_entry_without_locking_it` keeps the map in that state.
+                    // This macro gets expanded in the module of `$lockable_type`, so the test can get to its `map_impl`.
+                    let map = $lockable_type::<isize, String>::new();
+                    let guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+                    let reference_to_entry_1 =
+                        $crate::lockable_map_impl::LockableMapImpl::hold_entry_without_locking_it(&map.map_impl, &1).unwrap();
+                    std::mem::drop(guard_1);
+                    map.async_lock(2, AsyncLimit::no_limit()).await.unwrap().insert(String::from("Value 2"));
+                    $crate::tests::assert_vec_eq_unordered(vec![1, 2], map.keys_with_entries_or_locked());
+
+                    // The stream locks entry 1 right away, finds no value, and doesn't return it
+                    let mut stream = map.lock_all_entries().await;
+                    let mut returned = vec![];
+                    while let Some(guard) = stream.next().await {
+                        returned.push((*guard.key(), guard.value().cloned()));
+                    }
+                    assert_eq!(vec![(2, Some(String::from("Value 2")))], returned);
+
+                    // It unlocked entry 1, so the entry goes away once nobody has a reference to it anymore
+                    assert!(map.try_lock(1, SyncLimit::no_limit()).unwrap().is_some(), "The stream kept entry 1 locked");
+                    std::mem::drop(reference_to_entry_1);
+                    assert_eq!(vec![2], map.keys_with_entries_or_locked());
+                }
+            }
+
+            mod size_hint_of_the_stream {
+                // The upper bound is the number of keys that the stream hasn't gotten to yet plus the number of
+                // entries that it waits for. The stream returns at most one entry for each of them.
+
+                use super::*;
+                use futures::stream::Stream;
+
+                #[tokio::test]
+                async fn counts_the_keys_that_are_left_and_the_entries_it_waits_for() {
+                    let map = $lockable_type::<isize, String>::new();
+                    for key in [1, 2, 3] {
+                        map.async_lock(key, AsyncLimit::no_limit()).await.unwrap().insert(format!("Value {key}"));
+                    }
+                    let guard_1 = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+
+                    let mut stream = map.lock_all_entries().await;
+                    assert_eq!((0, Some(3)), stream.size_hint());
+
+                    // Whatever the order of the keys, the stream returns keys 2 and 3 and waits for key 1
+                    let first_key = *stream.next().await.unwrap().key();
+                    assert_eq!((0, Some(2)), stream.size_hint());
+                    let second_key = *stream.next().await.unwrap().key();
+                    assert_eq!((0, Some(1)), stream.size_hint());
+                    $crate::tests::assert_vec_eq_unordered(vec![2, 3], vec![first_key, second_key]);
+                    assert!(futures::poll!(stream.next()).is_pending());
+                    // No keys are left, and the stream waits for key 1
+                    assert_eq!((0, Some(1)), stream.size_hint());
+
+                    std::mem::drop(guard_1);
+                    assert_eq!(1, *stream.next().await.unwrap().key());
+                    assert_eq!((0, Some(0)), stream.size_hint());
+                    assert!(stream.next().await.is_none());
+                    assert_eq!((0, Some(0)), stream.size_hint());
+                }
+            }
+
             // TODO Duplicate the lock_all_entries test cases for lock_all_entries_owned (or use some macro to do it)
         }
 
@@ -4267,6 +4551,134 @@ macro_rules! instantiate_lockable_tests {
             };
 
             assert_is_send(task);
+        }
+
+        /// The map only accesses the keys and values in it while it holds a lock: a std mutex around the whole
+        /// map, and a tokio mutex around each value. So the map, its guards, and the futures and streams of its
+        /// async functions only need `K: Send` and `V: Send` to be shared with or moved to another thread.
+        /// A guard hands out `&K` and `&V`, so it may only be `Sync` if `K` and `V` are.
+        ///
+        /// These tests check that at compile time, with key and value types that are `Send` but not `Sync`
+        /// (`SendButNotSyncKey` and `Cell`). They create the futures of the locking functions and the
+        /// `lock_all_entries` streams, but don't poll them.
+        mod send_and_sync {
+            use super::*;
+            use std::cell::Cell;
+            use std::num::NonZeroUsize;
+            use std::rc::Rc;
+            use $crate::tests::{assert_not_impl, assert_send, assert_sync, SendButNotSyncKey};
+
+            #[test]
+            fn map_of_values_that_are_send_but_not_sync() {
+                let map = $lockable_type::<i64, Cell<i64>>::new();
+                assert_send(&map);
+                assert_sync(&map);
+                let map = Arc::new(map);
+                assert_send(&map);
+                assert_sync(&map);
+            }
+
+            #[test]
+            fn map_of_keys_that_are_send_but_not_sync() {
+                let map = $lockable_type::<SendButNotSyncKey, String>::new();
+                assert_send(&map);
+                assert_sync(&map);
+                let map = Arc::new(map);
+                assert_send(&map);
+                assert_sync(&map);
+            }
+
+            #[test]
+            fn guards_of_values_that_are_send_but_not_sync() {
+                let map = Arc::new($lockable_type::<i64, Cell<i64>>::new());
+                let guard = map.blocking_lock(1, SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+                std::mem::drop(guard);
+                let guard = map.blocking_lock_owned(1, SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+
+                // A guard hands out `&V`
+                assert_not_impl!(<$lockable_type<i64, Cell<i64>> as Lockable<i64, Cell<i64>>>::Guard<'static>: Sync);
+                assert_not_impl!(<$lockable_type<i64, Cell<i64>> as Lockable<i64, Cell<i64>>>::OwnedGuard: Sync);
+            }
+
+            #[test]
+            fn guards_of_keys_that_are_send_but_not_sync() {
+                let map = Arc::new($lockable_type::<SendButNotSyncKey, String>::new());
+                let guard = map.blocking_lock(SendButNotSyncKey::new(1), SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+                std::mem::drop(guard);
+                let guard = map.blocking_lock_owned(SendButNotSyncKey::new(1), SyncLimit::no_limit()).infallible_unwrap();
+                assert_send(&guard);
+
+                // A guard hands out `&K`
+                assert_not_impl!(<$lockable_type<SendButNotSyncKey, String> as Lockable<SendButNotSyncKey, String>>::Guard<'static>: Sync);
+                assert_not_impl!(<$lockable_type<SendButNotSyncKey, String> as Lockable<SendButNotSyncKey, String>>::OwnedGuard: Sync);
+            }
+
+            /// An `on_evict` for [AsyncLimit::SoftLimit] that only drops the guards it gets.
+            async fn drop_guards<G>(guards: Vec<G>) -> Result<(), !> {
+                std::mem::drop(guards);
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn futures_and_streams_of_values_that_are_send_but_not_sync() {
+                let map = $lockable_type::<i64, Cell<i64>>::new();
+                assert_send(&map.async_lock(1, AsyncLimit::no_limit()));
+                assert_send(&map.async_lock(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_async(1, AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_async(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries());
+                assert_send(&map.lock_all_entries().await);
+
+                let map = Arc::new(map);
+                assert_send(&map.async_lock_owned(1, AsyncLimit::no_limit()));
+                assert_send(&map.async_lock_owned(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_owned_async(1, AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_owned_async(1, AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries_owned());
+                assert_send(&map.lock_all_entries_owned().await);
+            }
+
+            #[tokio::test]
+            async fn futures_and_streams_of_keys_that_are_send_but_not_sync() {
+                let key = || SendButNotSyncKey::new(1);
+                let map = $lockable_type::<SendButNotSyncKey, String>::new();
+                assert_send(&map.async_lock(key(), AsyncLimit::no_limit()));
+                assert_send(&map.async_lock(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_async(key(), AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_async(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries());
+                assert_send(&map.lock_all_entries().await);
+
+                let map = Arc::new(map);
+                assert_send(&map.async_lock_owned(key(), AsyncLimit::no_limit()));
+                assert_send(&map.async_lock_owned(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.try_lock_owned_async(key(), AsyncLimit::no_limit()));
+                assert_send(&map.try_lock_owned_async(key(), AsyncLimit::SoftLimit { max_entries: NonZeroUsize::MIN, on_evict: drop_guards }));
+                assert_send(&map.lock_all_entries_owned());
+                assert_send(&map.lock_all_entries_owned().await);
+            }
+
+            // What must not change: With values or keys that aren't `Send`, the map isn't `Send` or `Sync`,
+            // and its guards aren't `Send`.
+
+            #[test]
+            fn map_of_values_that_are_not_send_is_neither_send_nor_sync() {
+                assert_not_impl!($lockable_type<i64, Rc<i64>>: Send);
+                assert_not_impl!($lockable_type<i64, Rc<i64>>: Sync);
+                assert_not_impl!(<$lockable_type<i64, Rc<i64>> as Lockable<i64, Rc<i64>>>::Guard<'static>: Send);
+                assert_not_impl!(<$lockable_type<i64, Rc<i64>> as Lockable<i64, Rc<i64>>>::OwnedGuard: Send);
+            }
+
+            #[test]
+            fn map_of_keys_that_are_not_send_is_neither_send_nor_sync() {
+                assert_not_impl!($lockable_type<Rc<i64>, String>: Send);
+                assert_not_impl!($lockable_type<Rc<i64>, String>: Sync);
+                assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::Guard<'static>: Send);
+                assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::OwnedGuard: Send);
+            }
         }
     }
 }

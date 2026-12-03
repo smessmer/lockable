@@ -663,4 +663,48 @@ mod tests {
             format!("{pool:?}"),
         );
     }
+
+    /// Like the tests of the same name for [LockableHashMap]: The pool, its guards and its futures only need
+    /// `K: Send` to be shared with or moved to another thread. A guard hands out `&K`, so it may only be `Sync`
+    /// if `K` is. These tests check that at compile time, with a key type that is `Send` but not `Sync`.
+    mod send_and_sync {
+        use super::*;
+        use crate::tests::{SendButNotSyncKey, assert_not_impl, assert_send, assert_sync};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        #[test]
+        fn pool_of_keys_that_are_send_but_not_sync() {
+            let pool = LockPool::<SendButNotSyncKey>::new();
+            assert_send(&pool);
+            assert_sync(&pool);
+            let pool = Arc::new(pool);
+            assert_send(&pool);
+            assert_sync(&pool);
+        }
+
+        #[test]
+        fn guards_of_keys_that_are_send_but_not_sync() {
+            let pool = LockPool::<SendButNotSyncKey>::new();
+            let guard = pool.blocking_lock(SendButNotSyncKey::new(1));
+            assert_send(&guard);
+
+            // A guard hands out `&K`
+            assert_not_impl!(<LockPool<SendButNotSyncKey> as Lockable<SendButNotSyncKey, ()>>::Guard<'static>: Sync);
+        }
+
+        #[test]
+        fn future_of_keys_that_are_send_but_not_sync() {
+            let pool = LockPool::<SendButNotSyncKey>::new();
+            assert_send(&pool.async_lock(SendButNotSyncKey::new(1)));
+        }
+
+        // What must not change: With keys that aren't `Send`, the pool isn't `Send` or `Sync`, and its guards aren't `Send`.
+        #[test]
+        fn pool_of_keys_that_are_not_send_is_neither_send_nor_sync() {
+            assert_not_impl!(LockPool<Rc<i64>>: Send);
+            assert_not_impl!(LockPool<Rc<i64>>: Sync);
+            assert_not_impl!(<LockPool<Rc<i64>> as Lockable<Rc<i64>, ()>>::Guard<'static>: Send);
+        }
+    }
 }

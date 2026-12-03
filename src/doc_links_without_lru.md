@@ -1,0 +1,10 @@
+[crate::LockableLruCache]: crate#crate-features
+[crate::LockableLruCache::async_lock]: crate#crate-features
+[crate::LockableLruCache::async_lock_owned]: crate#crate-features
+[crate::LockableLruCache::blocking_lock]: crate#crate-features
+[crate::LockableLruCache::blocking_lock_owned]: crate#crate-features
+[crate::LockableLruCache::num_entries_or_locked]: crate#crate-features
+[crate::LockableLruCache::try_lock]: crate#crate-features
+[crate::LockableLruCache::try_lock_async]: crate#crate-features
+[crate::LockableLruCache::try_lock_owned]: crate#crate-features
+[crate::LockableLruCache::try_lock_owned_async]: crate#crate-features
