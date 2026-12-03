@@ -949,32 +949,9 @@ where
     /// Lock all entries that are currently unlocked and that were unlocked for at least
     /// the given `duration`. This follows the LRU nature of the cache.
     ///
-    /// This function compares two times, both read from [tokio::time::Instant::now] on the thread that takes them: the
-    /// time an entry was last unlocked, taken when one of its guards gets dropped, and the current time, taken when
-    /// this function is called. Without tokio's `test-util` feature, [tokio::time::Instant::now] reads the real clock
-    /// ([std::time::Instant::now]) on every thread.
-    ///
-    /// Tests with tokio's paused clock
-    /// -----
-    /// If tokio's `test-util` feature is enabled, for example in the `[dev-dependencies]` of your crate, and the clock
-    /// of a runtime has been paused (`#[tokio::test(start_paused = true)]` or `tokio::time::pause()`), the clock that
-    /// [tokio::time::Instant::now] reads depends on the thread:
-    /// - Threads in the context of that runtime read its clock: the thread that runs the runtime (in a
-    ///   `#[tokio::test]`, the thread of the test, which also runs the tasks spawned there), the threads that run its
-    ///   `tokio::task::spawn_blocking` closures, and threads inside its `tokio::runtime::Handle::enter`.
-    /// - Threads outside of any runtime, for example threads started with [std::thread::spawn], read the real clock.
-    ///   Threads of another runtime read the clock of that runtime.
-    ///
-    /// The runtime's clock stands still while it is paused, and advancing it doesn't move the real clock. So if the
-    /// guards of this cache get dropped, or this function gets called, on threads that read different clocks, the
-    /// times it compares come from different clocks. It can then return entries that were unlocked only a moment ago,
-    /// or miss entries that were unlocked longer than `duration` ago.
-    ///
-    /// To avoid that, drop the guards of this cache and call this function only on threads in the context of the
-    /// runtime, for example by running blocking code with `spawn_blocking` instead of [std::thread::spawn], or by
-    /// entering the runtime with `Handle::enter` on other threads. Advancing the paused clock is fine, with
-    /// `tokio::time::advance` or through auto-advance while a [tokio::time::sleep] is awaited: entries that were
-    /// unlocked before count as unlocked for that much longer.
+    /// The times it compares come from [tokio::time::Instant::now], taken when a guard of this cache is dropped and when
+    /// this function is called. In tests with tokio's paused clock, do both on threads in the runtime's context, not on
+    /// threads started with [std::thread::spawn], which read the real clock.
     ///
     /// Examples
     /// -----
@@ -1029,8 +1006,7 @@ where
     /// [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that
     /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around or cloned.
     ///
-    /// Which clocks this function reads, and what that means for tests with tokio's paused clock, is described at
-    /// [LockableLruCache::lock_entries_unlocked_for_at_least].
+    /// See [LockableLruCache::lock_entries_unlocked_for_at_least] for tests with tokio's paused clock.
     ///
     /// Examples
     /// -----
