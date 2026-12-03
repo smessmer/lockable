@@ -4,6 +4,8 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use super::guard::Guard;
 use super::limit::{AsyncLimit, SyncLimit};
@@ -561,6 +563,10 @@ where
     ///
     /// The stream goes through the keys that are in the map when this function is called, and for each key it takes
     /// the entry that the key has when the stream gets to it. It doesn't keep entries in the map until then.
+    ///
+    /// The stream holds the list of these keys, and a future for each entry that it waits for. It doesn't allocate
+    /// anything for the other entries. When it has gotten an entry that it waited for, it returns that entry before
+    /// it goes on with the keys, unless the task has used up its tokio budget at that moment.
     pub async fn lock_all_entries<S: Borrow<Self> + Clone>(
         this: S,
     ) -> impl Stream<Item = Guard<K, V, C, S>> {
@@ -570,54 +576,21 @@ where
         // it would still count as an entry, e.g. towards a limit.
         let keys = this.borrow().keys_with_entries_or_locked();
 
-        keys.into_iter()
-            .map(|key| {
-                let this = this.clone();
-                async move {
-                    // The stream gets to this key now. Look up the entry that the key has at this moment.
-                    // If it doesn't have one anymore, there is nothing to return for this key.
-                    let mutex = {
-                        let entries = this.borrow()._entries();
-                        // Concurrency: [PrimaryArc::clone] happens while we have the lock on `entries`, see invariant 2A.
-                        // And we look the entry up with [MapLike::peek], which leaves the order of an LRU cache
-                        // as it is. A stream going through all entries isn't a use of those entries.
-                        entries.peek(&key).map(PrimaryArc::clone)
-                    }?;
-                    // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
-                    // That takes care of it if the stream gets dropped while it waits for this entry.
-                    let mut handle = EntryHandle::new(this, key, mutex);
+        LockAllEntriesStream {
+            map: this,
+            keys: keys.into_iter(),
+            waiting: FuturesUnordered::new(),
+            wait_for_entry: Self::_wait_for_entry,
+        }
+    }
 
-                    // If nobody else has the entry locked, lock it right away instead of going through tokio's lock future.
-                    // tokio's lock future makes the task yield when the task has used up its cooperative budget, and
-                    // since tokio 1.54 it has already locked the mutex when it does that. [FuturesUnordered] would then
-                    // go on to the futures of other entries, which would lock their entries the same way, long before
-                    // the stream returns them. It would also poll them again each time the task comes back, which made
-                    // consuming the stream take quadratic time.
-                    let guard = match handle.try_lock() {
-                        Ok(guard) => guard,
-                        Err(unchanged_handle) => {
-                            // Somebody else has the entry locked. We have to wait for it, and that does go through
-                            // tokio's lock future. So what is said above still holds for entries that the stream
-                            // has to wait for and then gets while the task has no budget left.
-                            //
-                            // The handle goes back into the variable it came from, so that this future doesn't need
-                            // space for a second handle.
-                            handle = unchanged_handle;
-                            let guard = handle.mutex().lock_owned().await;
-                            handle.into_guard(guard)
-                        }
-                    };
-                    if guard.value().is_some() {
-                        Some(guard)
-                    } else {
-                        // Dropping the guard fulfills invariant 2C.
-                        None
-                    }
-                }
-            })
-            .collect::<FuturesUnordered<_>>()
-            // Filter out entries that were removed or not-preexisting and not created while locked
-            .filter_map(futures::future::ready)
+    /// Waits until the entry of `handle` can be locked, through tokio's lock future, and locks it.
+    async fn _wait_for_entry<S: Borrow<Self>>(
+        handle: EntryHandle<K, V, C, S>,
+    ) -> Guard<K, V, C, S> {
+        // If this future gets dropped while it waits, `handle` fulfills invariant 2C.
+        let guard = handle.mutex().lock_owned().await;
+        handle.into_guard(guard)
     }
 
     pub(super) fn _unlock(
@@ -889,6 +862,122 @@ where
                 inner.mutex,
             );
         }
+    }
+}
+
+/// The stream that [LockableMapImpl::lock_all_entries] returns.
+///
+/// It goes through `keys` and looks up each key when it gets to it. If nobody else has the entry locked, it locks the
+/// entry and returns it right away. If somebody else has it locked, it puts a future that waits for the entry into
+/// `waiting` and goes on with the next key. When it has gotten an entry that it waited for, it returns that entry before
+/// it goes on with the keys, unless the task has used up its tokio budget at that moment.
+///
+/// `F` is the type of `wait_for_entry`, which is always [LockableMapImpl::_wait_for_entry], and `Fut` is the type of
+/// the future that it returns. That type can't be named because `_wait_for_entry` is an `async fn`, so the stream
+/// takes both as type parameters.
+struct LockAllEntriesStream<S, K, F, Fut> {
+    map: S,
+    // The keys that the stream hasn't gotten to yet
+    keys: std::vec::IntoIter<K>,
+    // One future for each entry that somebody else had locked when the stream got to it.
+    // Each of them holds an [EntryHandle] for its entry and turns it into a [Guard] once it has the lock.
+    waiting: FuturesUnordered<Fut>,
+    wait_for_entry: F,
+}
+
+// Nothing in the stream is pinned: [FuturesUnordered] is [Unpin] and the futures in it have allocations of their own.
+// Without this, the stream would only be [Unpin] if the key type is.
+impl<S, K, F, Fut> Unpin for LockAllEntriesStream<S, K, F, Fut> {}
+
+impl<K, V, C, S, F, Fut> Stream for LockAllEntriesStream<S, K, F, Fut>
+where
+    K: Eq + PartialEq + Hash + Clone,
+    C: LockableMapConfig + Clone,
+    S: Borrow<LockableMapImpl<K, V, C>> + Clone,
+    F: Fn(EntryHandle<K, V, C, S>) -> Fut,
+    Fut: Future<Output = Guard<K, V, C, S>>,
+{
+    type Item = Guard<K, V, C, S>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let stream = self.get_mut();
+        loop {
+            // Entries that the stream waited for and has gotten in the meantime come first. The stream holds their
+            // locks already, and this way it doesn't hold them for longer than it has to.
+            // If none of them is ready, polling `waiting` makes sure that we get woken when one of them is, and it
+            // polls the future that was put in last for the first time, which gets that future in line for its entry.
+            // (Before tokio 1.54, only if the task has budget left. Otherwise it gets in line on a later poll.)
+            // We don't poll it when it's empty, because an empty [FuturesUnordered] returns `Ready(None)`, and that's
+            // not the end of this stream if there are keys left.
+            if !stream.waiting.is_empty()
+                && let Poll::Ready(Some(guard)) = stream.waiting.poll_next_unpin(cx)
+            {
+                if guard.value().is_some() {
+                    return Poll::Ready(Some(guard));
+                }
+                // The entry lost its value while the stream waited for it, there is nothing to return for this key.
+                // Dropping the guard fulfills invariant 2C.
+                std::mem::drop(guard);
+                continue;
+            }
+
+            let Some(key) = stream.keys.next() else {
+                // No keys left. If the stream still waits for entries, `waiting` was polled right above, after the
+                // last future was put in, and none of them was ready.
+                return if stream.waiting.is_empty() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                };
+            };
+
+            // The stream gets to this key now. Look up the entry that the key has at this moment.
+            // If it doesn't have one anymore, there is nothing to return for this key.
+            let map = stream.map.clone();
+            let mutex = {
+                let entries = map.borrow()._entries();
+                // Concurrency: [PrimaryArc::clone] happens while we have the lock on `entries`, see invariant 2A.
+                // And we look the entry up with [MapLike::peek], which leaves the order of an LRU cache
+                // as it is. A stream going through all entries isn't a use of those entries.
+                entries.peek(&key).map(PrimaryArc::clone)
+            };
+            let Some(mutex) = mutex else {
+                continue;
+            };
+            // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+            // That takes care of it if the stream gets dropped while it waits for this entry.
+            let handle = EntryHandle::new(map, key, mutex);
+
+            // If nobody else has the entry locked, lock it right away instead of going through tokio's lock future.
+            // tokio's lock future makes the task yield when the task has used up its cooperative budget, and
+            // since tokio 1.54 it has already locked the mutex when it does that. The stream would then hold the lock
+            // of an entry that it hasn't returned. A try-lock doesn't use the budget, so the stream doesn't make the
+            // task yield between entries that it can lock right away (the public functions document that).
+            match handle.try_lock() {
+                Ok(guard) => {
+                    if guard.value().is_some() {
+                        return Poll::Ready(Some(guard));
+                    }
+                    // The key has an entry but no value, and nobody has it locked. Somebody looked it up to lock it
+                    // and hasn't gotten to locking it yet (invariant 2). There is nothing to return for this key.
+                    // Dropping the guard fulfills invariant 2C.
+                    std::mem::drop(guard);
+                }
+                Err(handle) => {
+                    // Somebody else has the entry locked. The stream waits for it in `waiting`, through tokio's lock
+                    // future, and goes on with the next key. tokio hands the lock to the stream when the other side
+                    // unlocks the entry, and the stream returns it the next time it gets polled, or later if the task
+                    // has no budget left then.
+                    // The next iteration of the loop polls the new future for the first time.
+                    stream.waiting.push((stream.wait_for_entry)(handle));
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        // At most one entry for each key that is left and for each entry that the stream waits for
+        (0, Some(self.keys.len() + self.waiting.len()))
     }
 }
 
