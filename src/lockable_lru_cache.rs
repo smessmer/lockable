@@ -234,7 +234,6 @@ pub struct CacheEntry<V> {
 ///
 /// Under the hood, a [LockableLruCache] is a [lru::LruCache] of [Mutex](tokio::sync::Mutex)es, with some logic making sure that
 /// empty entries can also be locked and that there aren't any race conditions when adding or removing entries.
-#[derive(Debug)]
 pub struct LockableLruCache<K, V, Time = RealTime>
 where
     K: Eq + PartialEq + Hash + Clone,
@@ -638,16 +637,18 @@ where
     /// # Ok::<(), !>(())}).unwrap();
     /// ```
     #[inline]
-    pub async fn try_lock_owned_async<E, F, OnEvictFn>(
+    pub fn try_lock_owned_async<E, F, OnEvictFn>(
         self: &Arc<Self>,
         key: K,
         limit: <Self as Lockable<K, V>>::AsyncLimitOwned<OnEvictFn, E, F>,
-    ) -> Result<Option<<Self as Lockable<K, V>>::OwnedGuard>, E>
+    ) -> impl Future<Output = Result<Option<<Self as Lockable<K, V>>::OwnedGuard>, E>>
+    + use<K, V, Time, E, F, OnEvictFn>
     where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<<Self as Lockable<K, V>>::OwnedGuard>) -> F,
     {
-        LockableMapImpl::try_lock_async(Arc::clone(self), key, limit).await
+        // This isn't an `async fn` because its future would borrow `self`. This future has its own clone of the [Arc].
+        LockableMapImpl::try_lock_async(Arc::clone(self), key, limit)
     }
 
     /// Lock a key and return a guard with any potential map entry for that key.
@@ -729,16 +730,18 @@ where
     /// # Ok::<(), !>(())}).unwrap();
     /// ```
     #[inline]
-    pub async fn async_lock_owned<E, F, OnEvictFn>(
+    pub fn async_lock_owned<E, F, OnEvictFn>(
         self: &Arc<Self>,
         key: K,
         limit: <Self as Lockable<K, V>>::AsyncLimitOwned<OnEvictFn, E, F>,
-    ) -> Result<<Self as Lockable<K, V>>::OwnedGuard, E>
+    ) -> impl Future<Output = Result<<Self as Lockable<K, V>>::OwnedGuard, E>>
+    + use<K, V, Time, E, F, OnEvictFn>
     where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<<Self as Lockable<K, V>>::OwnedGuard>) -> F,
     {
-        LockableMapImpl::async_lock(Arc::clone(self), key, limit).await
+        // This isn't an `async fn` because its future would borrow `self`. This future has its own clone of the [Arc].
+        LockableMapImpl::async_lock(Arc::clone(self), key, limit)
     }
 
     /// Consumes the cache and returns an iterator over all of its entries.
@@ -934,10 +937,13 @@ where
     /// assert!(entries.contains(&(5, String::from("Value 5"))));
     /// # Ok::<(), !>(())}).unwrap();
     /// ```
-    pub async fn lock_all_entries_owned(
+    pub fn lock_all_entries_owned(
         self: &Arc<Self>,
-    ) -> impl Stream<Item = <Self as Lockable<K, V>>::OwnedGuard> + use<K, V, Time> {
-        LockableMapImpl::lock_all_entries(Arc::clone(self)).await
+    ) -> impl Future<
+        Output = impl Stream<Item = <Self as Lockable<K, V>>::OwnedGuard> + use<K, V, Time>,
+    > + use<K, V, Time> {
+        // This isn't an `async fn` because its future would borrow `self`. This future has its own clone of the [Arc].
+        LockableMapImpl::lock_all_entries(Arc::clone(self))
     }
 
     /// Lock all entries that are currently unlocked and that were unlocked for at least
@@ -1074,6 +1080,21 @@ where
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Not derived: `#[derive(Debug)]` would require `K: Debug` and `V: Debug`, but the output shows neither keys nor values.
+// The output is the same as that of the derived implementation. It must not lock the map-wide mutex, because `Debug`
+// can get called from anywhere, also from code that runs while that mutex is locked.
+impl<K, V, Time> Debug for LockableLruCache<K, V, Time>
+where
+    K: Eq + PartialEq + Hash + Clone,
+    Time: TimeProvider + Default + Clone,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockableLruCache")
+            .field("map_impl", &self.map_impl)
+            .finish()
     }
 }
 
@@ -1890,6 +1911,20 @@ mod tests {
             Arc::new(LockableLruCache::<i64, String, MockTime>::new()),
             lock_entries_unlocked_for_at_least_owned
         );
+    }
+
+    #[test]
+    fn lock_entries_unlocked_for_at_least_owned_doesnt_borrow_the_arc() {
+        // The returned iterator has a reference to the map of its own, so it can be moved to another thread
+        let map = Arc::new(LockableLruCache::<i64, String>::new());
+        map.blocking_lock(1, SyncLimit::no_limit())
+            .unwrap()
+            .insert(String::from("Value 1"));
+
+        let guards = map.lock_entries_unlocked_for_at_least_owned(Duration::ZERO);
+        let thread =
+            std::thread::spawn(move || guards.map(|guard| *guard.key()).collect::<Vec<_>>());
+        assert_eq!(vec![1], thread.join().unwrap());
     }
 
     #[tokio::test]
