@@ -678,16 +678,19 @@ where
         #[cfg(any(test, feature = "slow_assertions"))]
         EntriesGuard::<K, V, C>::assert_invariant(&entries);
 
-        // We now have exclusive access to the LockableMapImpl object. Rust lifetime rules ensure that no other thread or task can have any
-        // Guard for an entry since both owned and non-owned guards are bound to the lifetime of the LockableMapImpl (owned guards
-        // indirectly through the Arc but if user code calls this function, it means they had to call Arc::into_inner or something similar
-        // which ensures that there are no other threads with access to it.
+        // We now have exclusive access to the LockableMapImpl object. Nobody can use a Guard, an [EntryHandle] or a lock future for one of
+        // its entries anymore: The ones that borrow the map are bound to its lifetime, and the owned ones have a reference to the Arc of the
+        // map, which user code had to unwrap with Arc::into_inner or something similar to call this function.
+        // But such an object can have been leaked, e.g. with std::mem::forget. Its destructor never runs, so it never gives up its reference
+        // to the entry, and a leaked Guard never unlocks the entry. We can't take the value out of such an entry, so we panic when we get to it.
+        // The message can't name the key, since K doesn't have to implement Debug.
+        // A leak can only keep a reference alive. An entry that nobody else has a reference to has a value because of invariant 2.
 
         entries
             .into_iter()
             .map(|(key, value)| {
                 let value = PrimaryArc::into_inner(value)
-                    .unwrap_or_else(|| panic!("We're the only one with access, there shouldn't be any other threads or tasks that have a copy of this Arc."));
+                    .unwrap_or_else(|| panic!("into_entries_unordered can't return an entry of the map because a guard for it was leaked (e.g. with std::mem::forget) and still has it locked, or because a future or stream that was waiting to lock it was leaked"));
                 let value = value.into_inner().value.expect("Invariant 2 violated. There shouldn't be any `None` entries since there aren't any ReplicaArcs.");
                 (key, value)
             })
