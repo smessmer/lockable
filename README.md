@@ -12,7 +12,7 @@
 
 The [lockable](https://crates.io/crates/lockable) library offers thread-safe
 HashMap (see [LockableHashMap](https://docs.rs/lockable/latest/lockable/lockable_hash_map/struct.LockableHashMap.html)),
-LruCache (see [LockableLruCache](https://docs.rs/lockable/latest/lockable/lockable_lru_cache/struct.LockableLruCache.html))
+LruCache (see [LockableLruCache])
 and LockPool (see [LockPool](https://docs.rs/lockable/latest/lockable/lockpool/struct.LockPool.html)) types. In all of these
 data types, individual keys can be locked/unlocked, even if there is no entry
 for this key in the map or cache.
@@ -107,12 +107,14 @@ waiting for a lock held by the first thread.
 Be careful and apply common deadlock prevention strategies, e.g. always lock keys in the same order.
 
 ### Crate Features
-- `lru`: Enables the [LockableLruCache](https://docs.rs/lockable/latest/lockable/lockable_lru_cache/struct.LockableLruCache.html)
+- `lru`: Enables the [LockableLruCache]
   type which adds a dependency on the [lru](https://crates.io/crates/lru) crate.
 - `slow_assertions`: Enables slow assertions. Don't use this in production code. It is *very* slow.
   This is useful to assert invariants and search for bugs within the `lockable` crate.
   It is not helpful in finding bugs in user code. If you do enable this and encounter an
   assertion failing, please report it in a GitHub issue.
+
+[LockableLruCache]: https://docs.rs/lockable/latest/lockable/lockable_lru_cache/struct.LockableLruCache.html
 
 <!-- cargo-rdme end -->
 

@@ -124,6 +124,7 @@ jobs:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
     - run: RUSTDOCFLAGS="-Dwarnings" cargo doc
+    - run: RUSTDOCFLAGS="-Dwarnings" cargo doc --no-default-features
   semver_checks:
     name: Check semver
     runs-on: ubuntu-latest
