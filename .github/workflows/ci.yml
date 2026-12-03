@@ -88,6 +88,19 @@ jobs:
       - run: cargo ${{ matrix.command }} ${{ matrix.features }} ${{ matrix.profile }}
         env:
           RUST_BACKTRACE: '1'
+  bench:
+    name: Run benchmarks once
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # --test makes criterion run each benchmark once instead of measuring it. libtest knows
+      # --test as well, --noplot only criterion knows: `cargo bench` passes the arguments after
+      # `--` to every target that it runs, and a target with the libtest harness (for example the
+      # library without `bench = false` in Cargo.toml) fails on --noplot.
+      - run: cargo bench -- --test --noplot
+        env:
+          RUST_BACKTRACE: '1'
   clippy_check:
     name: Linter (clippy)
     runs-on: ubuntu-latest

@@ -31,6 +31,12 @@ derive_more = {version = "^2.0", features = ["display", "error"]}
 tokio = {version = "^1.45", features = ["sync", "time", "macros", "rt-multi-thread"]}
 criterion = {version = "^0.8", features = ["async_tokio"]}
 
+[lib]
+# The library has no #[bench] functions. Without `bench = false`, `cargo bench` also runs the
+# library's unit test binary, which uses the libtest harness, and passes it the arguments after
+# `--`. libtest fails on options that only criterion has, as in `cargo bench -- --save-baseline x`.
+bench = false
+
 [[bench]]
 name = "bench"
 harness = false
