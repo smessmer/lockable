@@ -963,6 +963,10 @@ where
     /// Lock all entries that are currently unlocked and that were unlocked for at least
     /// the given `duration`. This follows the LRU nature of the cache.
     ///
+    /// The times it compares come from [tokio::time::Instant::now], taken when a guard of this cache is dropped and when
+    /// this function is called. In tests with tokio's paused clock, do both on threads in the runtime's context, not on
+    /// threads started with [std::thread::spawn], which read the real clock.
+    ///
     /// Examples
     /// -----
     /// ```
@@ -1015,6 +1019,8 @@ where
     /// an `Arc<LockableLruCache>` instead of a [LockableLruCache] and returns a
     /// [Lockable::OwnedGuard] that binds its lifetime to the [LockableLruCache] in that
     /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around.
+    ///
+    /// See [LockableLruCache::lock_entries_unlocked_for_at_least] for tests with tokio's paused clock.
     ///
     /// Examples
     /// -----

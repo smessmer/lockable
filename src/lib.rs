@@ -149,5 +149,5 @@ pub use lockable_hash_map::LockableHashMap;
 #[cfg(feature = "lru")]
 pub use lockable_lru_cache::LockableLruCache;
 pub use lockable_trait::Lockable;
-pub use lockpool::LockPool;
+pub use lockpool::{LockPool, LockPoolGuard};
 pub use utils::never::InfallibleUnwrap;
