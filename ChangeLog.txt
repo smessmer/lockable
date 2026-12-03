@@ -15,7 +15,6 @@ Version 0.3.0
 * Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
 * The futures of async_lock_owned, try_lock_owned_async and lock_all_entries_owned don't borrow the Arc anymore, so they can be spawned (https://github.com/smessmer/lockable/pull/17)
 * LockableHashMap and LockableLruCache implement Debug without K: Debug and V: Debug, and LockPool implements Debug (https://github.com/smessmer/lockable/pull/17)
-* Fix the slow_assertions feature turning a panic in Hash or Eq of the key into a process abort when the map removes an entry without value (https://github.com/smessmer/lockable/pull/23)
 
 
 Version 0.2.0
