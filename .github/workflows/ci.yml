@@ -88,6 +88,19 @@ jobs:
       - run: cargo ${{ matrix.command }} ${{ matrix.features }} ${{ matrix.profile }}
         env:
           RUST_BACKTRACE: '1'
+  bench:
+    name: Run benchmarks once
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # --test makes criterion run each benchmark once instead of measuring it. libtest knows
+      # --test as well, --noplot only criterion knows: `cargo bench` passes the arguments after
+      # `--` to every target that it runs, and a target with the libtest harness (for example the
+      # library without `bench = false` in Cargo.toml) fails on --noplot.
+      - run: cargo bench -- --test --noplot
+        env:
+          RUST_BACKTRACE: '1'
   clippy_check:
     name: Linter (clippy)
     runs-on: ubuntu-latest
@@ -113,7 +126,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-    - run: cargo install cargo-rdme
+    # cargo-rdme only reads the rustdoc JSON of certain nightlies. Change the version together with
+    # `rustdoc-toolchain` in .cargo-rdme.toml (see there).
+    - run: cargo install cargo-rdme --version 2.2.3 --locked
     - run: ./gen_readme.sh
     # Fail job if gen_readme.sh introduced changes. If this fails, then we need to run gen_readme.sh locally and add it to the commit.
     - run: git diff --exit-code

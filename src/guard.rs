@@ -201,7 +201,7 @@ where
     /// ```
     #[inline]
     pub fn remove(&mut self) -> Option<V> {
-        // Setting this to None will cause Lockable::_unlock() to remove it
+        // Setting this to None will cause LockableMapImpl::_unlock() to remove it
         let removed_value = self._guard_mut().value.take();
         removed_value.map(C::unwrap_value)
     }
@@ -345,14 +345,14 @@ where
     /// {
     ///     let mut guard = lockable_map.async_lock(4, AsyncLimit::no_limit()).await?;
     ///
-    ///     // Entry doesn't exist yet, `value_or_insert_with` will create it
+    ///     // Entry doesn't exist yet, `value_or_insert` will create it
     ///     let value = guard.value_or_insert(String::from("Old Value"));
     ///     assert_eq!(&String::from("Old Value"), value);
     /// }
     /// {
     ///     let mut guard = lockable_map.async_lock(4, AsyncLimit::no_limit()).await?;
     ///
-    ///     // Since the entry already exists, `value_or_insert_with` will not create it
+    ///     // Since the entry already exists, `value_or_insert` will not create it
     ///     // but return the existing value instead.
     ///     let value = guard.value_or_insert(String::from("New Value"));
     ///     assert_eq!(&String::from("Old Value"), value);
