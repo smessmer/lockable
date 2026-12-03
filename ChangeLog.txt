@@ -2,7 +2,8 @@ Version 0.3.0
 -------------
 * MSRV is now Rust 1.100
 * Updated dependency versions
-* Internal code modernizations, use never type
+* Internal code modernizations
+* Breaking change: remove the lockable::Never type, locking calls with SyncLimit::no_limit() or AsyncLimit::no_limit() now return Result<_, !> instead of Result<_, Never>. Code that names lockable::Never has to use ! instead, which is the same type as std::convert::Infallible (https://github.com/smessmer/lockable/pull/29)
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
 * Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
 * Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
@@ -12,6 +13,8 @@ Version 0.3.0
 * Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
 * Fix a panic in LockableLruCache::lock_entries_unlocked_for_at_least for durations that can't be subtracted from the current time, e.g. Duration::MAX (https://github.com/smessmer/lockable/pull/16)
 * Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
+* The futures of async_lock_owned, try_lock_owned_async and lock_all_entries_owned don't borrow the Arc anymore, so they can be spawned (https://github.com/smessmer/lockable/pull/17)
+* LockableHashMap and LockableLruCache implement Debug without K: Debug and V: Debug, and LockPool implements Debug (https://github.com/smessmer/lockable/pull/17)
 * Make locking calls with a limit faster when they have to step over many locked entries to find an entry to evict (https://github.com/smessmer/lockable/pull/31)
 
 
