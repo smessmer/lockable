@@ -83,9 +83,9 @@ where
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
 
     config: C,
-
-    _k: PhantomData<K>,
-    _v: PhantomData<V>,
+    // The keys and values of the map only live in `entries`, so the map is `Send` and `Sync` if they are `Send` (and `C`
+    // is), like a [std::sync::Mutex] around them. A `PhantomData<K>` or `PhantomData<V>` field would make it `Sync` only
+    // if they are `Sync` too.
 }
 
 enum LoadOrInsertMutexResult<V> {
@@ -107,8 +107,6 @@ where
         Self {
             entries: std::sync::Mutex::new(C::MapImpl::<K, V>::new()),
             config,
-            _k: PhantomData,
-            _v: PhantomData,
         }
     }
 
@@ -158,11 +156,16 @@ where
     }
 
     // WARNING: Call site must be very careful to always fulfill invariant 2C with the returned [ReplicaArc].
+    //
+    // Unlike [Self::_load_or_insert_mutex_for_key_sync], this takes the key by value and hands it back. An async fn
+    // captures its arguments into its future, so with a `&K` argument, this future would be `Send` only if `K` is
+    // `Sync`, whether or not the key is used after an `.await`. And so would the futures of [Self::async_lock] and
+    // [Self::try_lock_async], which hold this future while they await it.
     async fn _load_or_insert_mutex_for_key_async<S, E, F, OnEvictFn>(
         this: &S,
-        key: &K,
+        key: K,
         limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
-    ) -> Result<LoadOrInsertMutexResult<C::WrappedV<V>>, E>
+    ) -> Result<(K, LoadOrInsertMutexResult<C::WrappedV<V>>), E>
     where
         S: Borrow<Self> + Clone,
         F: Future<Output = Result<(), E>>,
@@ -184,7 +187,7 @@ where
                         let entries = this.borrow()._entries();
                         // We only need space for a new entry if the key doesn't have one yet.
                         // If it has one, locking it doesn't add anything to the map.
-                        let existing_entry = entries.peek(key);
+                        let existing_entry = entries.peek(&key);
                         let num_new_entries = if existing_entry.is_some() { 0 } else { 1 };
                         let num_overlimit_entries =
                             (entries.len() + num_new_entries).saturating_sub(max_entries.get());
@@ -236,7 +239,7 @@ where
                 }
             }
         };
-        let result = match entries.get_or_insert_none(key) {
+        let result = match entries.get_or_insert_none(&key) {
             GetOrInsertNoneResult::Existing(mutex) => LoadOrInsertMutexResult::Existing {
                 // The call site needs to make sure it fulfills invariant 2C when dropping this [ReplicaArc].
                 mutex: PrimaryArc::clone(mutex),
@@ -252,7 +255,7 @@ where
                 LoadOrInsertMutexResult::Inserted { guard }
             }
         };
-        Ok(result)
+        Ok((key, result))
     }
 
     // WARNING: Call site must be very careful to always fulfill invariant 2C with the returned [ReplicaArc].
@@ -399,7 +402,7 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let mutex = Self::_load_or_insert_mutex_for_key_async(&this, &key, limit).await?;
+        let (key, mutex) = Self::_load_or_insert_mutex_for_key_async(&this, key, limit).await?;
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
 
         match mutex {
@@ -467,7 +470,7 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let mutex = Self::_load_or_insert_mutex_for_key_async(&this, &key, limit).await?;
+        let (key, mutex) = Self::_load_or_insert_mutex_for_key_async(&this, key, limit).await?;
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
         // The following tries to lock the mutex.
 
