@@ -104,7 +104,7 @@ impl LockableMapConfig for LockableHashMapConfig {
 /// let entry2 = lockable_map.async_lock(5, AsyncLimit::no_limit()).await?;
 ///
 /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-/// // let entry3 = lockable_map.async_lock(4).await;
+/// // let entry3 = lockable_map.async_lock(4, AsyncLimit::no_limit()).await?;
 ///
 /// // After dropping the corresponding guard, we can lock it again
 /// std::mem::drop(entry1);
@@ -307,7 +307,8 @@ where
     /// Upon returning, the thread is the only thread with the lock held. A RAII guard is returned to allow scoped unlock
     /// of the lock. When the guard goes out of scope, the lock will be unlocked.
     ///
-    /// This function can only be used from non-async contexts and will panic if used from async contexts.
+    /// Don't call this function from async code, use [LockableHashMap::async_lock] there. A call from async code doesn't
+    /// reliably panic, see below. When it has to wait and doesn't panic, it blocks a thread of the async runtime.
     ///
     /// The exact behavior on locking a lock in the thread which already holds the lock is left unspecified.
     /// However, this function will not return on the second call (it might panic or deadlock, for example).
@@ -318,8 +319,11 @@ where
     /// Panics
     /// -----
     /// - This function might panic when called if the lock is already held by the current thread.
-    /// - This function will also panic when called from an `async` context.
-    ///   See documentation of [tokio::sync::Mutex] for details.
+    /// - Called from async code that runs on a tokio runtime (in a task, or in a future that `Runtime::block_on` runs),
+    ///   this function panics if the key has a value in the map, or is locked, or other calls are waiting to lock it.
+    ///   It then locks the key with [tokio::sync::Mutex::blocking_lock_owned], which panics there, also if the key isn't
+    ///   locked. A key without a value that nobody has locked or is waiting for gets locked without waiting, and then
+    ///   this function doesn't panic. Under other async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -332,7 +336,7 @@ where
     /// let guard2 = lockable_map.blocking_lock(5, SyncLimit::no_limit())?;
     ///
     /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-    /// // let guard3 = lockable_map.blocking_lock(4);
+    /// // let guard3 = lockable_map.blocking_lock(4, SyncLimit::no_limit())?;
     ///
     /// // After dropping the corresponding guard, we can lock it again
     /// std::mem::drop(guard1);
@@ -356,7 +360,7 @@ where
     /// This is identical to [LockableHashMap::blocking_lock], please see documentation for that function for more information.
     /// But different to [LockableHashMap::blocking_lock], [LockableHashMap::blocking_lock_owned] works on an `Arc<LockableHashMap>`
     /// instead of a [LockableHashMap] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableHashMap] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableHashMap::blocking_lock].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableHashMap::blocking_lock].
     ///
     /// Examples
     /// -----
@@ -370,7 +374,7 @@ where
     /// let guard2 = lockable_map.blocking_lock_owned(5, SyncLimit::no_limit())?;
     ///
     /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-    /// // let guard3 = lockable_map.blocking_lock_owned(4);
+    /// // let guard3 = lockable_map.blocking_lock_owned(4, SyncLimit::no_limit())?;
     ///
     /// // After dropping the corresponding guard, we can lock it again
     /// std::mem::drop(guard1);
@@ -439,7 +443,7 @@ where
     /// This is identical to [LockableHashMap::try_lock], please see documentation for that function for more information.
     /// But different to [LockableHashMap::try_lock], [LockableHashMap::try_lock_owned] works on an `Arc<LockableHashMap>`
     /// instead of a [LockableHashMap] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableHashMap] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableHashMap::try_lock].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableHashMap::try_lock].
     ///
     /// Examples
     /// -----
@@ -525,7 +529,7 @@ where
     /// This is identical to [LockableHashMap::try_lock_async], please see documentation for that function for more information.
     /// But different to [LockableHashMap::try_lock_async], [LockableHashMap::try_lock_owned_async] works on an `Arc<LockableHashMap>`
     /// instead of a [LockableHashMap] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableHashMap] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableHashMap::try_lock_async].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableHashMap::try_lock_async].
     ///
     /// This is identical to [LockableHashMap::try_lock_owned], please see documentation for that function for more information.
     /// But different to [LockableHashMap::try_lock_owned], [LockableHashMap::try_lock_owned_async] takes an [AsyncLimit] instead of a [SyncLimit]
@@ -594,7 +598,7 @@ where
     /// let guard2 = lockable_map.async_lock(5, AsyncLimit::no_limit()).await?;
     ///
     /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-    /// // let guard3 = lockable_map.async_lock(4).await?;
+    /// // let guard3 = lockable_map.async_lock(4, AsyncLimit::no_limit()).await?;
     ///
     /// // After dropping the corresponding guard, we can lock it again
     /// std::mem::drop(guard1);
@@ -622,7 +626,7 @@ where
     /// This is identical to [LockableHashMap::async_lock], please see documentation for that function for more information.
     /// But different to [LockableHashMap::async_lock], [LockableHashMap::async_lock_owned] works on an `Arc<LockableHashMap>`
     /// instead of a [LockableHashMap] and returns a [Lockable::OwnedGuard] that binds its lifetime to the [LockableHashMap] in that [Arc].
-    /// Such a [Lockable::OwnedGuard] can be more easily moved around or cloned than the [Lockable::Guard] returned by [LockableHashMap::async_lock].
+    /// Such a [Lockable::OwnedGuard] can be more easily moved around than the [Lockable::Guard] returned by [LockableHashMap::async_lock].
     ///
     /// Examples
     /// -----
@@ -640,7 +644,7 @@ where
     ///     .await?;
     ///
     /// // This next line would cause a deadlock or panic because `4` is already locked on this thread
-    /// // let guard3 = lockable_map.async_lock_owned(4).await?;
+    /// // let guard3 = lockable_map.async_lock_owned(4, AsyncLimit::no_limit()).await?;
     ///
     /// // After dropping the corresponding guard, we can lock it again
     /// std::mem::drop(guard1);
@@ -814,10 +818,10 @@ where
     /// produce the corresponding lock guards. If items are locked, the [Stream] will
     /// produce them as they become unlocked and can be locked by the stream.
     ///
-    /// This is identical to [LockableHashMap::lock_all_entries], but but it works on
+    /// This is identical to [LockableHashMap::lock_all_entries], but it works on
     /// an `Arc<LockableHashMap>` instead of a [LockableHashMap] and returns a
     /// [Lockable::OwnedGuard] that binds its lifetime to the [LockableHashMap] in that
-    /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around or cloned.
+    /// [Arc]. Such a [Lockable::OwnedGuard] can be more easily moved around.
     ///
     /// The stream doesn't make your task yield between entries that it can lock right away. A loop over
     /// the stream that doesn't await anything else therefore runs until the stream is over or every entry
@@ -897,7 +901,7 @@ where
 }
 
 // We implement Borrow<LockableMapImpl> for Arc<LockableHashMap> because that's the way, our LockableMapImpl can "see through" an instance
-// of LockableHashMap to get to its "self" parameter in calls like LockableMapImpl::blocking_lock_owned.
+// of LockableHashMap to get to its "self" parameter in calls like the one in LockableHashMap::blocking_lock_owned.
 // Since LockableMapImpl is a type private to this crate, this Borrow doesn't escape crate boundaries.
 impl<K, V> Borrow<LockableMapImpl<K, V, LockableHashMapConfig>> for Arc<LockableHashMap<K, V>>
 where
