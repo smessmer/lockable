@@ -437,6 +437,17 @@ where
     }
 }
 
+// Not derived: `#[derive(Debug)]` would require `K: Debug`, but the output doesn't show any keys.
+// The output is the same as that of a derived implementation.
+impl<K> Debug for LockPool<K>
+where
+    K: Eq + PartialEq + Hash + Clone,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockPool").field("map", &self.map).finish()
+    }
+}
+
 /// A RAII implementation of a scoped lock for a key in a [LockPool]. When this instance is dropped (falls out of scope),
 /// the key will be unlocked.
 ///
@@ -639,5 +650,17 @@ mod tests {
 
         assert_eq!(Vec::<isize>::new(), pool.locked_keys());
         assert_eq!(0, pool.num_locked());
+    }
+
+    #[test]
+    fn debug_doesnt_need_the_key_to_be_debug() {
+        #[derive(PartialEq, Eq, Hash, Clone)]
+        struct NotDebug;
+
+        let pool = LockPool::<NotDebug>::new();
+        assert_eq!(
+            "LockPool { map: LockableHashMap { map_impl: LockableMapImpl } }",
+            format!("{pool:?}"),
+        );
     }
 }
