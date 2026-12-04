@@ -78,10 +78,6 @@ where
         }
     }
 
-    fn get(&mut self, key: &K) -> Option<&Entry<V>> {
-        self.entries.get(key)
-    }
-
     fn peek(&self, key: &K) -> Option<&Entry<V>> {
         self.entries.get(key)
     }
