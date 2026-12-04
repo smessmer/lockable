@@ -924,4 +924,206 @@ mod tests {
         let lockable_map: LockableHashMap<i64, String> = Default::default();
         assert_eq!(0, lockable_map.num_entries_or_locked());
     }
+
+    /// With a limit, a [LockableHashMap] evicts the entries that were inserted first.
+    mod eviction_order {
+        use super::*;
+        use crate::tests::assert_vec_eq_unordered;
+
+        type Map = LockableHashMap<i64, String>;
+
+        /// Locks `key` with a limit of `max_entries` and removes the entries that get evicted for it.
+        /// Returns the guard and the keys of the evicted entries, in the order in which `on_evict` got them.
+        fn lock_with_limit(
+            map: &Map,
+            key: i64,
+            max_entries: usize,
+        ) -> (<Map as Lockable<i64, String>>::Guard<'_>, Vec<i64>) {
+            let mut evicted = vec![];
+            let guard = map
+                .blocking_lock(
+                    key,
+                    SyncLimit::SoftLimit {
+                        max_entries: max_entries.try_into().unwrap(),
+                        on_evict: |entries| {
+                            for mut entry in entries {
+                                evicted.push(*entry.key());
+                                entry.remove();
+                            }
+                            Ok::<(), !>(())
+                        },
+                    },
+                )
+                .infallible_unwrap();
+            (guard, evicted)
+        }
+
+        /// Like [lock_with_limit], and gives `key` a value.
+        fn insert_with_limit(map: &Map, key: i64, max_entries: usize) -> Vec<i64> {
+            let (mut guard, evicted) = lock_with_limit(map, key, max_entries);
+            guard.insert(format!("Value {key}"));
+            evicted
+        }
+
+        fn insert_without_limit(map: &Map, key: i64) {
+            map.blocking_lock(key, SyncLimit::no_limit())
+                .infallible_unwrap()
+                .insert(format!("Value {key}"));
+        }
+
+        fn remove(map: &Map, key: i64) {
+            let removed = map
+                .blocking_lock(key, SyncLimit::no_limit())
+                .infallible_unwrap()
+                .remove();
+            assert_eq!(Some(format!("Value {key}")), removed);
+        }
+
+        /// A map with the keys `0..num_entries`, inserted in that order with a limit that they don't reach.
+        fn map_with_entries(num_entries: i64) -> Map {
+            let map = Map::new();
+            for key in 0..num_entries {
+                let evicted = insert_with_limit(&map, key, num_entries as usize);
+                assert_eq!(Vec::<i64>::new(), evicted);
+            }
+            map
+        }
+
+        /// Evicts the entries of the map one by one and returns their keys in that order.
+        fn evict_all(map: &Map) -> Vec<i64> {
+            let mut evicted = vec![];
+            for _ in 0..map.num_entries_or_locked() {
+                // Key -1 has no entry and needs space for one. With a limit of as many entries as the map has,
+                // that takes one eviction.
+                let (guard, evicted_by_this_call) =
+                    lock_with_limit(map, -1, map.num_entries_or_locked());
+                assert_eq!(None, guard.value());
+                evicted.extend(evicted_by_this_call);
+            }
+            evicted
+        }
+
+        /// A map with a limit of 16 entries gets 2000 keys, one after the other. Each of them has to evict the
+        /// oldest entry and not the one that was inserted right before it, so that the newest 16 are left in the end.
+        #[test]
+        fn evicts_old_entries_and_not_the_one_that_was_inserted_last() {
+            const LIMIT: usize = 16;
+            const INSERTS: i64 = 2000;
+            let map = Map::new();
+
+            let mut evictions = 0;
+            let mut evictions_of_the_newest_entry = 0;
+            for key in 0..INSERTS {
+                for evicted_key in insert_with_limit(&map, key, LIMIT) {
+                    evictions += 1;
+                    if evicted_key == key - 1 {
+                        evictions_of_the_newest_entry += 1;
+                    }
+                }
+            }
+            assert_eq!(INSERTS as usize - LIMIT, evictions);
+
+            // The keys are numbered in the order in which they were inserted
+            let mut keys = map.keys_with_entries_or_locked();
+            keys.sort();
+            let num_old_keys = keys.iter().filter(|key| **key < INSERTS / 2).count();
+            assert!(
+                evictions_of_the_newest_entry == 0 && num_old_keys == 0,
+                "{evictions_of_the_newest_entry} of {evictions} evictions removed the entry that had just been \
+                 inserted, and {num_old_keys} of the {LIMIT} entries that are left are from the first {} of \
+                 {INSERTS} inserts: {keys:?}",
+                INSERTS / 2,
+            );
+            assert_vec_eq_unordered(
+                (INSERTS - LIMIT as i64..INSERTS)
+                    .map(|key| (key, format!("Value {key}")))
+                    .collect(),
+                map.into_entries_unordered().collect(),
+            );
+        }
+
+        #[test]
+        fn an_entry_that_was_removed_and_inserted_again_counts_as_new() {
+            let map = map_with_entries(8);
+            remove(&map, 0);
+            remove(&map, 3);
+            insert_without_limit(&map, 0);
+            assert_eq!(7, map.num_entries_or_locked());
+
+            assert_eq!(vec![1, 2, 4, 5, 6, 7, 0], evict_all(&map));
+        }
+
+        /// Unlike in an LRU cache, using an entry doesn't move it to the back.
+        #[test]
+        fn an_entry_keeps_its_place_for_as_long_as_it_is_in_the_map() {
+            let map = map_with_entries(8);
+            // Locking it again, with or without a limit
+            std::mem::drop(lock_with_limit(&map, 0, 8));
+            std::mem::drop(
+                map.blocking_lock(1, SyncLimit::no_limit())
+                    .infallible_unwrap(),
+            );
+            // Replacing its value
+            insert_without_limit(&map, 2);
+            // Removing its value and giving it a new one under the same lock, so that the key never is without entry
+            let mut guard = map
+                .blocking_lock(3, SyncLimit::no_limit())
+                .infallible_unwrap();
+            guard.remove();
+            guard.insert(String::from("New value"));
+            std::mem::drop(guard);
+            assert_eq!(8, map.num_entries_or_locked());
+
+            assert_eq!((0..8).collect::<Vec<_>>(), evict_all(&map));
+        }
+
+        #[test]
+        fn locked_entries_get_stepped_over_and_keep_their_place() {
+            let map = map_with_entries(8);
+            let guard_0 = map
+                .blocking_lock(0, SyncLimit::no_limit())
+                .infallible_unwrap();
+            let guard_2 = map
+                .blocking_lock(2, SyncLimit::no_limit())
+                .infallible_unwrap();
+
+            assert_eq!(vec![1], insert_with_limit(&map, 8, 8));
+            assert_eq!(vec![3], insert_with_limit(&map, 9, 8));
+            std::mem::drop(guard_0);
+            std::mem::drop(guard_2);
+
+            assert_eq!(vec![0, 2, 4, 5, 6, 7, 8, 9], evict_all(&map));
+        }
+
+        /// The map is above the limit of a locking call for the key that has the oldest entry.
+        #[test]
+        fn the_entry_that_gets_locked_is_stepped_over_and_keeps_its_place() {
+            let map = map_with_entries(8);
+
+            let (guard, evicted) = lock_with_limit(&map, 0, 6);
+            assert_eq!(vec![1, 2], evicted);
+            assert_eq!(Some(&String::from("Value 0")), guard.value());
+            std::mem::drop(guard);
+
+            assert_eq!(vec![0, 3, 4, 5, 6, 7], evict_all(&map));
+        }
+
+        /// The map only knows the order of the entries that were inserted since its first locking call with a
+        /// limit. The entries it had before that get evicted first.
+        #[test]
+        fn entries_from_before_the_first_locking_call_with_a_limit_get_evicted_first() {
+            let map = Map::new();
+            for key in 0..6 {
+                insert_without_limit(&map, key);
+            }
+            for key in 6..12 {
+                assert_eq!(Vec::<i64>::new(), insert_with_limit(&map, key, 12));
+            }
+
+            let evicted = evict_all(&map);
+            assert_eq!(12, evicted.len());
+            assert_vec_eq_unordered((0..6).collect(), evicted[..6].to_vec());
+            assert_eq!((6..12).collect::<Vec<_>>(), evicted[6..]);
+        }
+    }
 }
