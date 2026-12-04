@@ -168,6 +168,22 @@ where
             .expect("The global mutex protecting the LockableCache is poisoned. This shouldn't happen since there shouldn't be any user code running while this lock is held so no thread should ever panic with it"))
     }
 
+    /// Locks `entries` for the cleanup that runs when a [Guard] or an [EntryHandle] gets dropped.
+    ///
+    /// If `entries` is poisoned, this panics like [Self::_entries], unless the thread is unwinding from a panic
+    /// already. A second panic would abort the process, so this returns `None` then and the caller skips its
+    /// cleanup. Nobody can use a poisoned map anymore.
+    fn _entries_for_drop(&self) -> Option<EntriesGuard<'_, K, V, C>> {
+        if std::thread::panicking() {
+            match self.entries.lock() {
+                Ok(entries) => Some(EntriesGuard::new(entries)),
+                Err(_) => None,
+            }
+        } else {
+            Some(self._entries())
+        }
+    }
+
     /// Locks `entries` for a locking call for `key`.
     ///
     /// With [AsyncLimit::SoftLimit], it first evicts entries if the map, with an entry for `key`, has more than `max_entries` entries.
@@ -638,8 +654,9 @@ where
         if handle.mutex().num_replicas() == OUR_REFERENCES {
             #[cfg(test)]
             run_hook_before_unlock_locks_entries();
-            let mut entries = this._entries();
-            if handle.mutex().num_replicas() == OUR_REFERENCES {
+            if let Some(mut entries) = this._entries_for_drop()
+                && handle.mutex().num_replicas() == OUR_REFERENCES
+            {
                 let entry_carries_a_value = guard.value.is_some();
                 std::mem::drop(guard);
                 std::mem::drop(handle.mutex.take());
@@ -653,7 +670,7 @@ where
                 return;
             }
             // Somebody got a reference to the entry between the two checks. They may be waiting for it already.
-            std::mem::drop(entries);
+            // `entries` isn't locked anymore at this point.
         }
 
         // Unlock the entry while `entries` isn't locked, see invariant 3. If lock requests are waiting for it, the
@@ -806,7 +823,7 @@ where
 /// Dropping an [EntryHandle] locks `entries`, so it must not get dropped while the current thread holds a lock on `entries`.
 /// That includes user code that runs while we hold `entries`, e.g. a waker that a scan calls (see the TODO in invariant 3):
 /// If it dropped a waiting lock request for this map, that would deadlock.
-/// And dropping an [EntryHandle] panics if `entries` is poisoned.
+/// And dropping an [EntryHandle] panics if `entries` is poisoned, see [LockableMapImpl::_entries_for_drop].
 pub(super) struct EntryHandle<K, V, C, S>
 where
     K: Eq + PartialEq + Hash + Clone,
@@ -884,12 +901,13 @@ where
     fn drop(&mut self) {
         if let Some(mutex) = self.mutex.take() {
             // To fulfill invariant 2C, we get the lock on `entries` first, then drop the [ReplicaArc] and clean up.
-            let mut entries = self.map.borrow()._entries();
-            LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
-                &mut entries,
-                &self.key,
-                mutex,
-            );
+            if let Some(mut entries) = self.map.borrow()._entries_for_drop() {
+                LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
+                    &mut entries,
+                    &self.key,
+                    mutex,
+                );
+            }
         }
     }
 }
