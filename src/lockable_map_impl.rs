@@ -727,10 +727,13 @@ where
         num_entries: usize,
         except_entry: Option<*const tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
     ) -> Vec<Guard<K, V, C, S>> {
-        let mut result = Vec::with_capacity(num_entries);
+        // User code runs in this loop: the iterator can call `K::hash` and `K::eq`, and we call `K::clone`. If it
+        // panics, the entries we have locked so far get unlocked while we hold `entries`. A [Guard] would lock
+        // `entries` again for that and deadlock, so we only make the [Guard]s once the loop is done.
+        let mut locked = Vec::with_capacity(num_entries);
         for (key, mutex) in entries.eviction_order() {
             // We compare the addresses of the entries and not their keys, which would be one more call into
-            // the key type (i.e. user code) while we hold `entries` and maybe some guards already.
+            // the key type while we hold `entries`.
             if except_entry.is_some_and(|except_entry| std::ptr::eq(except_entry, mutex.as_ptr())) {
                 continue;
             }
@@ -748,7 +751,7 @@ where
             match PrimaryArc::clone(mutex).try_lock_owned() {
                 Ok(guard) => {
                     if guard.value.is_some() {
-                        result.push(Self::_make_guard(this.clone(), key.clone(), guard))
+                        locked.push((key.clone(), guard));
                     } else {
                         // We have not created this `None` entry and according to invariant 2, we know that there is
                         // a [ReplicaArc] for it somewhere. Even though it seems to be unlocked, we know it exists.
@@ -775,11 +778,14 @@ where
                     assert!(mutex.num_replicas() > 1, "Invariant violated");
                 }
             }
-            if result.len() >= num_entries {
+            if locked.len() >= num_entries {
                 break;
             }
         }
-        result
+        locked
+            .into_iter()
+            .map(|(key, guard)| Self::_make_guard(this.clone(), key, guard))
+            .collect()
     }
 }
 
