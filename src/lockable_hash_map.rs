@@ -84,15 +84,25 @@ where
     }
 
     fn remove(&mut self, key: &K) -> Option<Entry<V>> {
-        let removed = self.entries.remove(key);
-        if let Some(insertion_order) = &mut self.insertion_order
-            && insertion_order.len() > 2 * self.entries.len() + MAX_EXTRA_STALE_ITEMS
-        {
-            // The entries of the stale items are gone: whoever removes an entry from the map has the last reference
-            // to it. Only `removed` still exists, so its item stays until the next time.
-            insertion_order.retain(|(_key, entry)| entry.is_alive());
+        let removed = self.entries.remove(key)?;
+        if let Some(insertion_order) = &mut self.insertion_order {
+            // Whoever removes an entry from the map has the last reference to it. So the entries of the other stale
+            // items don't exist anymore.
+            let is_stale =
+                |item: &(K, WeakArc<_>)| !item.1.is_alive() || item.1.points_to(&removed);
+            // The stale items at the two ends go right away. That takes care of a key that gets locked and unlocked
+            // without getting a value, and of the entries that a limit evicts, unless older ones are locked.
+            while insertion_order.back().is_some_and(is_stale) {
+                insertion_order.pop_back();
+            }
+            while insertion_order.front().is_some_and(is_stale) {
+                insertion_order.pop_front();
+            }
+            if insertion_order.len() > 2 * self.entries.len() + MAX_EXTRA_STALE_ITEMS {
+                insertion_order.retain(|item| !is_stale(item));
+            }
         }
-        removed
+        Some(removed)
     }
 
     fn iter(&self) -> Self::ItemIter<'_> {
