@@ -608,6 +608,8 @@ where
         self.config.on_unlock(guard.value.as_mut());
         let entry_carries_a_value = guard.value.is_some();
 
+        #[cfg(test)]
+        run_hook_before_unlock_locks_entries();
         // We need to get the `entries` lock before we drop the guard, see invariant 2C.
         let mut entries = self._entries();
         std::mem::drop(guard);
@@ -1105,6 +1107,26 @@ where
 }
 
 #[cfg(test)]
+thread_local! {
+    static HOOK_BEFORE_UNLOCK_LOCKS_ENTRIES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next time [LockableMapImpl::_unlock] is about to lock `entries` on the current thread, it calls `hook` first.
+/// Tests use this to make a lock request arrive at that moment, which is where a request of another thread could arrive.
+#[cfg(test)]
+fn set_hook_before_unlock_locks_entries(hook: impl FnOnce() + 'static) {
+    HOOK_BEFORE_UNLOCK_LOCKS_ENTRIES.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_hook_before_unlock_locks_entries() {
+    let hook = HOOK_BEFORE_UNLOCK_LOCKS_ENTRIES.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::lockable_hash_map::LockableHashMapConfig;
@@ -1290,5 +1312,46 @@ mod tests {
 
             assert_eq!(vec![first_key], map.keys_with_entries_or_locked());
         }
+    }
+
+    /// A lock request can look an entry up and start to wait for it while the entry is being unlocked, right before
+    /// [LockableMapImpl::_unlock] locks `entries`. Unlocking the entry then wakes that request, and its waker must not
+    /// run while `entries` is locked: the waker here polls its task right away, and the task uses the map again.
+    /// The test makes the request arrive at that moment, with a hook that only exists in tests.
+    #[test]
+    fn lock_request_that_arrives_while_the_entry_is_being_unlocked() {
+        use crate::tests::{InlineTask, OnWake, run_with_timeout};
+        use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (map, task) = run_with_timeout(Duration::from_secs(10), || {
+            let map = Arc::new(LockableHashMap::<i64, String>::new());
+            let holder = map
+                .blocking_lock_owned(1, SyncLimit::no_limit())
+                .infallible_unwrap();
+            let task = InlineTask::new(OnWake::Poll, {
+                let map = Arc::clone(&map);
+                async move {
+                    let guard = map
+                        .async_lock_owned(1, AsyncLimit::no_limit())
+                        .await
+                        .infallible_unwrap();
+                    std::mem::drop(guard);
+                }
+            });
+            set_hook_before_unlock_locks_entries({
+                let task = Arc::clone(&task);
+                move || {
+                    task.poll();
+                    assert!(!task.is_gone(), "The task must be waiting for the key now");
+                }
+            });
+
+            std::mem::drop(holder);
+            (map, task)
+        });
+        assert!(task.is_gone(), "The task didn't get the lock");
+        assert_eq!(0, map.num_entries_or_locked());
     }
 }
