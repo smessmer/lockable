@@ -4,7 +4,7 @@ use std::fmt::{self, Debug};
 use std::hash::Hash;
 use std::marker::PhantomData;
 
-use crate::lockable_map_impl::{EntryValue, LockableMapConfig};
+use crate::lockable_map_impl::{EntryHandle, EntryValue, LockableMapConfig};
 use crate::utils::primary_arc::ReplicaOwnedMutexGuard;
 
 use super::lockable_map_impl::LockableMapImpl;
@@ -19,10 +19,11 @@ where
     C: LockableMapConfig + Clone,
     P: Borrow<LockableMapImpl<K, V, C>>,
 {
-    map: P,
-    key: K,
     // Invariant: Is always Some(OwnedMutexGuard) unless in the middle of destruction
     guard: Option<ReplicaOwnedMutexGuard<EntryValue<C::WrappedV<V>>>>,
+    // The map, the key, and our reference to the entry that `guard` was locked through.
+    // It gets dropped after the entry is unlocked, see [LockableMapImpl::_unlock].
+    handle: EntryHandle<K, V, C, P>,
     _c: PhantomData<C>,
     _v: PhantomData<V>,
 }
@@ -33,15 +34,14 @@ where
     C: LockableMapConfig + Clone,
     P: Borrow<LockableMapImpl<K, V, C>>,
 {
+    /// `guard` must be the result of locking the entry of `handle`.
     pub(super) fn new(
-        map: P,
-        key: K,
+        handle: EntryHandle<K, V, C, P>,
         guard: ReplicaOwnedMutexGuard<EntryValue<C::WrappedV<V>>>,
     ) -> Self {
         Self {
-            map,
-            key,
             guard: Some(guard),
+            handle,
             _c: PhantomData,
             _v: PhantomData,
         }
@@ -77,7 +77,7 @@ where
     /// ```
     #[inline]
     pub fn key(&self) -> &K {
-        &self.key
+        self.handle.key()
     }
 
     #[inline]
@@ -237,7 +237,7 @@ where
     /// ```
     #[inline]
     pub fn insert(&mut self, value: V) -> Option<V> {
-        let new_value = self.map.borrow().config().wrap_value(value);
+        let new_value = self.handle.map().borrow().config().wrap_value(value);
         let old_value = self._guard_mut().value.replace(new_value);
         old_value.map(C::unwrap_value)
     }
@@ -272,7 +272,7 @@ where
     /// ```
     #[inline]
     pub fn try_insert(&mut self, value: V) -> Result<&mut V, TryInsertError<V>> {
-        let config = self.map.borrow().config().clone();
+        let config = self.handle.map().borrow().config().clone();
         let guard = self._guard_mut();
         if guard.value.is_none() {
             let new_value = config.wrap_value(value);
@@ -316,7 +316,7 @@ where
     /// ```
     #[inline]
     pub fn value_or_insert_with(&mut self, value_fn: impl FnOnce() -> V) -> &mut V {
-        let config = self.map.borrow().config().clone();
+        let config = self.handle.map().borrow().config().clone();
         let guard = self._guard_mut();
         if guard.value.is_none() {
             let new_value = config.wrap_value(value_fn());
@@ -376,7 +376,8 @@ where
             .guard
             .take()
             .expect("The self.guard field must always be set unless this was already destructed");
-        self.map.borrow()._unlock(&self.key, guard);
+        LockableMapImpl::_unlock(&mut self.handle, guard);
+        // `self.handle` gets dropped after this
     }
 }
 
@@ -387,7 +388,7 @@ where
     P: Borrow<LockableMapImpl<K, V, C>>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Guard({:?})", self.key)
+        write!(f, "Guard({:?})", self.handle.key())
     }
 }
 
