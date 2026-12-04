@@ -131,11 +131,12 @@ where
 }
 
 // The LRUCache actually stores <K, CacheEntry<V>> instead of <K, V> so that we can
-// remember a last_unlocked timestamp for each entry
-// Invariant:
-// -  The `last_unlocked` timestamps of CacheEntry instances in the map will follow the
-//    same order as the LRU order of the map, with an exception for currently locked
-//    entries that may be temporarily out of order while the entry is locked.
+// remember a last_unlocked timestamp for each entry.
+// The timestamps don't always follow the LRU order of the map: An entry gets its place in the LRU order when a
+// locking call looks it up ([MapLike::get_or_insert_none]) and its timestamp when its guard gets dropped
+// ([LockableLruCacheConfig::on_unlock]). Guards from [LockableMapImpl::lock_all_unlocked],
+// [LockableMapImpl::lock_all_entries] and `on_evict` set the timestamp too, but leave the entry at its place.
+// See [LockableLruCache::lock_entries_unlocked_for_at_least] for what that means for its result.
 #[derive(Debug)]
 pub struct CacheEntry<V> {
     value: V,
@@ -147,6 +148,10 @@ pub struct CacheEntry<V> {
 /// for the same key, they will have to wait.
 ///
 /// This class is only available if the `lru` crate feature is enabled.
+///
+/// An entry becomes the most recently used one when a locking function is called for its key. Unlocking it
+/// doesn't change its place in the LRU order, so an entry that was locked for a long time can be the least
+/// recently used one right after it gets unlocked.
 ///
 /// ```
 /// use lockable::{AsyncLimit, LockableLruCache};
@@ -960,8 +965,13 @@ where
         LockableMapImpl::lock_all_entries(Arc::clone(self))
     }
 
-    /// Lock all entries that are currently unlocked and that were unlocked for at least
-    /// the given `duration`. This follows the LRU nature of the cache.
+    /// Lock entries that are currently unlocked and that were unlocked for at least
+    /// the given `duration`.
+    ///
+    /// The function goes through the entries from the least recently used one (see [LockableLruCache]), skips locked
+    /// entries, and stops at the first unlocked entry that was unlocked less than `duration` ago. It doesn't return
+    /// the entries behind that one, even if they were unlocked for at least `duration`. That can happen, for example,
+    /// behind an entry that was locked for a long time, or that this function returned and that is still in the cache.
     ///
     /// The times it compares come from [tokio::time::Instant::now], taken when a guard of this cache is dropped and when
     /// this function is called. In tests with tokio's paused clock, do both on threads in the runtime's context, not on
@@ -1012,8 +1022,8 @@ where
         )
     }
 
-    /// Lock all entries that are currently unlocked and that were unlocked for at least
-    /// the given `duration`. This follows the LRU nature of the cache.
+    /// Lock entries that are currently unlocked and that were unlocked for at least
+    /// the given `duration`.
     ///
     /// This is identical to [LockableLruCache::lock_entries_unlocked_for_at_least], but it works on
     /// an `Arc<LockableLruCache>` instead of a [LockableLruCache] and returns a
