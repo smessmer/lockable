@@ -1315,24 +1315,44 @@ mod tests {
             assert_eq!(Some(5), num_insertion_order_items(&map));
         }
 
-        /// An entry that gets removed leaves its item behind. Without evictions, which remove the items they get to,
-        /// the map has to remove them at some point.
+        /// The item of an entry keeps the memory of that entry alive, also once the entry is removed.
+        /// So the map drops the item together with the entry where that is cheap.
+        #[test]
+        fn removing_the_newest_or_the_oldest_entry_leaves_no_item_behind() {
+            let map = map_with_entries(8);
+            for key in 8..100 {
+                // A key that gets locked and unlocked without getting a value is the newest entry
+                std::mem::drop(lock_with_limit(&map, key, 100));
+                assert_eq!(Some(8), num_insertion_order_items(&map));
+
+                // The entry that gets evicted is the oldest one
+                assert_eq!(vec![key - 8], insert_with_limit(&map, key, 8));
+                assert_eq!(Some(8), num_insertion_order_items(&map));
+            }
+        }
+
+        /// The item of an entry that gets removed from the middle stays behind. Without evictions, which drop the
+        /// items they get to, the map has to drop them at some point.
         #[test]
         fn items_of_removed_entries_dont_pile_up() {
             let map = map_with_entries(8);
-            for key in 8..1000 {
+            let max_items = 2 * 9 + MAX_EXTRA_STALE_ITEMS;
+            let mut max_items_seen = 0;
+            insert_without_limit(&map, 8);
+            for key in 9..1000 {
                 insert_without_limit(&map, key);
-                remove(&map, key);
-                assert_eq!(8, map.num_entries_or_locked());
-                let num_items = num_insertion_order_items(&map).unwrap();
-                assert!(
-                    num_items <= 2 * 8 + MAX_EXTRA_STALE_ITEMS,
-                    "The map has 8 entries and keeps {num_items} items",
-                );
+                // Not the newest entry anymore
+                remove(&map, key - 1);
+                assert_eq!(9, map.num_entries_or_locked());
+                max_items_seen = max_items_seen.max(num_insertion_order_items(&map).unwrap());
             }
+            assert_eq!(
+                max_items, max_items_seen,
+                "The map has 9 entries and kept up to {max_items_seen} items",
+            );
 
             // and removing them left the order of the others as it was
-            assert_eq!((0..8).collect::<Vec<_>>(), evict_all(&map));
+            assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7, 999], evict_all(&map));
         }
     }
 
@@ -1368,16 +1388,16 @@ mod tests {
         #[test]
         fn eviction_order_returns_each_entry_once_and_removes_the_stale_items() {
             let mut map = map_with_entries(0..8);
-            for key in [0, 3, 7] {
+            for key in [1, 3, 6] {
                 assert!(map.remove(&key).is_some());
             }
             insert(&mut map, 3);
             assert_eq!(9, num_items(&map));
 
-            assert_eq!(vec![1, 2, 4, 5, 6, 3], eviction_order(&mut map));
+            assert_eq!(vec![0, 2, 4, 5, 7, 3], eviction_order(&mut map));
             assert_eq!(6, num_items(&map));
             // and the order is the same the next time
-            assert_eq!(vec![1, 2, 4, 5, 6, 3], eviction_order(&mut map));
+            assert_eq!(vec![0, 2, 4, 5, 7, 3], eviction_order(&mut map));
             map.assert_invariant();
         }
 
@@ -1426,16 +1446,51 @@ mod tests {
         }
 
         #[test]
-        fn remove_removes_the_stale_items_once_there_are_too_many() {
-            let mut map = map_with_entries(0..4);
-            let max_items = 2 * 4 + MAX_EXTRA_STALE_ITEMS;
-            for key in 4..4 + 3 * max_items as i64 {
-                insert(&mut map, key);
+        fn remove_removes_the_stale_items_at_the_ends_right_away() {
+            let mut map = map_with_entries(0..8);
+            // The newest and the oldest entry
+            assert!(map.remove(&7).is_some());
+            assert_eq!(7, num_items(&map));
+            assert!(map.remove(&0).is_some());
+            assert_eq!(6, num_items(&map));
+
+            // The item of an entry in the middle stays behind until it is at one of the ends
+            assert!(map.remove(&5).is_some());
+            assert!(map.remove(&2).is_some());
+            assert_eq!(6, num_items(&map));
+            assert!(map.remove(&6).is_some());
+            assert_eq!(4, num_items(&map));
+            assert!(map.remove(&1).is_some());
+            assert_eq!(2, num_items(&map));
+
+            assert_eq!(vec![3, 4], eviction_order(&mut map));
+            map.assert_invariant();
+        }
+
+        #[test]
+        fn a_map_that_gets_emptied_has_no_items_left() {
+            let mut map = map_with_entries(0..8);
+            for key in [3, 0, 6, 1, 7, 5, 2, 4] {
                 assert!(map.remove(&key).is_some());
-                assert!(num_items(&map) <= max_items);
+            }
+            assert_eq!(0, num_items(&map));
+        }
+
+        #[test]
+        fn remove_removes_the_stale_items_in_the_middle_once_there_are_too_many() {
+            let mut map = map_with_entries(0..5);
+            let max_items = 2 * 5 + MAX_EXTRA_STALE_ITEMS;
+            let mut max_items_seen = 0;
+            let keys = 5..5 + 3 * max_items as i64;
+            for key in keys.clone() {
+                insert(&mut map, key);
+                // Not the newest entry anymore
+                assert!(map.remove(&(key - 1)).is_some());
+                max_items_seen = max_items_seen.max(num_items(&map));
                 map.assert_invariant();
             }
-            assert_eq!(vec![0, 1, 2, 3], eviction_order(&mut map));
+            assert_eq!(max_items, max_items_seen);
+            assert_eq!(vec![0, 1, 2, 3, keys.end - 1], eviction_order(&mut map));
         }
     }
 }
