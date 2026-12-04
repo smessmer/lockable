@@ -133,6 +133,8 @@ where
     }
 
     /// Return the number of locked keys in the pool.
+    /// A key that several calls wanted to lock at the same time can still be counted for a moment after
+    /// the last of them has unlocked it.
     ///
     /// Examples
     /// -----
@@ -178,8 +180,9 @@ where
     /// - Called from async code that runs on a tokio runtime (in a task, or in a future that `Runtime::block_on` runs),
     ///   this function panics if the key has an entry in the [LockableHashMap] that the pool is built on, because it then
     ///   locks the entry with [tokio::sync::Mutex::blocking_lock_owned], which panics there. A key has an entry while it
-    ///   is locked and while other calls wait for it. For a key without an entry, the function creates the entry and
-    ///   locks it without waiting, and doesn't panic. Under other async runtimes, it doesn't panic.
+    ///   is locked and while other calls wait for it, and it can still have one for a moment after that. For a key
+    ///   without an entry, the function creates the entry and locks it without waiting, and doesn't panic. Under other
+    ///   async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -398,6 +401,8 @@ where
     // }
 
     /// Returns all of the keys that are currently locked.
+    /// A key that several calls wanted to lock at the same time can still be listed for a moment after
+    /// the last of them has unlocked it.
     ///
     /// This function has a high performance cost because it needs to lock the whole
     /// map to get a consistent snapshot and clone all the keys.

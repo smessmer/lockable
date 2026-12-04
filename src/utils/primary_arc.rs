@@ -137,16 +137,13 @@ impl<T> ReplicaArc<Mutex<T>> {
         }
     }
 
+    /// Lock the mutex if it isn't locked at the moment. Like [Self::lock_owned], this doesn't consume the [ReplicaArc].
     #[inline]
-    pub fn try_lock_owned(self) -> Result<ReplicaOwnedMutexGuard<T>, Self> {
+    pub fn try_lock_owned(&self) -> Option<ReplicaOwnedMutexGuard<T>> {
         // This `Arc::clone` isn't a [ReplicaArc] of its own, see the exception in invariant 2A in [LockableMapImpl].
-        // If we don't get the lock, it gets dropped right here and the caller gets `self` back and is still responsible for it.
-        // If we get the lock, the clone becomes the [ReplicaOwnedMutexGuard] and `self` isn't needed anymore.
-        let locked = Arc::clone(&self.inner).try_lock_owned();
-        match locked {
-            Ok(inner) => Ok(ReplicaOwnedMutexGuard { inner }),
-            Err(_) => Err(self),
-        }
+        // If we don't get the lock, it gets dropped right here. If we get the lock, it becomes the [ReplicaOwnedMutexGuard].
+        let inner = Arc::clone(&self.inner).try_lock_owned().ok()?;
+        Some(ReplicaOwnedMutexGuard { inner })
     }
 }
 
