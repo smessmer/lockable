@@ -1231,7 +1231,8 @@ mod tests {
         type MapGuard = Guard<i64, String, LockableHashMapConfig, Arc<Map>>;
 
         /// A map with two entries that have values.
-        /// Returns the map and its two keys in the order in which the eviction scan goes through them.
+        /// Returns the map and its two keys in the order of the map, which is the order in which the eviction scan
+        /// goes through them if somebody has a reference to both.
         fn map_with_two_entries() -> (Arc<Map>, i64, i64) {
             let map = Arc::new(Map::new(LockableHashMapConfig));
             for key in [1, 2] {

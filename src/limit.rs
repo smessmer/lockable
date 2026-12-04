@@ -119,9 +119,8 @@ where
     /// If this is used in a [LockableLruCache][crate::LockableLruCache], then `on_evict` will be called with the
     /// least recently used entries, to allow for LRU style pruning.
     /// If it is used in a [LockableHashMap](crate::LockableHashMap), `on_evict` will be called with the entries that
-    /// have been in the map for the longest time. Using an entry doesn't change its place in that order. The map
-    /// starts to keep track of the order with its first locking call that has a limit. Entries that are in the map
-    /// at that point come first, in an arbitrary order.
+    /// have been in the map for the longest time. Using an entry doesn't change that. Entries from before the map's
+    /// first locking call with a limit count as the oldest ones, in an arbitrary order.
     ///
     #[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
     SoftLimit {
@@ -283,9 +282,8 @@ where
     /// If this is used in a [LockableLruCache][crate::LockableLruCache], then `on_evict` will be called with the
     /// least recently used entries, to allow for LRU style pruning.
     /// If it is used in a [LockableHashMap](crate::LockableHashMap), `on_evict` will be called with the entries that
-    /// have been in the map for the longest time. Using an entry doesn't change its place in that order. The map
-    /// starts to keep track of the order with its first locking call that has a limit. Entries that are in the map
-    /// at that point come first, in an arbitrary order.
+    /// have been in the map for the longest time. Using an entry doesn't change that. Entries from before the map's
+    /// first locking call with a limit count as the oldest ones, in an arbitrary order.
     ///
     #[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
     SoftLimit {

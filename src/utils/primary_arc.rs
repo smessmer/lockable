@@ -57,8 +57,8 @@ pub struct WeakArc<T> {
 }
 
 impl<T> WeakArc<T> {
-    /// The number of references to the value that exist: the [PrimaryArc] and what was made from it ([ReplicaArc],
-    /// [ReplicaOwnedMutexGuard]). Zero if the value doesn't exist anymore.
+    /// The number of [Arc]s that the value has: 0 if it doesn't exist anymore, 1 if only the [PrimaryArc] has it,
+    /// more if somebody else has a reference to it.
     #[inline]
     pub fn num_references(&self) -> usize {
         self.inner.strong_count()

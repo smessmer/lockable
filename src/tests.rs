@@ -2877,7 +2877,8 @@ macro_rules! instantiate_lockable_tests {
 
             mod unlocked_entry_that_a_lock_request_has_a_reference_to {
                 // A lock request that has looked an entry up but hasn't locked it yet has a reference to it.
-                // That entry isn't locked, so it can get evicted like any other entry that isn't locked.
+                // That entry isn't locked, so it can get evicted. A LockableHashMap only does that if the entries
+                // that nobody has a reference to aren't enough.
                 // The tests get there with `LockableMapImpl::hold_entry_without_locking_it`.
 
                 use super::*;

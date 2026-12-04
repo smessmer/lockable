@@ -38,7 +38,7 @@ where
     fn track_eviction_order(&mut self) {}
 
     /// The entries in the order in which a limit evicts them, which isn't necessarily the order of [Self::iter].
-    /// An entry that the caller locks after it got it from the iterator can come a second time.
+    /// The iterator can return an entry a second time if the caller has locked it in the meantime.
     /// [Self::track_eviction_order] must have been called before.
     fn eviction_order<'a>(&'a mut self) -> impl Iterator<Item = (&'a K, &'a V)>
     where
@@ -48,8 +48,8 @@ where
         self.iter()
     }
 
-    /// Panics if the map violates an invariant of its own. It must not call into the key type, because it also
-    /// runs while a panic is unwinding, see [EntriesGuard](crate::lockable_map_impl::EntriesGuard).
+    /// Panics if the map violates an invariant of its own. It must not call into the key type: it also runs when
+    /// a guard gets dropped while a panic is unwinding, and a second panic there aborts the process.
     #[cfg(any(test, feature = "slow_assertions"))]
     fn assert_invariant(&self) {}
 }

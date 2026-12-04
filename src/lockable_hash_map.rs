@@ -26,15 +26,18 @@ pub struct HashMapWithInsertionOrder<K, V> {
     /// Each entry of the map has one item here, with its key and a [WeakArc] to it, in the order in which the
     /// entries were inserted. Entries from before that first call come first, in the order of [HashMap::iter].
     ///
-    /// The item of an entry that gets removed stays here as a stale item. It can be told apart from the item
-    /// of a new entry of the same key, because it doesn't point to that entry. [MapLike::eviction_order] removes
-    /// the stale items it gets to, and [MapLike::remove] removes all of them once there are more than
-    /// entries plus [MAX_EXTRA_STALE_ITEMS], so there are never more than twice as many items as entries plus that.
+    /// The item of an entry that gets removed is stale. It keeps the allocation of that entry and the clone of its
+    /// key alive, and it can be told apart from the item of a new entry of the same key because it doesn't point to
+    /// that entry. [MapLike::remove] drops the stale items at the two ends of the queue. The others stay until
+    /// [MapLike::eviction_order] gets to them, or until there are more of them than entries plus
+    /// [MAX_EXTRA_STALE_ITEMS]: [MapLike::remove] drops all of them then. So the queue never has more than
+    /// `2 * entries + MAX_EXTRA_STALE_ITEMS` items.
     insertion_order: Option<InsertionOrder<K, V>>,
 }
 
 type InsertionOrder<K, V> = VecDeque<(K, WeakArc<Mutex<EntryValue<V>>>)>;
 
+/// So that a map with few entries doesn't go through its whole queue on every other [MapLike::remove]
 const MAX_EXTRA_STALE_ITEMS: usize = 16;
 
 impl<K, V> MapLike<K, Entry<V>> for HashMapWithInsertionOrder<K, V>
@@ -168,13 +171,12 @@ impl<K, V> IntoIterator for HashMapWithInsertionOrder<K, V> {
 
 /// The iterator of [HashMapWithInsertionOrder::eviction_order].
 ///
-/// It takes one item after the other from the front of `insertion_order`. A stale item is gone with that.
-/// The others go to the back, and when the iterator gets dropped, it rotates them to the front again.
+/// It takes the items from the front of `insertion_order` one by one, drops the stale ones and puts the others
+/// to the back. When it gets dropped, it rotates those to the front again, so the order stays as it was.
 ///
-/// From there it only returns the entries that nobody but the map has a reference to. The others are locked, or
-/// somebody is about to lock them, and stepping over them shouldn't take a lookup in the map. They come last,
-/// straight from the map and in its order: almost all of them are locked, and for the rest it doesn't matter
-/// which one goes first.
+/// It returns the entry of an item only if nobody but the map has a reference to it, which the item tells
+/// without a lookup in the map. The other entries are locked, or somebody is about to lock them. They come
+/// last, in the order of the [HashMap].
 struct InsertionOrderIter<'a, K, V> {
     entries: &'a HashMap<K, Entry<V>>,
     insertion_order: &'a mut InsertionOrder<K, V>,
@@ -1285,6 +1287,24 @@ mod tests {
             std::mem::drop(reference_to_entry_0);
 
             assert_eq!(vec![0, 2, 3, 4, 5, 6, 7, 8], evict_all(&map));
+        }
+
+        /// Once the scan is through the entries that nobody has a reference to, it gets the others, and the entry
+        /// it has just locked itself is one of them.
+        #[test]
+        fn a_scan_that_cant_get_enough_entries_steps_over_the_one_it_has_locked() {
+            let map = map_with_entries(2);
+            let guard_0 = map
+                .blocking_lock(0, SyncLimit::no_limit())
+                .infallible_unwrap();
+
+            // A third key with a limit of one entry takes two evictions, but only entry 1 isn't locked
+            let (guard_2, evicted) = lock_with_limit(&map, 2, 1);
+            assert_eq!(vec![1], evicted);
+            std::mem::drop(guard_2);
+            std::mem::drop(guard_0);
+
+            assert_eq!(vec![0], map.keys_with_entries_or_locked());
         }
 
         /// The map only knows the order of the entries that were inserted since its first locking call with a
