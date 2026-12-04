@@ -668,6 +668,38 @@ mod tests {
         );
     }
 
+    /// Like the tests of the same name for [LockableHashMap]: Unlocking a key calls the waker of the task that
+    /// waits for the key, and here that waker polls the task on the thread that unlocks the key.
+    mod unlocking_a_key_that_a_task_waits_for {
+        use super::*;
+        use crate::tests::{InlineTask, OnWake, run_with_timeout};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+
+        #[test]
+        fn waker_polls_the_task_which_panics_while_it_has_the_lock() {
+            let (pool, unlock_panicked) = run_with_timeout(Duration::from_secs(10), || {
+                let pool = Arc::new(LockPool::<isize>::new());
+                let holder = pool.blocking_lock(4);
+                let task = InlineTask::new(OnWake::Poll, {
+                    let pool = Arc::clone(&pool);
+                    async move {
+                        let _guard = pool.async_lock(4).await;
+                        panic!("The task panics on purpose");
+                    }
+                });
+                task.poll();
+                assert!(!task.is_gone(), "The task must be waiting for the key now");
+
+                let unlock_panicked =
+                    catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder))).is_err();
+                (pool, unlock_panicked)
+            });
+            assert!(unlock_panicked);
+            assert_eq!(0, pool.num_locked());
+        }
+    }
+
     /// Like the tests of the same name for [LockableHashMap]: The pool, its guards and its futures only need
     /// `K: Send` to be shared with or moved to another thread. A guard hands out `&K`, so it may only be `Sync`
     /// if `K` is. These tests check that at compile time, with a key type that is `Send` but not `Sync`.
