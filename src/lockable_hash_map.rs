@@ -47,10 +47,6 @@ where
         }
     }
 
-    fn get(&mut self, key: &K) -> Option<&Entry<V>> {
-        HashMap::get(self, key)
-    }
-
     fn peek(&self, key: &K) -> Option<&Entry<V>> {
         HashMap::get(self, key)
     }

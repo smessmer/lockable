@@ -24,9 +24,7 @@ where
 
     fn get_or_insert_none<'s>(&'s mut self, key: &K) -> GetOrInsertNoneResult<'s, V>;
 
-    fn get(&mut self, key: &K) -> Option<&V>;
-
-    /// Like [Self::get], but this doesn't count as using the entry.
+    /// Looks up the entry of `key`. This doesn't count as using the entry.
     fn peek(&self, key: &K) -> Option<&V>;
 
     fn remove(&mut self, key: &K) -> Option<V>;

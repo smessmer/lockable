@@ -81,12 +81,14 @@ where
     //      2C) Anybody dropping a [ReplicaArc] must first get a lock on `entries`, then drop the [ReplicaArc], then, if it was the last one and the entry is `None`,
     //          remove the entry from the map. [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] does that. It has to look at the value at that point:
     //          the entry was unlocked before `entries` got locked (see 3), and others can have locked it and changed it in between.
+    //          [Self::_unlock] does it too if nobody else has a [ReplicaArc] for the entry. It still has the entry locked then and knows the value.
     //          The easiest way to do this is to put the [ReplicaArc] into an [EntryHandle] object that will do this correctly in its [Drop]. A [Guard] has one.
     //          Exception: If the same lock on `entries` that was present when the [ReplicaArc] was created is still held, i.e. no other thread could have dropped their instance of the [ReplicaArc] inbetween, then it's ok to just drop it without any `None` checks.
     //      (2C) means that it isn't necessarily the [ReplicaArc] created in (2B) that will clean up the `None` entry, since there could still be other [ReplicaArc]s, but the last [ReplicaArc] will clean it up.
     //   3) An entry must not be unlocked while `entries` is locked if a lock request may be waiting for it. Unlocking it hands the lock to the next waiting request
     //      and calls its waker right there. A waker is user code: an executor may poll the task in it or drop it, both of which can lock `entries` again and
-    //      deadlock, and a panic in it would poison `entries`. So [Self::_unlock] unlocks the entry first and `entries` gets locked afterwards, for the cleanup from 2C.
+    //      deadlock, and a panic in it would poison `entries`. So if somebody else has a [ReplicaArc] for the entry, [Self::_unlock] unlocks the entry first
+    //      and `entries` gets locked afterwards, for the cleanup from 2C.
     //      Exception: While `entries` is locked and nobody else has a [ReplicaArc] for the entry, nobody waits for it and nobody can start to, because a waiting
     //      lock request has a [ReplicaArc] and getting one needs `entries`. Unlocking the entry then doesn't wake anybody.
     //      TODO The scans, [Self::lock_all_unlocked] and [Self::_lock_up_to_n_first_unlocked_entries], still lock entries for a moment and unlock them while they hold
@@ -140,7 +142,8 @@ where
     ///
     /// This is for tests that need an entry that is in the map, isn't locked and doesn't have a value.
     /// An entry that loses its value stays in the map for as long as somebody has a reference to it.
-    /// Outside of tests, a locking call is in that state between looking an entry up and locking it.
+    /// Outside of tests, a locking call has such a reference between looking an entry up and locking it, and a
+    /// [Guard] that is being dropped can have one between unlocking the entry and its cleanup.
     #[cfg(test)]
     pub fn hold_entry_without_locking_it<S: Borrow<Self> + Clone>(
         this: S,
@@ -148,11 +151,7 @@ where
     ) -> Option<impl Sized> {
         let mutex = {
             let entries = this.borrow()._entries();
-            // We don't use [MapLike::get] here because that would count as using the entry.
-            entries
-                .iter()
-                .find(|(entry_key, _)| *entry_key == key)
-                .map(|(_, mutex)| PrimaryArc::clone(mutex))
+            entries.peek(key).map(PrimaryArc::clone)
         }?;
         Some(EntryHandle::new(this, key.clone(), mutex))
     }
@@ -647,7 +646,7 @@ where
         // Fast path for when nobody else has a reference to the entry. Then nobody waits for it, and while we hold
         // `entries`, nobody can start to. So we can unlock it under `entries` without waking anybody (the exception in
         // invariant 3), and nobody can lock it before we're done, so we know its value for the cleanup from 2C.
-        // That is one lock of `entries` per unlock, as it was when all unlocks happened under `entries`.
+        // That is one lock of `entries` per unlock.
         // The [ReplicaArc] in `handle` and `guard` are our two references. The first check isn't synchronized with
         // anything and only tells us whether the fast path is worth trying. The second one is the one that counts.
         const OUR_REFERENCES: usize = 2;
@@ -697,11 +696,10 @@ where
                 .try_lock()
                 .expect("We're the only one who has access to this mutex. Locking can't fail.");
             if locked.value.is_none() {
-                // TODO Combine the `get` above and `remove` here into a single hashing operation, using the hash map's entry API
                 let remove_result = entries.remove(key);
                 assert!(
                     remove_result.is_some(),
-                    "We just got this entry above from the hash map, it cannot have vanished since then"
+                    "Nobody else removes an entry while we have a [ReplicaArc] for it"
                 );
             }
         } else {
@@ -762,10 +760,9 @@ where
             // we go through them. So we skip locked entries without making a [ReplicaArc] for them and trying to lock
             // them through it, which would cost two atomic increments and two decrements of their reference count.
             // [PrimaryArc::is_locked] only looks at the state of their lock.
-            // An entry that nobody else has a reference to isn't locked: whoever locks an entry has a reference to it
-            // (a [ReplicaArc] or the [ReplicaOwnedMutexGuard] it turns into), and while we hold `entries`, nobody who
-            // doesn't have one can get one (invariant 2A). For those entries we skip the check, which would lock and
-            // unlock them once more, and lock them right away below.
+            // An entry that nobody else has a reference to isn't locked: whoever locks an entry has a [ReplicaArc]
+            // for it, and while we hold `entries`, nobody who doesn't have one can get one (invariant 2A). For those
+            // entries we skip the check, which would lock and unlock them once more, and lock them right away below.
             if mutex.num_replicas() > 0 && mutex.is_locked() {
                 continue;
             }
@@ -816,7 +813,7 @@ where
 /// That is what happens if a lock request ends without having gotten the lock, e.g. because the future returned by
 /// [LockableMapImpl::async_lock] or the stream returned by [LockableMapImpl::lock_all_entries] gets dropped,
 /// or because [LockableMapImpl::blocking_lock] panics. And it is what happens when a [Guard] gets dropped, after
-/// [LockableMapImpl::_unlock] has unlocked the entry.
+/// [LockableMapImpl::_unlock] has unlocked the entry, unless `_unlock` did the cleanup itself.
 ///
 /// If the lock request does get the lock, [Self::try_lock] or [Self::into_guard] turns the [EntryHandle] into a [Guard].
 ///
@@ -1005,8 +1002,9 @@ where
                     if guard.value().is_some() {
                         return Poll::Ready(Some(guard));
                     }
-                    // The key has an entry but no value, and nobody has it locked. Somebody looked it up to lock it
-                    // and hasn't gotten to locking it yet (invariant 2). There is nothing to return for this key.
+                    // The key has an entry but no value, and nobody has it locked. Somebody has a [ReplicaArc] for it
+                    // (invariant 2): they looked it up and haven't locked it yet, or they have unlocked it and haven't
+                    // dropped their [EntryHandle] yet. There is nothing to return for this key.
                     // Dropping the guard fulfills invariant 2C.
                     std::mem::drop(guard);
                 }
