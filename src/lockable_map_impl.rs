@@ -1266,6 +1266,10 @@ mod tests {
             let (map, first_key, second_key) = map_with_two_entries();
             let guard_of_first_entry =
                 lock_entry_right_after_the_scan_found_it_unlocked(&map, first_key);
+            // The scan only looks at whether an entry that somebody has a reference to is locked if there aren't
+            // enough entries that nobody has a reference to. So somebody has a reference to the second entry as well.
+            let reference_to_second_entry =
+                Map::hold_entry_without_locking_it(Arc::clone(&map), &second_key).unwrap();
 
             // The map is at its limit of two entries, so locking a third key has to evict one. The scan finds the
             // first entry unlocked, but it gets locked before the scan can lock it.
@@ -1297,6 +1301,7 @@ mod tests {
             );
             std::mem::drop(guard_of_first_entry);
             std::mem::drop(guard_3);
+            std::mem::drop(reference_to_second_entry);
 
             assert_eq!(vec![first_key], map.keys_with_entries_or_locked());
         }

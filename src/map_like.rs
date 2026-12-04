@@ -38,6 +38,7 @@ where
     fn track_eviction_order(&mut self) {}
 
     /// The entries in the order in which a limit evicts them, which isn't necessarily the order of [Self::iter].
+    /// An entry that the caller locks after it got it from the iterator can come a second time.
     /// [Self::track_eviction_order] must have been called before.
     fn eviction_order<'a>(&'a mut self) -> impl Iterator<Item = (&'a K, &'a V)>
     where

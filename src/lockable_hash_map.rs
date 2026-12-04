@@ -121,6 +121,7 @@ where
             num_unvisited: insertion_order.len(),
             num_kept: 0,
             insertion_order,
+            referenced_entries: self.entries.iter(),
         }
     }
 
@@ -159,6 +160,11 @@ impl<K, V> IntoIterator for HashMapWithInsertionOrder<K, V> {
 ///
 /// It takes one item after the other from the front of `insertion_order`. A stale item is gone with that.
 /// The others go to the back, and when the iterator gets dropped, it rotates them to the front again.
+///
+/// From there it only returns the entries that nobody but the map has a reference to. The others are locked, or
+/// somebody is about to lock them, and stepping over them shouldn't take a lookup in the map. They come last,
+/// straight from the map and in its order: almost all of them are locked, and for the rest it doesn't matter
+/// which one goes first.
 struct InsertionOrderIter<'a, K, V> {
     entries: &'a HashMap<K, Entry<V>>,
     insertion_order: &'a mut InsertionOrder<K, V>,
@@ -166,6 +172,8 @@ struct InsertionOrderIter<'a, K, V> {
     num_unvisited: usize,
     /// The number of items that the iterator has put to the back
     num_kept: usize,
+    /// Where the iterator is in the map, once it is through with `insertion_order`
+    referenced_entries: hash_map::Iter<'a, K, Entry<V>>,
 }
 
 impl<'a, K, V> Iterator for InsertionOrderIter<'a, K, V>
@@ -179,20 +187,29 @@ where
         while self.num_unvisited > 0 {
             self.num_unvisited -= 1;
             let item = self.insertion_order.pop_front()?;
-            // An item is stale if its entry doesn't exist anymore, or isn't the entry that its key has in the map
-            let entry = if item.1.is_alive() {
-                let entry = entries.get_key_value(&item.0);
-                entry.filter(|(_key, entry)| item.1.points_to(entry))
-            } else {
-                None
+            let entry = match item.1.num_references() {
+                // The entry doesn't exist anymore, so the item is stale
+                0 => continue,
+                // Only the map has a reference to the entry, if it is still in the map.
+                // If it isn't, or if its key has a new entry by now, the item is stale.
+                1 => {
+                    let entry = entries.get_key_value(&item.0);
+                    let entry = entry.filter(|(_key, entry)| item.1.points_to(entry));
+                    if entry.is_none() {
+                        continue;
+                    }
+                    entry
+                }
+                _ => None,
             };
+            self.insertion_order.push_back(item);
+            self.num_kept += 1;
             if entry.is_some() {
-                self.insertion_order.push_back(item);
-                self.num_kept += 1;
                 return entry;
             }
         }
-        None
+        self.referenced_entries
+            .find(|(_key, entry)| entry.num_replicas() > 0)
     }
 }
 
@@ -1246,6 +1263,20 @@ mod tests {
             assert_eq!(vec![0, 3, 4, 5, 6, 7], evict_all(&map));
         }
 
+        /// A lock request that has looked an entry up but hasn't locked it yet has a reference to it. The map
+        /// evicts the entries that nobody has a reference to first.
+        #[test]
+        fn an_entry_that_somebody_is_about_to_lock_is_stepped_over_and_keeps_its_place() {
+            let map = map_with_entries(8);
+            let reference_to_entry_0 =
+                LockableMapImpl::hold_entry_without_locking_it(&map.map_impl, &0).unwrap();
+
+            assert_eq!(vec![1], insert_with_limit(&map, 8, 8));
+            std::mem::drop(reference_to_entry_0);
+
+            assert_eq!(vec![0, 2, 3, 4, 5, 6, 7, 8], evict_all(&map));
+        }
+
         /// The map only knows the order of the entries that were inserted since its first locking call with a
         /// limit. The entries it had before that get evicted first.
         #[test]
@@ -1308,6 +1339,7 @@ mod tests {
     /// [HashMapWithInsertionOrder] on its own, for what the tests above can't get to through a [LockableHashMap]
     mod hash_map_with_insertion_order {
         use super::*;
+        use crate::tests::assert_vec_eq_unordered;
 
         type Map = HashMapWithInsertionOrder<i64, String>;
 
@@ -1360,6 +1392,22 @@ mod tests {
 
             assert_eq!(vec![0, 2, 3, 4, 5, 6, 7], eviction_order(&mut map));
             map.assert_invariant();
+        }
+
+        #[test]
+        fn entries_that_somebody_else_has_a_reference_to_come_last() {
+            let mut map = map_with_entries(0..6);
+            let references = [0, 3].map(|key| PrimaryArc::clone(map.peek(&key).unwrap()));
+
+            let order = eviction_order(&mut map);
+            assert_eq!(vec![1, 2, 4, 5], order[..4]);
+            assert_vec_eq_unordered(vec![0, 3], order[4..].to_vec());
+            // An iterator that doesn't get to them doesn't change their place either
+            let first = map.eviction_order().next().map(|(key, _entry)| *key);
+            assert_eq!(Some(1), first);
+
+            std::mem::drop(references);
+            assert_eq!(vec![0, 1, 2, 3, 4, 5], eviction_order(&mut map));
         }
 
         /// In a [LockableHashMap], an entry that gets removed from the map doesn't exist anymore afterwards.

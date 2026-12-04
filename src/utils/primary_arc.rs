@@ -57,10 +57,17 @@ pub struct WeakArc<T> {
 }
 
 impl<T> WeakArc<T> {
-    /// Whether the [PrimaryArc] or something made from it ([ReplicaArc], [ReplicaOwnedMutexGuard]) still exists.
+    /// The number of references to the value that exist: the [PrimaryArc] and what was made from it ([ReplicaArc],
+    /// [ReplicaOwnedMutexGuard]). Zero if the value doesn't exist anymore.
+    #[inline]
+    pub fn num_references(&self) -> usize {
+        self.inner.strong_count()
+    }
+
+    /// Whether the value still exists
     #[inline]
     pub fn is_alive(&self) -> bool {
-        self.inner.strong_count() > 0
+        self.num_references() > 0
     }
 
     /// Whether this was made from `arc`. The [WeakArc] keeps the allocation of its [PrimaryArc], so a [PrimaryArc]
