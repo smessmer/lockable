@@ -47,10 +47,6 @@ where
         }
     }
 
-    fn get(&mut self, key: &K) -> Option<&Entry<V>> {
-        HashMap::get(self, key)
-    }
-
     fn peek(&self, key: &K) -> Option<&Entry<V>> {
         HashMap::get(self, key)
     }
@@ -268,6 +264,8 @@ where
     /// Return the number of map entries.
     ///
     /// Corner case: Currently locked keys are counted even if they don't exist in the map.
+    /// A key that several calls wanted to lock at the same time can still be counted for a moment after
+    /// the last of them has unlocked it.
     ///
     /// Examples
     /// -----
@@ -323,7 +321,8 @@ where
     ///   this function panics if the key has a value in the map, or is locked, or other calls are waiting to lock it.
     ///   It then locks the key with [tokio::sync::Mutex::blocking_lock_owned], which panics there, also if the key isn't
     ///   locked. A key without a value that nobody has locked or is waiting for gets locked without waiting, and then
-    ///   this function doesn't panic. Under other async runtimes, it doesn't panic.
+    ///   this function doesn't panic. For a moment after several calls wanted to lock the key at the same time, it
+    ///   can still panic. Under other async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -712,6 +711,8 @@ where
 
     /// Returns all of the keys that currently have an entry in the map.
     /// Caveat: Currently locked keys are listed even if they don't carry a value.
+    /// A key that several calls wanted to lock at the same time can still be listed for a moment after
+    /// the last of them has unlocked it.
     ///
     /// This function has a high performance cost because it needs to lock the whole
     /// map to get a consistent snapshot and clone all the keys.

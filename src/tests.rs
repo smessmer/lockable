@@ -10,6 +10,9 @@ use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
 use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
 /// Asserts that both vectors have the same entries but they may have a different order
@@ -61,6 +64,95 @@ pub(crate) fn run_with_timeout<T: Send + 'static>(
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             panic!("The scenario panicked")
         }
+    }
+}
+
+/// What the executor of an [InlineTask] does when the task gets woken.
+#[derive(Clone, Copy)]
+pub(crate) enum OnWake {
+    /// Poll the task right away, on the thread that wakes it
+    Poll,
+    /// Drop the task, like an executor that is shutting down
+    Drop,
+    /// Panic and leave the task as it is
+    Panic,
+    /// Drop the task and then panic
+    DropAndPanic,
+}
+
+/// A task of a minimal executor that does its work inside `wake()`, on the thread that wakes the task.
+///
+/// Unlocking an entry calls the waker of the task that waits for it. Tests use this to run code in the
+/// middle of that unlock.
+pub(crate) struct InlineTask {
+    // `None` once the task has finished, has panicked or was dropped
+    future: std::sync::Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    on_wake: OnWake,
+}
+
+impl InlineTask {
+    pub(crate) fn new(
+        on_wake: OnWake,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Arc<Self> {
+        let task = Arc::new(Self {
+            future: std::sync::Mutex::new(Some(Box::pin(future))),
+            on_wake,
+        });
+        // The task is never freed. A test that fails with a poisoned map must not drop a future that still waits
+        // for an entry while it unwinds. That would panic again and abort the test run.
+        std::mem::forget(Arc::clone(&task));
+        task
+    }
+
+    /// Polls the task, unless it is gone already. If the task panics, it is gone and the panic goes on to the caller.
+    pub(crate) fn poll(self: &Arc<Self>) {
+        let Some(mut future) = self.future.lock().unwrap().take() else {
+            return;
+        };
+        let waker = Waker::from(Arc::clone(self));
+        if future
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+        {
+            *self.future.lock().unwrap() = Some(future);
+        }
+    }
+
+    /// Whether the task has finished, has panicked or was dropped
+    pub(crate) fn is_gone(&self) -> bool {
+        self.future.lock().unwrap().is_none()
+    }
+
+    fn drop_future(&self) {
+        let future = self.future.lock().unwrap().take();
+        std::mem::drop(future);
+    }
+}
+
+impl Wake for InlineTask {
+    fn wake(self: Arc<Self>) {
+        match self.on_wake {
+            OnWake::Poll => self.poll(),
+            OnWake::Drop => self.drop_future(),
+            OnWake::Panic => panic!("The waker panics on purpose"),
+            OnWake::DropAndPanic => {
+                self.drop_future();
+                panic!("The waker panics on purpose");
+            }
+        }
+    }
+}
+
+/// The message of a panic that was caught with [std::panic::catch_unwind]
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        String::from(*message)
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        String::from("(a panic without a message)")
     }
 }
 
@@ -4860,6 +4952,136 @@ macro_rules! instantiate_lockable_tests {
             };
             let guard = make_guard();
             assert!(guard.is_some());
+        }
+
+        /// Unlocking a key that a task waits for calls the waker of that task. A waker can run any code: an executor
+        /// may poll the task right there, on the thread that unlocks the key, or drop it, and both use the map again.
+        /// A waker can also panic. These tests do that with an [InlineTask].
+        ///
+        /// The scenarios run in `run_with_timeout` because the map used to call the waker while it held the mutex
+        /// around the whole map. A waker that used the map again deadlocked.
+        mod unlocking_a_key_that_a_task_waits_for {
+            use super::*;
+            use std::panic::{catch_unwind, AssertUnwindSafe};
+            use $crate::tests::{run_with_timeout, InlineTask, OnWake};
+
+            type Map = $lockable_type<isize, String>;
+            type MapGuard = <Map as Lockable<isize, String>>::OwnedGuard;
+
+            struct Outcome {
+                map: Arc<Map>,
+                task: Arc<InlineTask>,
+                /// The message of the panic that came out of unlocking the key, if one did
+                unlock_panic: Option<String>,
+            }
+
+            /// Locks key 4, gives it `value` if there is one, and makes a task wait for the key. Once the task
+            /// has the lock, it calls `with_lock` and unlocks the key.
+            /// Then this unlocks key 4, which wakes the task. `on_wake` is what the waker does.
+            fn unlock_while_a_task_waits(
+                value: Option<&str>,
+                on_wake: OnWake,
+                with_lock: impl FnOnce(&mut MapGuard) + Send + 'static,
+            ) -> Outcome {
+                let value = value.map(String::from);
+                run_with_timeout(Duration::from_secs(10), move || {
+                    let map = Arc::new(Map::new());
+                    let mut holder = map.blocking_lock_owned(4, SyncLimit::no_limit()).unwrap();
+                    if let Some(value) = value {
+                        holder.insert(value);
+                    }
+                    let task = InlineTask::new(on_wake, {
+                        let map = Arc::clone(&map);
+                        async move {
+                            let mut guard = map.async_lock_owned(4, AsyncLimit::no_limit()).await.unwrap();
+                            with_lock(&mut guard);
+                        }
+                    });
+                    task.poll();
+                    assert!(!task.is_gone(), "The task must be waiting for the key now");
+
+                    let unlock_panic = catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder)))
+                        .err()
+                        .map(|payload| $crate::tests::panic_message(&*payload));
+                    Outcome { map, task, unlock_panic }
+                })
+            }
+
+            /// Returns what is in the map at the end. The task must be gone by then. `into_entries_unordered`
+            /// panics if a key still has an entry without a value.
+            fn entries_at_the_end(outcome: Outcome) -> Vec<(isize, String)> {
+                assert!(outcome.task.is_gone(), "The task is still there");
+                Arc::into_inner(outcome.map)
+                    .expect("Somebody still has a reference to the map")
+                    .into_entries_unordered()
+                    .collect()
+            }
+
+            #[test]
+            fn waker_polls_the_task() {
+                let outcome = unlock_while_a_task_waits(None, OnWake::Poll, |_guard| {});
+                assert_eq!(None, outcome.unlock_panic);
+                assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_polls_the_task_and_the_key_has_a_value() {
+                let outcome = unlock_while_a_task_waits(Some("Value"), OnWake::Poll, |_guard| {});
+                assert_eq!(None, outcome.unlock_panic);
+                assert_eq!(vec![(4, String::from("Value"))], entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_polls_the_task_which_inserts_a_value() {
+                let outcome = unlock_while_a_task_waits(None, OnWake::Poll, |guard| {
+                    guard.insert(String::from("Value"));
+                });
+                assert_eq!(None, outcome.unlock_panic);
+                assert_eq!(vec![(4, String::from("Value"))], entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_polls_the_task_which_removes_the_value() {
+                let outcome = unlock_while_a_task_waits(Some("Value"), OnWake::Poll, |guard| {
+                    guard.remove();
+                });
+                assert_eq!(None, outcome.unlock_panic);
+                assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_polls_the_task_which_panics_while_it_has_the_lock() {
+                let outcome = unlock_while_a_task_waits(None, OnWake::Poll, |_guard| {
+                    panic!("The task panics on purpose")
+                });
+                assert_eq!(Some(String::from("The task panics on purpose")), outcome.unlock_panic);
+                assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_drops_the_task() {
+                let outcome = unlock_while_a_task_waits(None, OnWake::Drop, |_guard| {});
+                assert_eq!(None, outcome.unlock_panic);
+                assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_drops_the_task_and_panics() {
+                let outcome = unlock_while_a_task_waits(None, OnWake::DropAndPanic, |_guard| {});
+                assert_eq!(Some(String::from("The waker panics on purpose")), outcome.unlock_panic);
+                assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
+            }
+
+            #[test]
+            fn waker_panics() {
+                let outcome = unlock_while_a_task_waits(None, OnWake::Panic, |_guard| {});
+                assert_eq!(Some(String::from("The waker panics on purpose")), outcome.unlock_panic);
+
+                // The task wasn't polled, but the lock is its lock now
+                assert!(!outcome.task.is_gone());
+                outcome.task.poll();
+                assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
+            }
         }
 
         /// The futures returned by the `_owned` functions have a reference to the map of their own.
