@@ -1,5 +1,5 @@
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// A [PrimaryArc] is an [Arc] that can only be cloned from the [PrimaryArc] instance. Each clone will be a [ReplicaArc] that cannot be cloned further.
@@ -34,6 +34,40 @@ impl<T> PrimaryArc<T> {
     #[inline]
     pub fn into_inner(this: Self) -> Option<T> {
         Arc::into_inner(this.inner)
+    }
+
+    /// The address of the value, which tells this [PrimaryArc] apart from all others that exist at the same time.
+    #[inline]
+    pub fn as_ptr(&self) -> *const T {
+        Arc::as_ptr(&self.inner)
+    }
+
+    #[inline]
+    pub fn downgrade(&self) -> WeakArc<T> {
+        WeakArc {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+}
+
+/// A [Weak] made from a [PrimaryArc]. It can't be turned into a reference to the value. It only tells whether the
+/// value still exists and which [PrimaryArc] it was made from.
+pub struct WeakArc<T> {
+    inner: Weak<T>,
+}
+
+impl<T> WeakArc<T> {
+    /// Whether the [PrimaryArc] or something made from it ([ReplicaArc], [ReplicaOwnedMutexGuard]) still exists.
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
+    /// Whether this was made from `arc`. The [WeakArc] keeps the allocation of its [PrimaryArc], so a [PrimaryArc]
+    /// that was created later can't have the same address.
+    #[inline]
+    pub fn points_to(&self, arc: &PrimaryArc<T>) -> bool {
+        std::ptr::eq(self.inner.as_ptr(), arc.as_ptr())
     }
 }
 

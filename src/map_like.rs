@@ -32,4 +32,23 @@ where
     fn remove(&mut self, key: &K) -> Option<V>;
 
     fn iter(&self) -> Self::ItemIter<'_>;
+
+    /// Every locking call with a limit calls this before it looks at the entries. A map that needs bookkeeping for
+    /// [Self::eviction_order] starts it here, so that a map that never gets locked with a limit doesn't pay for it.
+    fn track_eviction_order(&mut self) {}
+
+    /// The entries in the order in which a limit evicts them, which isn't necessarily the order of [Self::iter].
+    /// [Self::track_eviction_order] must have been called before.
+    fn eviction_order<'a>(&'a mut self) -> impl Iterator<Item = (&'a K, &'a V)>
+    where
+        K: 'a,
+        V: 'a,
+    {
+        self.iter()
+    }
+
+    /// Panics if the map violates an invariant of its own. It must not call into the key type, because it also
+    /// runs while a panic is unwinding, see [EntriesGuard](crate::lockable_map_impl::EntriesGuard).
+    #[cfg(any(test, feature = "slow_assertions"))]
+    fn assert_invariant(&self) {}
 }
