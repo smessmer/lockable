@@ -2095,6 +2095,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unlocking_a_key_doesnt_change_the_lru_order() {
+        // Only locking an entry by its key is a use of it. Unlocking it isn't, also not for a key without a value
+        // whose entry stays in the cache because another lock request waits for it.
+        let map = LockableLruCache::<i64, String>::new();
+        let guard = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+        let mut lock_request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
+        assert!(futures::poll!(lock_request.as_mut()).is_pending());
+        map.async_lock(2, AsyncLimit::no_limit())
+            .await
+            .unwrap()
+            .insert(String::from("Value 2"));
+        assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
+
+        std::mem::drop(guard);
+        assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
+
+        // And the same for the lock request, which gives the key a value
+        lock_request.await.unwrap().insert(String::from("Value 1"));
+        assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
+    }
+
+    #[tokio::test]
     async fn lock_all_entries_returns_an_entry_it_waited_for_before_the_keys_that_are_left() {
         use futures::stream::StreamExt;
 
