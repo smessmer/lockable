@@ -145,6 +145,17 @@ impl Wake for InlineTask {
     }
 }
 
+/// The message of a panic that was caught with [std::panic::catch_unwind]
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        String::from(*message)
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        String::from("(a panic without a message)")
+    }
+}
+
 /// Only compiles if the type of the argument is [Send].
 pub(crate) fn assert_send<T: Send>(_: &T) {}
 
@@ -5011,8 +5022,8 @@ macro_rules! instantiate_lockable_tests {
             struct Outcome {
                 map: Arc<Map>,
                 task: Arc<InlineTask>,
-                /// Whether a panic came out of unlocking the key
-                unlock_panicked: bool,
+                /// The message of the panic that came out of unlocking the key, if one did
+                unlock_panic: Option<String>,
             }
 
             /// Locks key 4, gives it `value` if there is one, and makes a task wait for the key. Once the task
@@ -5040,35 +5051,34 @@ macro_rules! instantiate_lockable_tests {
                     task.poll();
                     assert!(!task.is_gone(), "The task must be waiting for the key now");
 
-                    let unlock_panicked = catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder))).is_err();
-                    Outcome { map, task, unlock_panicked }
+                    let unlock_panic = catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder)))
+                        .err()
+                        .map(|payload| $crate::tests::panic_message(&*payload));
+                    Outcome { map, task, unlock_panic }
                 })
             }
 
-            /// Returns what is in the map at the end. The task must be gone by then, and no key may have an entry
-            /// without a value.
+            /// Returns what is in the map at the end. The task must be gone by then. `into_entries_unordered`
+            /// panics if a key still has an entry without a value.
             fn entries_at_the_end(outcome: Outcome) -> Vec<(isize, String)> {
                 assert!(outcome.task.is_gone(), "The task is still there");
-                let num_entries = outcome.map.num_entries_or_locked();
-                let entries: Vec<(isize, String)> = Arc::into_inner(outcome.map)
+                Arc::into_inner(outcome.map)
                     .expect("Somebody still has a reference to the map")
                     .into_entries_unordered()
-                    .collect();
-                assert_eq!(num_entries, entries.len(), "A key still has an entry without a value");
-                entries
+                    .collect()
             }
 
             #[test]
             fn waker_polls_the_task() {
                 let outcome = unlock_while_a_task_waits(None, OnWake::Poll, |_guard| {});
-                assert!(!outcome.unlock_panicked);
+                assert_eq!(None, outcome.unlock_panic);
                 assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
             }
 
             #[test]
             fn waker_polls_the_task_and_the_key_has_a_value() {
                 let outcome = unlock_while_a_task_waits(Some("Value"), OnWake::Poll, |_guard| {});
-                assert!(!outcome.unlock_panicked);
+                assert_eq!(None, outcome.unlock_panic);
                 assert_eq!(vec![(4, String::from("Value"))], entries_at_the_end(outcome));
             }
 
@@ -5077,7 +5087,7 @@ macro_rules! instantiate_lockable_tests {
                 let outcome = unlock_while_a_task_waits(None, OnWake::Poll, |guard| {
                     guard.insert(String::from("Value"));
                 });
-                assert!(!outcome.unlock_panicked);
+                assert_eq!(None, outcome.unlock_panic);
                 assert_eq!(vec![(4, String::from("Value"))], entries_at_the_end(outcome));
             }
 
@@ -5086,7 +5096,7 @@ macro_rules! instantiate_lockable_tests {
                 let outcome = unlock_while_a_task_waits(Some("Value"), OnWake::Poll, |guard| {
                     guard.remove();
                 });
-                assert!(!outcome.unlock_panicked);
+                assert_eq!(None, outcome.unlock_panic);
                 assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
             }
 
@@ -5095,28 +5105,28 @@ macro_rules! instantiate_lockable_tests {
                 let outcome = unlock_while_a_task_waits(None, OnWake::Poll, |_guard| {
                     panic!("The task panics on purpose")
                 });
-                assert!(outcome.unlock_panicked);
+                assert_eq!(Some(String::from("The task panics on purpose")), outcome.unlock_panic);
                 assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
             }
 
             #[test]
             fn waker_drops_the_task() {
                 let outcome = unlock_while_a_task_waits(None, OnWake::Drop, |_guard| {});
-                assert!(!outcome.unlock_panicked);
+                assert_eq!(None, outcome.unlock_panic);
                 assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
             }
 
             #[test]
             fn waker_drops_the_task_and_panics() {
                 let outcome = unlock_while_a_task_waits(None, OnWake::DropAndPanic, |_guard| {});
-                assert!(outcome.unlock_panicked);
+                assert_eq!(Some(String::from("The waker panics on purpose")), outcome.unlock_panic);
                 assert_eq!(Vec::<(isize, String)>::new(), entries_at_the_end(outcome));
             }
 
             #[test]
             fn waker_panics() {
                 let outcome = unlock_while_a_task_waits(None, OnWake::Panic, |_guard| {});
-                assert!(outcome.unlock_panicked);
+                assert_eq!(Some(String::from("The waker panics on purpose")), outcome.unlock_panic);
 
                 // The task wasn't polled, but the lock is its lock now
                 assert!(!outcome.task.is_gone());
