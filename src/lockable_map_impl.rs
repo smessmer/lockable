@@ -651,12 +651,11 @@ where
         let this = handle.map.borrow();
         this.config.on_unlock(guard.value.as_mut());
 
-        // Fast path for when nobody else has a reference to the entry. Then nobody waits for it, and while we hold
-        // `entries`, nobody can start to. So we can unlock it under `entries` without waking anybody (the exception in
-        // invariant 3), and nobody can lock it before we're done, so we know its value for the cleanup from 2C.
-        // That is one lock of `entries` per unlock.
-        // The [ReplicaArc] in `handle` and `guard` are our two references. The first check isn't synchronized with
-        // anything and only tells us whether the fast path is worth trying. The second one is the one that counts.
+        // If nobody else has a reference to the entry, nobody waits for it, and while we hold `entries`, nobody can
+        // start to. So we can unlock it under `entries` (the exception in invariant 3) and do the cleanup from 2C
+        // right away: we still know the value, and nobody gets to see the entry unlocked and without one.
+        // The [ReplicaArc] in `handle` and `guard` are our two references. Only the second check counts. The first
+        // one, without `entries`, tells us whether this path is worth trying.
         const OUR_REFERENCES: usize = 2;
         if handle.mutex().num_replicas() == OUR_REFERENCES {
             #[cfg(test)]
@@ -1393,6 +1392,42 @@ mod tests {
             (map, task)
         });
         assert!(task.is_gone(), "The task didn't get the lock");
+        assert_eq!(0, map.num_entries_or_locked());
+    }
+
+    /// Like [lock_request_that_arrives_while_the_entry_is_being_unlocked], but at that moment the lock request has only
+    /// looked the entry up. It has a reference to the entry and doesn't wait for it yet. The entry has to stay in the
+    /// map for that request.
+    #[test]
+    fn lock_request_that_looks_the_entry_up_while_the_entry_is_being_unlocked() {
+        use crate::{InfallibleUnwrap, SyncLimit};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        type Map = LockableMapImpl<i64, String, LockableHashMapConfig>;
+
+        let map = Arc::new(Map::new(LockableHashMapConfig));
+        let holder =
+            Map::blocking_lock(Arc::clone(&map), 1, SyncLimit::no_limit()).infallible_unwrap();
+        let request = Rc::new(RefCell::new(None));
+        set_hook_before_unlock_locks_entries({
+            let map = Arc::clone(&map);
+            let request = Rc::clone(&request);
+            move || {
+                let reference = Map::hold_entry_without_locking_it(Arc::clone(&map), &1)
+                    .expect("Key 1 is locked, so it has an entry");
+                *request.borrow_mut() = Some(reference);
+            }
+        });
+
+        std::mem::drop(holder);
+        let request = request.borrow_mut().take().expect("The hook didn't run");
+
+        // The request has a reference to the entry, so the entry is still in the map ...
+        assert_eq!(vec![1], map.keys_with_entries_or_locked());
+        // ... and it goes away with the request
+        std::mem::drop(request);
         assert_eq!(0, map.num_entries_or_locked());
     }
 

@@ -1958,6 +1958,49 @@ mod tests {
         assert_eq!(vec![1], thread.join().unwrap());
     }
 
+    /// Unlocking an entry counts as unlocking it also if a lock request waits for the entry at that moment.
+    /// The request here gives up after it was handed the lock, so the unlock of the guard stays the last one.
+    #[test]
+    fn unlocking_an_entry_that_a_lock_request_waits_for_sets_the_time_of_the_last_unlock() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let map = LockableLruCache::<i64, String, MockTime>::new();
+        let mut holder = map.blocking_lock(1, SyncLimit::no_limit()).unwrap();
+        holder.insert(String::from("Value 1"));
+
+        let mut request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "The request must be waiting for the key now"
+        );
+
+        // The entry gets unlocked one second after it got its value. The request is handed the lock and gives
+        // it up without having used the entry.
+        map.time_provider().advance_time(Duration::from_secs(1));
+        std::mem::drop(holder);
+        std::mem::drop(request);
+
+        // 400ms after the unlock, the entry isn't old enough. Counted from when it got its value, it would be.
+        map.time_provider().advance_time(Duration::from_millis(400));
+        let old_enough: Vec<i64> = map
+            .lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+            .map(|guard| *guard.key())
+            .collect();
+        assert_eq!(Vec::<i64>::new(), old_enough);
+
+        // 800ms after the unlock, it is
+        map.time_provider().advance_time(Duration::from_millis(400));
+        let old_enough: Vec<i64> = map
+            .lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+            .map(|guard| *guard.key())
+            .collect();
+        assert_eq!(vec![1], old_enough);
+    }
+
     mod try_lock_while_another_thread_calls_lock_entries_unlocked_for_at_least {
         // `lock_entries_unlocked_for_at_least` locks some entries for a moment to look at them, while it holds the
         // map-wide lock: the first unlocked entry that isn't old enough, where it stops, and entries without value,
