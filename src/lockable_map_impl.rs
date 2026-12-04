@@ -1357,4 +1357,30 @@ mod tests {
         assert!(task.is_gone(), "The task didn't get the lock");
         assert_eq!(0, map.num_entries_or_locked());
     }
+
+    /// In tests and with the `slow_assertions` feature, the map checks invariant 2 each time it locks `entries`.
+    /// If that check fails while a guard gets dropped, that has to be one panic. The check panics while it holds
+    /// `entries`, which poisons it. A second panic from the cleanup of the guard, while the first one unwinds,
+    /// would abort the process and with it this test binary.
+    #[test]
+    fn invariant_check_that_fails_while_a_guard_gets_dropped() {
+        use crate::{InfallibleUnwrap, SyncLimit};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+
+        type Map = LockableMapImpl<i64, String, LockableHashMapConfig>;
+
+        let map = Arc::new(Map::new(LockableHashMapConfig));
+        let guard =
+            Map::blocking_lock(Arc::clone(&map), 1, SyncLimit::no_limit()).infallible_unwrap();
+        // Break invariant 2: an entry without a value that nobody has a [ReplicaArc] for
+        let _ = map.entries.lock().unwrap().get_or_insert_none(&2);
+
+        let result = catch_unwind(AssertUnwindSafe(|| std::mem::drop(guard)));
+
+        let payload = result.expect_err("Dropping the guard didn't panic");
+        let message = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(message.contains("Invariant 2 violated"), "{message}");
+        assert!(map.entries.is_poisoned());
+    }
 }
