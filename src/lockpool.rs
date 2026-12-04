@@ -683,7 +683,7 @@ mod tests {
 
         #[test]
         fn waker_polls_the_task_which_panics_while_it_has_the_lock() {
-            let (pool, unlock_panicked) = run_with_timeout(Duration::from_secs(10), || {
+            let (pool, unlock_panic) = run_with_timeout(Duration::from_secs(10), || {
                 let pool = Arc::new(LockPool::<isize>::new());
                 let holder = pool.blocking_lock(4);
                 let task = InlineTask::new(OnWake::Poll, {
@@ -696,11 +696,15 @@ mod tests {
                 task.poll();
                 assert!(!task.is_gone(), "The task must be waiting for the key now");
 
-                let unlock_panicked =
-                    catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder))).is_err();
-                (pool, unlock_panicked)
+                let unlock_panic = catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder)))
+                    .err()
+                    .map(|payload| crate::tests::panic_message(&*payload));
+                (pool, unlock_panic)
             });
-            assert!(unlock_panicked);
+            assert_eq!(
+                Some(String::from("The task panics on purpose")),
+                unlock_panic
+            );
             assert_eq!(0, pool.num_locked());
         }
     }
