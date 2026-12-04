@@ -1,5 +1,6 @@
 use futures::stream::Stream;
 use std::borrow::Borrow;
+use std::collections::VecDeque;
 use std::collections::hash_map::{self, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -13,34 +14,64 @@ use super::lockable_trait::Lockable;
 use super::map_like::MapLike;
 use crate::lockable_map_impl::{Entry, EntryValue, LockableMapConfig};
 use crate::map_like::GetOrInsertNoneResult;
-use crate::utils::primary_arc::PrimaryArc;
+use crate::utils::primary_arc::{PrimaryArc, WeakArc};
 
-impl<K, V> MapLike<K, Entry<V>> for HashMap<K, Entry<V>>
+/// The map behind a [LockableHashMap]: a [HashMap] that also knows in which order its entries were inserted,
+/// which is the order in which a limit evicts them.
+pub struct HashMapWithInsertionOrder<K, V> {
+    entries: HashMap<K, Entry<V>>,
+    /// `None` until the first call of [MapLike::track_eviction_order], so that a map that never gets locked with a
+    /// limit doesn't pay for it.
+    ///
+    /// Each entry of the map has one item here, with its key and a [WeakArc] to it, in the order in which the
+    /// entries were inserted. Entries from before that first call come first, in the order of [HashMap::iter].
+    ///
+    /// The item of an entry that gets removed is stale. It keeps the allocation of that entry and the clone of its
+    /// key alive, and it can be told apart from the item of a new entry of the same key because it doesn't point to
+    /// that entry. [MapLike::remove] drops the stale items at the two ends of the queue. The others stay until
+    /// [MapLike::eviction_order] gets to them, or until there are more of them than entries plus
+    /// [MAX_EXTRA_STALE_ITEMS]: [MapLike::remove] drops all of them then. So the queue never has more than
+    /// `2 * entries + MAX_EXTRA_STALE_ITEMS` items.
+    insertion_order: Option<InsertionOrder<K, V>>,
+}
+
+type InsertionOrder<K, V> = VecDeque<(K, WeakArc<Mutex<EntryValue<V>>>)>;
+
+/// So that a map with few entries doesn't go through its whole queue on every other [MapLike::remove]
+const MAX_EXTRA_STALE_ITEMS: usize = 16;
+
+impl<K, V> MapLike<K, Entry<V>> for HashMapWithInsertionOrder<K, V>
 where
     K: Eq + PartialEq + Hash + Clone,
 {
     type ItemIter<'a>
-        = std::collections::hash_map::Iter<'a, K, Entry<V>>
+        = hash_map::Iter<'a, K, Entry<V>>
     where
         K: 'a,
         V: 'a;
 
     fn new() -> Self {
-        Self::new()
+        Self {
+            entries: HashMap::new(),
+            insertion_order: None,
+        }
     }
 
     fn len(&self) -> usize {
-        self.iter().len()
+        self.entries.len()
     }
 
     fn get_or_insert_none(&mut self, key: &K) -> GetOrInsertNoneResult<'_, Entry<V>> {
         // TODO Is there a way to only clone the key when the entry doesn't already exist?
         //      Might be possible with the upcoming RawEntry API. If we do that, we may
         //      even be able to remove the `Clone` bound from `K` everywhere in this library.
-        match self.entry(key.clone()) {
+        match self.entries.entry(key.clone()) {
             hash_map::Entry::Occupied(entry) => GetOrInsertNoneResult::Existing(entry.into_mut()),
             hash_map::Entry::Vacant(entry) => {
                 let value = PrimaryArc::new(Mutex::new(EntryValue { value: None }));
+                if let Some(insertion_order) = &mut self.insertion_order {
+                    insertion_order.push_back((key.clone(), value.downgrade()));
+                }
                 let new_entry = entry.insert(value);
                 GetOrInsertNoneResult::Inserted(new_entry)
             }
@@ -48,19 +79,155 @@ where
     }
 
     fn get(&mut self, key: &K) -> Option<&Entry<V>> {
-        HashMap::get(self, key)
+        self.entries.get(key)
     }
 
     fn peek(&self, key: &K) -> Option<&Entry<V>> {
-        HashMap::get(self, key)
+        self.entries.get(key)
     }
 
     fn remove(&mut self, key: &K) -> Option<Entry<V>> {
-        self.remove(key)
+        let removed = self.entries.remove(key)?;
+        if let Some(insertion_order) = &mut self.insertion_order {
+            // Whoever removes an entry from the map has the last reference to it. So the entries of the other stale
+            // items don't exist anymore.
+            let is_stale =
+                |item: &(K, WeakArc<_>)| !item.1.is_alive() || item.1.points_to(&removed);
+            // The stale items at the two ends go right away. That takes care of a key that gets locked and unlocked
+            // without getting a value, and of the entries that a limit evicts, unless older ones are locked.
+            while insertion_order.back().is_some_and(is_stale) {
+                insertion_order.pop_back();
+            }
+            while insertion_order.front().is_some_and(is_stale) {
+                insertion_order.pop_front();
+            }
+            if insertion_order.len() > 2 * self.entries.len() + MAX_EXTRA_STALE_ITEMS {
+                insertion_order.retain(|item| !is_stale(item));
+            }
+        }
+        Some(removed)
     }
 
     fn iter(&self) -> Self::ItemIter<'_> {
-        HashMap::iter(self)
+        self.entries.iter()
+    }
+
+    fn track_eviction_order(&mut self) {
+        if self.insertion_order.is_none() {
+            let entries = self.entries.iter();
+            let insertion_order = entries.map(|(key, entry)| (key.clone(), entry.downgrade()));
+            self.insertion_order = Some(insertion_order.collect());
+        }
+    }
+
+    fn eviction_order<'a>(&'a mut self) -> impl Iterator<Item = (&'a K, &'a Entry<V>)>
+    where
+        K: 'a,
+        V: 'a,
+    {
+        let insertion_order = self
+            .insertion_order
+            .as_mut()
+            .expect("track_eviction_order must be called before eviction_order");
+        InsertionOrderIter {
+            entries: &self.entries,
+            num_unvisited: insertion_order.len(),
+            num_kept: 0,
+            insertion_order,
+            referenced_entries: self.entries.iter(),
+        }
+    }
+
+    #[cfg(any(test, feature = "slow_assertions"))]
+    fn assert_invariant(&self) {
+        if let Some(insertion_order) = &self.insertion_order {
+            // This runs when the map-wide mutex gets locked or unlocked. An entry that was removed from the map
+            // doesn't exist anymore then, see [Self::remove]. So the items that are alive are the ones of the entries.
+            let num_alive = insertion_order
+                .iter()
+                .filter(|(_key, entry)| entry.is_alive())
+                .count();
+            assert_eq!(
+                self.entries.len(),
+                num_alive,
+                "Each entry must have exactly one item in the insertion order"
+            );
+            assert!(
+                insertion_order.len() <= 2 * self.entries.len() + MAX_EXTRA_STALE_ITEMS,
+                "Too many stale items in the insertion order"
+            );
+        }
+    }
+}
+
+impl<K, V> IntoIterator for HashMapWithInsertionOrder<K, V> {
+    type Item = (K, Entry<V>);
+    type IntoIter = hash_map::IntoIter<K, Entry<V>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+/// The iterator of [HashMapWithInsertionOrder::eviction_order].
+///
+/// It takes the items from the front of `insertion_order` one by one, drops the stale ones and puts the others
+/// to the back. When it gets dropped, it rotates those to the front again, so the order stays as it was.
+///
+/// It returns the entry of an item only if nobody but the map has a reference to it, which the item tells
+/// without a lookup in the map. The other entries are locked, or somebody is about to lock them. They come
+/// last, in the order of the [HashMap].
+struct InsertionOrderIter<'a, K, V> {
+    entries: &'a HashMap<K, Entry<V>>,
+    insertion_order: &'a mut InsertionOrder<K, V>,
+    /// The number of items at the front that the iterator hasn't taken yet
+    num_unvisited: usize,
+    /// The number of items that the iterator has put to the back
+    num_kept: usize,
+    /// Where the iterator is in the map, once it is through with `insertion_order`
+    referenced_entries: hash_map::Iter<'a, K, Entry<V>>,
+}
+
+impl<'a, K, V> Iterator for InsertionOrderIter<'a, K, V>
+where
+    K: Eq + Hash,
+{
+    type Item = (&'a K, &'a Entry<V>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entries = self.entries;
+        while self.num_unvisited > 0 {
+            self.num_unvisited -= 1;
+            let item = self.insertion_order.pop_front()?;
+            let entry = match item.1.num_references() {
+                // The entry doesn't exist anymore, so the item is stale
+                0 => continue,
+                // Only the map has a reference to the entry, if it is still in the map.
+                // If it isn't, or if its key has a new entry by now, the item is stale.
+                1 => {
+                    let entry = entries.get_key_value(&item.0);
+                    let entry = entry.filter(|(_key, entry)| item.1.points_to(entry));
+                    if entry.is_none() {
+                        continue;
+                    }
+                    entry
+                }
+                _ => None,
+            };
+            self.insertion_order.push_back(item);
+            self.num_kept += 1;
+            if entry.is_some() {
+                return entry;
+            }
+        }
+        self.referenced_entries
+            .find(|(_key, entry)| entry.num_replicas() > 0)
+    }
+}
+
+impl<K, V> Drop for InsertionOrderIter<'_, K, V> {
+    fn drop(&mut self) {
+        self.insertion_order.rotate_right(self.num_kept);
     }
 }
 
@@ -70,7 +237,7 @@ pub struct LockableHashMapConfig;
 impl LockableMapConfig for LockableHashMapConfig {
     type WrappedV<V> = V;
     type MapImpl<K, V>
-        = HashMap<K, Entry<V>>
+        = HashMapWithInsertionOrder<K, V>
     where
         K: Eq + PartialEq + Hash + Clone;
 
@@ -923,5 +1090,437 @@ mod tests {
     fn test_default() {
         let lockable_map: LockableHashMap<i64, String> = Default::default();
         assert_eq!(0, lockable_map.num_entries_or_locked());
+    }
+
+    /// With a limit, a [LockableHashMap] evicts the entries that were inserted first.
+    mod eviction_order {
+        use super::*;
+        use crate::tests::assert_vec_eq_unordered;
+
+        type Map = LockableHashMap<i64, String>;
+
+        /// Locks `key` with a limit of `max_entries` and removes the entries that get evicted for it.
+        /// Returns the guard and the keys of the evicted entries, in the order in which `on_evict` got them.
+        fn lock_with_limit(
+            map: &Map,
+            key: i64,
+            max_entries: usize,
+        ) -> (<Map as Lockable<i64, String>>::Guard<'_>, Vec<i64>) {
+            let mut evicted = vec![];
+            let guard = map
+                .blocking_lock(
+                    key,
+                    SyncLimit::SoftLimit {
+                        max_entries: max_entries.try_into().unwrap(),
+                        on_evict: |entries| {
+                            for mut entry in entries {
+                                evicted.push(*entry.key());
+                                entry.remove();
+                            }
+                            Ok::<(), !>(())
+                        },
+                    },
+                )
+                .infallible_unwrap();
+            (guard, evicted)
+        }
+
+        /// Like [lock_with_limit], and gives `key` a value.
+        fn insert_with_limit(map: &Map, key: i64, max_entries: usize) -> Vec<i64> {
+            let (mut guard, evicted) = lock_with_limit(map, key, max_entries);
+            guard.insert(format!("Value {key}"));
+            evicted
+        }
+
+        fn insert_without_limit(map: &Map, key: i64) {
+            map.blocking_lock(key, SyncLimit::no_limit())
+                .infallible_unwrap()
+                .insert(format!("Value {key}"));
+        }
+
+        fn remove(map: &Map, key: i64) {
+            let removed = map
+                .blocking_lock(key, SyncLimit::no_limit())
+                .infallible_unwrap()
+                .remove();
+            assert_eq!(Some(format!("Value {key}")), removed);
+        }
+
+        /// A map with the keys `0..num_entries`, inserted in that order with a limit that they don't reach.
+        fn map_with_entries(num_entries: i64) -> Map {
+            let map = Map::new();
+            for key in 0..num_entries {
+                let evicted = insert_with_limit(&map, key, num_entries as usize);
+                assert_eq!(Vec::<i64>::new(), evicted);
+            }
+            map
+        }
+
+        /// Evicts the entries of the map one by one and returns their keys in that order.
+        fn evict_all(map: &Map) -> Vec<i64> {
+            let mut evicted = vec![];
+            for _ in 0..map.num_entries_or_locked() {
+                // Key -1 has no entry and needs space for one. With a limit of as many entries as the map has,
+                // that takes one eviction.
+                let (guard, evicted_by_this_call) =
+                    lock_with_limit(map, -1, map.num_entries_or_locked());
+                assert_eq!(None, guard.value());
+                evicted.extend(evicted_by_this_call);
+            }
+            evicted
+        }
+
+        /// A map with a limit of 16 entries gets 2000 keys, one after the other. Each of them has to evict the
+        /// oldest entry and not the one that was inserted right before it, so that the newest 16 are left in the end.
+        #[test]
+        fn evicts_old_entries_and_not_the_one_that_was_inserted_last() {
+            const LIMIT: usize = 16;
+            const INSERTS: i64 = 2000;
+            let map = Map::new();
+
+            let mut evictions = 0;
+            let mut evictions_of_the_newest_entry = 0;
+            for key in 0..INSERTS {
+                for evicted_key in insert_with_limit(&map, key, LIMIT) {
+                    evictions += 1;
+                    if evicted_key == key - 1 {
+                        evictions_of_the_newest_entry += 1;
+                    }
+                }
+            }
+            assert_eq!(INSERTS as usize - LIMIT, evictions);
+
+            // The keys are numbered in the order in which they were inserted
+            let mut keys = map.keys_with_entries_or_locked();
+            keys.sort();
+            let num_old_keys = keys.iter().filter(|key| **key < INSERTS / 2).count();
+            assert!(
+                evictions_of_the_newest_entry == 0 && num_old_keys == 0,
+                "{evictions_of_the_newest_entry} of {evictions} evictions removed the entry that had just been \
+                 inserted, and {num_old_keys} of the {LIMIT} entries that are left are from the first {} of \
+                 {INSERTS} inserts: {keys:?}",
+                INSERTS / 2,
+            );
+            assert_vec_eq_unordered(
+                (INSERTS - LIMIT as i64..INSERTS)
+                    .map(|key| (key, format!("Value {key}")))
+                    .collect(),
+                map.into_entries_unordered().collect(),
+            );
+        }
+
+        #[test]
+        fn an_entry_that_was_removed_and_inserted_again_counts_as_new() {
+            let map = map_with_entries(8);
+            remove(&map, 0);
+            remove(&map, 3);
+            insert_without_limit(&map, 0);
+            assert_eq!(7, map.num_entries_or_locked());
+
+            assert_eq!(vec![1, 2, 4, 5, 6, 7, 0], evict_all(&map));
+        }
+
+        /// Unlike in an LRU cache, using an entry doesn't move it to the back.
+        #[test]
+        fn an_entry_keeps_its_place_for_as_long_as_it_is_in_the_map() {
+            let map = map_with_entries(8);
+            // Locking it again, with or without a limit
+            std::mem::drop(lock_with_limit(&map, 0, 8));
+            std::mem::drop(
+                map.blocking_lock(1, SyncLimit::no_limit())
+                    .infallible_unwrap(),
+            );
+            // Replacing its value
+            insert_without_limit(&map, 2);
+            // Removing its value and giving it a new one under the same lock, so that the key never is without entry
+            let mut guard = map
+                .blocking_lock(3, SyncLimit::no_limit())
+                .infallible_unwrap();
+            guard.remove();
+            guard.insert(String::from("New value"));
+            std::mem::drop(guard);
+            assert_eq!(8, map.num_entries_or_locked());
+
+            assert_eq!((0..8).collect::<Vec<_>>(), evict_all(&map));
+        }
+
+        #[test]
+        fn locked_entries_get_stepped_over_and_keep_their_place() {
+            let map = map_with_entries(8);
+            let guard_0 = map
+                .blocking_lock(0, SyncLimit::no_limit())
+                .infallible_unwrap();
+            let guard_2 = map
+                .blocking_lock(2, SyncLimit::no_limit())
+                .infallible_unwrap();
+
+            assert_eq!(vec![1], insert_with_limit(&map, 8, 8));
+            assert_eq!(vec![3], insert_with_limit(&map, 9, 8));
+            std::mem::drop(guard_0);
+            std::mem::drop(guard_2);
+
+            assert_eq!(vec![0, 2, 4, 5, 6, 7, 8, 9], evict_all(&map));
+        }
+
+        /// The map is above the limit of a locking call for the key that has the oldest entry.
+        #[test]
+        fn the_entry_that_gets_locked_is_stepped_over_and_keeps_its_place() {
+            let map = map_with_entries(8);
+
+            let (guard, evicted) = lock_with_limit(&map, 0, 6);
+            assert_eq!(vec![1, 2], evicted);
+            assert_eq!(Some(&String::from("Value 0")), guard.value());
+            std::mem::drop(guard);
+
+            assert_eq!(vec![0, 3, 4, 5, 6, 7], evict_all(&map));
+        }
+
+        /// A lock request that has looked an entry up but hasn't locked it yet has a reference to it. The map
+        /// evicts the entries that nobody has a reference to first.
+        #[test]
+        fn an_entry_that_somebody_is_about_to_lock_is_stepped_over_and_keeps_its_place() {
+            let map = map_with_entries(8);
+            let reference_to_entry_0 =
+                LockableMapImpl::hold_entry_without_locking_it(&map.map_impl, &0).unwrap();
+
+            assert_eq!(vec![1], insert_with_limit(&map, 8, 8));
+            std::mem::drop(reference_to_entry_0);
+
+            assert_eq!(vec![0, 2, 3, 4, 5, 6, 7, 8], evict_all(&map));
+        }
+
+        /// Once the scan is through the entries that nobody has a reference to, it gets the others, and the entry
+        /// it has just locked itself is one of them.
+        #[test]
+        fn a_scan_that_cant_get_enough_entries_steps_over_the_one_it_has_locked() {
+            let map = map_with_entries(2);
+            let guard_0 = map
+                .blocking_lock(0, SyncLimit::no_limit())
+                .infallible_unwrap();
+
+            // A third key with a limit of one entry takes two evictions, but only entry 1 isn't locked
+            let (guard_2, evicted) = lock_with_limit(&map, 2, 1);
+            assert_eq!(vec![1], evicted);
+            std::mem::drop(guard_2);
+            std::mem::drop(guard_0);
+
+            assert_eq!(vec![0], map.keys_with_entries_or_locked());
+        }
+
+        /// The map only knows the order of the entries that were inserted since its first locking call with a
+        /// limit. The entries it had before that get evicted first.
+        #[test]
+        fn entries_from_before_the_first_locking_call_with_a_limit_get_evicted_first() {
+            let map = Map::new();
+            for key in 0..6 {
+                insert_without_limit(&map, key);
+            }
+            for key in 6..12 {
+                assert_eq!(Vec::<i64>::new(), insert_with_limit(&map, key, 12));
+            }
+
+            let evicted = evict_all(&map);
+            assert_eq!(12, evicted.len());
+            assert_vec_eq_unordered((0..6).collect(), evicted[..6].to_vec());
+            assert_eq!((6..12).collect::<Vec<_>>(), evicted[6..]);
+        }
+
+        /// The number of items that the map keeps for the insertion order, `None` if it doesn't keep track of it
+        fn num_insertion_order_items(map: &Map) -> Option<usize> {
+            map.map_impl
+                .inspect_map(|map| map.insertion_order.as_ref().map(VecDeque::len))
+        }
+
+        #[test]
+        fn a_map_only_keeps_track_of_the_order_once_it_was_locked_with_a_limit() {
+            let map = Map::new();
+            for key in 0..6 {
+                insert_without_limit(&map, key);
+            }
+            remove(&map, 0);
+            std::mem::drop(map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap());
+            assert_eq!(None, num_insertion_order_items(&map));
+
+            std::mem::drop(lock_with_limit(&map, 1, 100));
+            assert_eq!(Some(5), num_insertion_order_items(&map));
+        }
+
+        /// The item of an entry keeps the memory of that entry alive, also once the entry is removed.
+        /// So the map drops the item together with the entry where that is cheap.
+        #[test]
+        fn removing_the_newest_or_the_oldest_entry_leaves_no_item_behind() {
+            let map = map_with_entries(8);
+            for key in 8..100 {
+                // A key that gets locked and unlocked without getting a value is the newest entry
+                std::mem::drop(lock_with_limit(&map, key, 100));
+                assert_eq!(Some(8), num_insertion_order_items(&map));
+
+                // The entry that gets evicted is the oldest one
+                assert_eq!(vec![key - 8], insert_with_limit(&map, key, 8));
+                assert_eq!(Some(8), num_insertion_order_items(&map));
+            }
+        }
+
+        /// The item of an entry that gets removed from the middle stays behind. Without evictions, which drop the
+        /// items they get to, the map has to drop them at some point.
+        #[test]
+        fn items_of_removed_entries_dont_pile_up() {
+            let map = map_with_entries(8);
+            let max_items = 2 * 9 + MAX_EXTRA_STALE_ITEMS;
+            let mut max_items_seen = 0;
+            insert_without_limit(&map, 8);
+            for key in 9..1000 {
+                insert_without_limit(&map, key);
+                // Not the newest entry anymore
+                remove(&map, key - 1);
+                assert_eq!(9, map.num_entries_or_locked());
+                max_items_seen = max_items_seen.max(num_insertion_order_items(&map).unwrap());
+            }
+            assert_eq!(
+                max_items, max_items_seen,
+                "The map has 9 entries and kept up to {max_items_seen} items",
+            );
+
+            // and removing them left the order of the others as it was
+            assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7, 999], evict_all(&map));
+        }
+    }
+
+    /// [HashMapWithInsertionOrder] on its own, for what the tests above can't get to through a [LockableHashMap]
+    mod hash_map_with_insertion_order {
+        use super::*;
+        use crate::tests::assert_vec_eq_unordered;
+
+        type Map = HashMapWithInsertionOrder<i64, String>;
+
+        fn map_with_entries(keys: impl IntoIterator<Item = i64>) -> Map {
+            let mut map = Map::new();
+            map.track_eviction_order();
+            for key in keys {
+                insert(&mut map, key);
+            }
+            map
+        }
+
+        fn insert(map: &mut Map, key: i64) {
+            let result = map.get_or_insert_none(&key);
+            assert!(matches!(result, GetOrInsertNoneResult::Inserted(_)));
+        }
+
+        fn eviction_order(map: &mut Map) -> Vec<i64> {
+            map.eviction_order().map(|(key, _entry)| *key).collect()
+        }
+
+        fn num_items(map: &Map) -> usize {
+            map.insertion_order.as_ref().unwrap().len()
+        }
+
+        #[test]
+        fn eviction_order_returns_each_entry_once_and_removes_the_stale_items() {
+            let mut map = map_with_entries(0..8);
+            for key in [1, 3, 6] {
+                assert!(map.remove(&key).is_some());
+            }
+            insert(&mut map, 3);
+            assert_eq!(9, num_items(&map));
+
+            assert_eq!(vec![0, 2, 4, 5, 7, 3], eviction_order(&mut map));
+            assert_eq!(6, num_items(&map));
+            // and the order is the same the next time
+            assert_eq!(vec![0, 2, 4, 5, 7, 3], eviction_order(&mut map));
+            map.assert_invariant();
+        }
+
+        #[test]
+        fn eviction_order_that_stops_early_leaves_the_order_as_it_is() {
+            let mut map = map_with_entries(0..8);
+            assert!(map.remove(&1).is_some());
+
+            let first_three: Vec<i64> = map.eviction_order().take(3).map(|(key, _)| *key).collect();
+            assert_eq!(vec![0, 2, 3], first_three);
+            assert_eq!(7, num_items(&map));
+
+            assert_eq!(vec![0, 2, 3, 4, 5, 6, 7], eviction_order(&mut map));
+            map.assert_invariant();
+        }
+
+        #[test]
+        fn entries_that_somebody_else_has_a_reference_to_come_last() {
+            let mut map = map_with_entries(0..6);
+            let references = [0, 3].map(|key| PrimaryArc::clone(map.peek(&key).unwrap()));
+
+            let order = eviction_order(&mut map);
+            assert_eq!(vec![1, 2, 4, 5], order[..4]);
+            assert_vec_eq_unordered(vec![0, 3], order[4..].to_vec());
+            // An iterator that doesn't get to them doesn't change their place either
+            let first = map.eviction_order().next().map(|(key, _entry)| *key);
+            assert_eq!(Some(1), first);
+
+            std::mem::drop(references);
+            assert_eq!(vec![0, 1, 2, 3, 4, 5], eviction_order(&mut map));
+        }
+
+        /// In a [LockableHashMap], an entry that gets removed from the map doesn't exist anymore afterwards.
+        /// Here it still does when its key gets a new entry, so the map can only tell the two items of the key
+        /// apart by the entry they point to.
+        #[test]
+        fn the_item_of_a_removed_entry_is_stale_also_while_that_entry_still_exists() {
+            let mut map = map_with_entries(0..4);
+            let removed = map.remove(&1).unwrap();
+            insert(&mut map, 1);
+            assert_eq!(5, num_items(&map));
+
+            assert_eq!(vec![0, 2, 3, 1], eviction_order(&mut map));
+            assert_eq!(4, num_items(&map));
+            std::mem::drop(removed);
+        }
+
+        #[test]
+        fn remove_removes_the_stale_items_at_the_ends_right_away() {
+            let mut map = map_with_entries(0..8);
+            // The newest and the oldest entry
+            assert!(map.remove(&7).is_some());
+            assert_eq!(7, num_items(&map));
+            assert!(map.remove(&0).is_some());
+            assert_eq!(6, num_items(&map));
+
+            // The item of an entry in the middle stays behind until it is at one of the ends
+            assert!(map.remove(&5).is_some());
+            assert!(map.remove(&2).is_some());
+            assert_eq!(6, num_items(&map));
+            assert!(map.remove(&6).is_some());
+            assert_eq!(4, num_items(&map));
+            assert!(map.remove(&1).is_some());
+            assert_eq!(2, num_items(&map));
+
+            assert_eq!(vec![3, 4], eviction_order(&mut map));
+            map.assert_invariant();
+        }
+
+        #[test]
+        fn a_map_that_gets_emptied_has_no_items_left() {
+            let mut map = map_with_entries(0..8);
+            for key in [3, 0, 6, 1, 7, 5, 2, 4] {
+                assert!(map.remove(&key).is_some());
+            }
+            assert_eq!(0, num_items(&map));
+        }
+
+        #[test]
+        fn remove_removes_the_stale_items_in_the_middle_once_there_are_too_many() {
+            let mut map = map_with_entries(0..5);
+            let max_items = 2 * 5 + MAX_EXTRA_STALE_ITEMS;
+            let mut max_items_seen = 0;
+            let keys = 5..5 + 3 * max_items as i64;
+            for key in keys.clone() {
+                insert(&mut map, key);
+                // Not the newest entry anymore
+                assert!(map.remove(&(key - 1)).is_some());
+                max_items_seen = max_items_seen.max(num_items(&map));
+                map.assert_invariant();
+            }
+            assert_eq!(max_items, max_items_seen);
+            assert_eq!(vec![0, 1, 2, 3, keys.end - 1], eviction_order(&mut map));
+        }
     }
 }
