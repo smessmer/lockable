@@ -1290,8 +1290,8 @@ mod tests {
         /// The next time [PrimaryArc::is_locked] finds an entry unlocked on this thread, the entry of `key` gets
         /// locked through that reference.
         ///
-        /// Returns the place where the guard for that lock goes. It is leaked, so that a test that fails with a
-        /// poisoned map doesn't drop the guard while it unwinds, which would panic again and abort the test run.
+        /// Returns the place where the guard for that lock goes. It is leaked, so that a failing test doesn't drop the
+        /// guard while it unwinds: if dropping it panicked too, that would abort the test run.
         fn lock_entry_right_after_the_scan_found_it_unlocked(
             map: &Arc<Map>,
             key: i64,

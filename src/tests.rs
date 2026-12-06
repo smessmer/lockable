@@ -99,8 +99,8 @@ impl InlineTask {
             future: std::sync::Mutex::new(Some(Box::pin(future))),
             on_wake,
         });
-        // The task is never freed. A test that fails with a poisoned map must not drop a future that still waits
-        // for an entry while it unwinds. That would panic again and abort the test run.
+        // The task is never freed, so that a failing test doesn't drop a future that still waits for an entry while
+        // it unwinds: if dropping it panicked too, that would abort the test run.
         std::mem::forget(Arc::clone(&task));
         task
     }
