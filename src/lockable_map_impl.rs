@@ -93,6 +93,8 @@ where
     //      lock request has a [ReplicaArc] and getting one needs `entries`. Unlocking the entry then doesn't wake anybody.
     //      TODO The scans, [Self::lock_all_unlocked] and [Self::_lock_up_to_n_first_unlocked_entries], still lock entries for a moment and unlock them while they hold
     //           `entries`. A lock request that looked such an entry up before can start to wait for it in that moment, and its waker then runs under `entries`.
+    //           The same happens to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::hash`, `K::eq` or `K::clone`
+    //           panics in its loop.
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
 
     config: C,

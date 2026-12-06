@@ -171,8 +171,8 @@ impl<K, V> IntoIterator for HashMapWithInsertionOrder<K, V> {
 /// to the back. When it gets dropped, it rotates those to the front again, so the order stays as it was.
 ///
 /// It returns the entry of an item only if nobody but the map has a reference to it, which the item tells
-/// without a lookup in the map. The other entries are locked, or somebody is about to lock them. They come
-/// last, in the order of the [HashMap].
+/// without a lookup in the map. The other entries are locked, or somebody is about to lock them or has just
+/// unlocked them and hasn't done the cleanup yet. They come last, in the order of the [HashMap].
 struct InsertionOrderIter<'a, K, V> {
     entries: &'a HashMap<K, Entry<V>>,
     insertion_order: &'a mut InsertionOrder<K, V>,
