@@ -2708,6 +2708,56 @@ macro_rules! instantiate_lockable_tests {
                 $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
             }
 
+            mod entries_get_evicted_in_the_order_they_were_inserted {
+                // Each key gets locked once, with the limit, and gets a value. Once the map is at the limit, each new
+                // key has to evict the entry that was inserted first. In an LRU cache, that is the least recently used one.
+
+                use super::*;
+
+                const LIMIT: isize = 4;
+                const NUM_KEYS: isize = 20;
+
+                fn test_sync<S>(locking: impl SyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>>,
+                {
+                    let map = locking.new_lockable();
+                    let mut evicted = vec![];
+                    for key in 0..NUM_KEYS {
+                        assert_eq!(key.min(LIMIT) as usize, map.borrow().num_entries_or_locked());
+                        let mut guard = locking.lock_with_limit(&map, key, LIMIT as usize, &mut evicted).expect("The key is locked");
+                        guard.insert(format!("Value {key}"));
+                    }
+                    assert_eq!((0..NUM_KEYS - LIMIT).collect::<Vec<_>>(), evicted);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        (NUM_KEYS - LIMIT..NUM_KEYS).map(|key| (key, format!("Value {key}"))).collect(),
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                async fn test_async<S>(locking: impl AsyncLocking<S, isize, String>)
+                where
+                    S: Borrow<$lockable_type<isize, String>> + Sync,
+                {
+                    let map = locking.new_lockable();
+                    let mut evicted = vec![];
+                    for key in 0..NUM_KEYS {
+                        assert_eq!(key.min(LIMIT) as usize, map.borrow().num_entries_or_locked());
+                        let mut guard = locking.lock_with_limit(&map, key, LIMIT as usize, &mut evicted).await.expect("The key is locked");
+                        guard.insert(format!("Value {key}"));
+                    }
+                    assert_eq!((0..NUM_KEYS - LIMIT).collect::<Vec<_>>(), evicted);
+
+                    $crate::tests::assert_vec_eq_unordered(
+                        (NUM_KEYS - LIMIT..NUM_KEYS).map(|key| (key, format!("Value {key}"))).collect(),
+                        locking.extract(map).into_entries_unordered().collect(),
+                    );
+                }
+
+                $crate::instantiate_lockable_tests!(@gen_tests, $lockable_type, test_sync, test_async);
+            }
+
             mod locked_entries_in_front_of_the_entry_to_evict {
                 // A locking call with a limit goes through the entries in the order in which they get evicted, and it
                 // steps over the ones that are locked. It holds the map-wide mutex while it does that, and there can be
@@ -2827,7 +2877,8 @@ macro_rules! instantiate_lockable_tests {
 
             mod unlocked_entry_that_a_lock_request_has_a_reference_to {
                 // A lock request that has looked an entry up but hasn't locked it yet has a reference to it.
-                // That entry isn't locked, so it can get evicted like any other entry that isn't locked.
+                // That entry isn't locked, so it can get evicted. A LockableHashMap only does that if the entries
+                // that nobody has a reference to aren't enough.
                 // The tests get there with `LockableMapImpl::hold_entry_without_locking_it`.
 
                 use super::*;

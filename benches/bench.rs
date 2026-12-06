@@ -185,6 +185,34 @@ pub fn lock_with_soft_limit(c: &mut Criterion) {
             key = (key + 1) % NUM_ENTRIES;
         })
     });
+    g.bench_function("LockableHashMap (new key, 500 locked)", |b| {
+        let map = LockableHashMap::<i64, i64>::new();
+        // The first 500 keys stay locked. They are the entries that were inserted first, so each call
+        // steps over them before it finds an entry that it can evict.
+        let locked_guards: Vec<_> = (0..NUM_ENTRIES / 2)
+            .map(|key| {
+                let mut guard = map
+                    .blocking_lock(key, soft_limit!(limit))
+                    .infallible_unwrap();
+                guard.insert(key);
+                guard
+            })
+            .collect();
+        for key in NUM_ENTRIES / 2..NUM_ENTRIES {
+            map.blocking_lock(key, soft_limit!(limit))
+                .infallible_unwrap()
+                .insert(key);
+        }
+        let mut next_key = NUM_ENTRIES;
+        b.iter(|| {
+            let mut guard = map
+                .blocking_lock(black_box(next_key), soft_limit!(limit))
+                .infallible_unwrap();
+            guard.insert(next_key);
+            next_key += 1;
+        });
+        std::mem::drop(locked_guards);
+    });
     #[cfg(feature = "lru")]
     g.bench_function("LockableLruCache (new key, evicts one)", |b| {
         let cache = lru_cache_with_entries(NUM_ENTRIES);

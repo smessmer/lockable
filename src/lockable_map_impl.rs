@@ -144,6 +144,12 @@ where
         Some(EntryHandle::new(this, key.clone(), mutex))
     }
 
+    /// Runs `f` on the map while `entries` is locked, for tests that look at what the map keeps besides its entries.
+    #[cfg(test)]
+    pub fn inspect_map<R>(&self, f: impl FnOnce(&C::MapImpl<K, V>) -> R) -> R {
+        f(&self._entries())
+    }
+
     #[inline]
     pub fn num_entries_or_locked(&self) -> usize {
         self._entries().len()
@@ -190,10 +196,11 @@ where
                 // free up space for the new entry if necessary
                 loop {
                     let locked = {
-                        let entries = this.borrow()._entries();
+                        let mut entries = this.borrow()._entries();
+                        entries.track_eviction_order();
                         // We only need space for a new entry if the key doesn't have one yet.
                         // If it has one, locking it doesn't add anything to the map.
-                        let existing_entry = entries.peek(&key);
+                        let existing_entry = entries.peek(&key).map(PrimaryArc::as_ptr);
                         let num_new_entries = if existing_entry.is_some() { 0 } else { 1 };
                         let num_overlimit_entries =
                             (entries.len() + num_new_entries).saturating_sub(max_entries.get());
@@ -205,7 +212,7 @@ where
                         // The entry for `key` itself, if there is one, isn't up for eviction. We're about to lock it.
                         let locked = Self::_lock_up_to_n_first_unlocked_entries(
                             this,
-                            &entries,
+                            &mut entries,
                             num_overlimit_entries,
                             existing_entry,
                         );
@@ -277,10 +284,11 @@ where
                 // free up space for the new entry if necessary
                 loop {
                     let locked = {
-                        let entries = this.borrow()._entries();
+                        let mut entries = this.borrow()._entries();
+                        entries.track_eviction_order();
                         // We only need space for a new entry if the key doesn't have one yet.
                         // If it has one, locking it doesn't add anything to the map.
-                        let existing_entry = entries.peek(key);
+                        let existing_entry = entries.peek(key).map(PrimaryArc::as_ptr);
                         let num_new_entries = if existing_entry.is_some() { 0 } else { 1 };
                         let num_overlimit_entries =
                             (entries.len() + num_new_entries).saturating_sub(max_entries.get());
@@ -292,7 +300,7 @@ where
                         // The entry for `key` itself, if there is one, isn't up for eviction. We're about to lock it.
                         let locked = Self::_lock_up_to_n_first_unlocked_entries(
                             this,
-                            &entries,
+                            &mut entries,
                             num_overlimit_entries,
                             existing_entry,
                         );
@@ -710,19 +718,23 @@ where
         entries.iter().map(|(key, _value)| key).cloned().collect()
     }
 
-    /// Locks the first `num_entries` entries, in the iteration order of the map, that are unlocked and have a value.
-    /// It returns fewer if there aren't that many. `except_entry`, if given, is never among them.
+    /// Locks the first `num_entries` entries, in the order of [MapLike::eviction_order], that are unlocked and have a value.
+    /// It returns fewer if there aren't that many. The entry at the address `except_entry` (see [PrimaryArc::as_ptr]),
+    /// if given, is never among them.
     fn _lock_up_to_n_first_unlocked_entries<S: Borrow<Self> + Clone>(
         this: &S,
-        entries: &EntriesGuard<'_, K, V, C>,
+        entries: &mut EntriesGuard<'_, K, V, C>,
         num_entries: usize,
-        except_entry: Option<&Entry<C::WrappedV<V>>>,
+        except_entry: Option<*const tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
     ) -> Vec<Guard<K, V, C, S>> {
-        let mut result = Vec::with_capacity(num_entries);
-        for (key, mutex) in entries.iter() {
-            // We compare the addresses of the entries and not their keys, so that we don't call into
-            // the key type (i.e. user code) while we hold `entries` and maybe some guards already.
-            if except_entry.is_some_and(|except_entry| std::ptr::eq(except_entry, mutex)) {
+        // User code runs in this loop: the iterator can call `K::hash` and `K::eq`, and we call `K::clone`. If it
+        // panics, the entries we have locked so far get unlocked while we hold `entries`. A [Guard] would lock
+        // `entries` again for that and deadlock, so we only make the [Guard]s once the loop is done.
+        let mut locked = Vec::with_capacity(num_entries);
+        for (key, mutex) in entries.eviction_order() {
+            // We compare the addresses of the entries and not their keys, which would be one more call into
+            // the key type while we hold `entries`.
+            if except_entry.is_some_and(|except_entry| std::ptr::eq(except_entry, mutex.as_ptr())) {
                 continue;
             }
             // There can be many locked entries in front of the first one that we can evict, and we hold `entries` while
@@ -739,7 +751,7 @@ where
             match PrimaryArc::clone(mutex).try_lock_owned() {
                 Ok(guard) => {
                     if guard.value.is_some() {
-                        result.push(Self::_make_guard(this.clone(), key.clone(), guard))
+                        locked.push((key.clone(), guard));
                     } else {
                         // We have not created this `None` entry and according to invariant 2, we know that there is
                         // a [ReplicaArc] for it somewhere. Even though it seems to be unlocked, we know it exists.
@@ -766,11 +778,14 @@ where
                     assert!(mutex.num_replicas() > 1, "Invariant violated");
                 }
             }
-            if result.len() >= num_entries {
+            if locked.len() >= num_entries {
                 break;
             }
         }
-        result
+        locked
+            .into_iter()
+            .map(|(key, guard)| Self::_make_guard(this.clone(), key, guard))
+            .collect()
     }
 }
 
@@ -1051,6 +1066,7 @@ where
     #[cfg(any(test, feature = "slow_assertions"))]
     #[track_caller]
     fn assert_invariant(entries: &C::MapImpl<K, V>) {
+        MapLike::assert_invariant(entries);
         for (_key, entry) in entries.iter() {
             if entry.num_replicas() == 0 {
                 let Ok(guard) = PrimaryArc::clone(entry).try_lock_owned() else {
@@ -1215,7 +1231,8 @@ mod tests {
         type MapGuard = Guard<i64, String, LockableHashMapConfig, Arc<Map>>;
 
         /// A map with two entries that have values.
-        /// Returns the map and its two keys in the order in which the eviction scan goes through them.
+        /// Returns the map and its two keys in the order of the map, which is the order in which the eviction scan
+        /// goes through them if somebody has a reference to both.
         fn map_with_two_entries() -> (Arc<Map>, i64, i64) {
             let map = Arc::new(Map::new(LockableHashMapConfig));
             for key in [1, 2] {
@@ -1256,6 +1273,10 @@ mod tests {
             let (map, first_key, second_key) = map_with_two_entries();
             let guard_of_first_entry =
                 lock_entry_right_after_the_scan_found_it_unlocked(&map, first_key);
+            // The scan only looks at whether an entry that somebody has a reference to is locked if there aren't
+            // enough entries that nobody has a reference to. So somebody has a reference to the second entry as well.
+            let reference_to_second_entry =
+                Map::hold_entry_without_locking_it(Arc::clone(&map), &second_key).unwrap();
 
             // The map is at its limit of two entries, so locking a third key has to evict one. The scan finds the
             // first entry unlocked, but it gets locked before the scan can lock it.
@@ -1287,6 +1308,7 @@ mod tests {
             );
             std::mem::drop(guard_of_first_entry);
             std::mem::drop(guard_3);
+            std::mem::drop(reference_to_second_entry);
 
             assert_eq!(vec![first_key], map.keys_with_entries_or_locked());
         }
