@@ -5,13 +5,15 @@ invariants: 1 (every key is locked at most once), 2 with its rules 2A-2C (no ent
 somebody references it), and 3 (no entry gets unlocked under `entries` while somebody may wait for it).
 
 That list is the goal (1), the state invariant behind "no leftover entries" (2), and a rule against one way
-to deadlock (3). Mutual exclusion does not follow from it. What it rests on is the converse of 2: an entry
-*stays* in the map for as long as somebody references it. Nothing in 2, 2A-2C or 3 says so; the code says
-it in two assert messages. The abstract model in `model/` shows what happens without it: if an entry can
-leave the map while somebody else references it (removed, or replaced by a new one), two guards for one key
-exist after 9 to 12 steps. With the second `num_replicas()` check of `_unlock` removed, the shortest way
-there takes 9 steps, and on it invariant 2 holds in every state and no assert fires, so `slow_assertions`
-stays silent on that schedule. (Other schedules of the same bug do hit an assert, after 8 steps.)
+to deadlock (3). Mutual exclusion does not follow from it. Invariant 2 keeps an entry without a value from
+staying in the map when nobody references it. Mutual exclusion rests on the other direction: an entry
+*stays* in the map for as long as somebody references it. Nothing in 2, 2A-2C or 3 says so; the code says it
+in two assert messages. The abstract model in `model/` shows what happens without it: if an entry can leave
+the map while somebody else references it (removed, or replaced by a new one), two guards for one key exist
+after 9 to 12 steps. With the second `num_replicas()` check of `_unlock` removed, the shortest way there
+takes 9 steps, and on it invariant 2 holds in every state and no assert fires, so `slow_assertions` stays
+silent on that schedule (`cargo run --release -- check core 2 1 --mutant MUT-A` in `model/` prints it).
+Other schedules of the same bug do hit an assert, after 8 steps.
 
 Below is a list that the guarantees do follow from, with what each item is in today's comment and whether the
 code at `5e4e2c2` keeps it. Line numbers are `src/lockable_map_impl.rs` unless a file is named.
@@ -61,7 +63,7 @@ The rules are how the code keeps the state invariants.
 
 | | Assumption | In today's comment | At `5e4e2c2` |
 |---|---|---|---|
-| A1 | **Keys.** `Hash` and `Eq` of a key are deterministic and never change, also not through the `&K` that `Guard::key()` hands out, and a clone is equal to its original. `K`'s methods don't call into the map. | Missing | Not checked. With a key that breaks it, a guard's cleanup removes the entry of another key, and that key can then be locked twice (`repro/key_with_interior_mutability.rs`). Comparing the address of the removed entry with the guard's own would turn that into a panic. |
+| A1 | **Keys.** `Hash` and `Eq` of a key are deterministic and never change, also not through the `&K` that `Guard::key()` hands out, and a clone is equal to its original. `K`'s methods don't call into the map and don't wait for a thread that does. | Missing | Not checked. With a key that breaks it, a guard's cleanup removes the entry of another key, and that key can then be locked twice (`repro/key_with_interior_mutability.rs`). Comparing the address of the removed entry with the guard's own would turn that into a panic. |
 | A2 | **`MapLike`.** `get_or_insert_none` returns the entry that the key has, or inserts a new one that nobody has seen yet. `remove` removes the entry of that key and nothing else. The iterators return each entry with its own key. Nothing else adds, removes or replaces entries, and the methods call no code of the user but `K`'s. | Missing. The trait in `src/map_like.rs` says none of it. | Holds for both implementations (`LruCache::unbounded` never evicts). Checked against a model in `tests-backends-and-limits.patch`. |
 | A3 | **tokio's mutex.** It is exclusive. `try_lock` only fails if the lock is held or was handed to a waiting request. Unlocking hands the lock to the request that waited longest and calls its waker on the unlocking thread, and without a waiting request it calls no user code. A guard and a lock future hold one clone of the `Arc` each and drop it after they have unlocked or left the queue. A lock future that gets dropped hands on a lock that it was given. | In invariant 3 and in comments | Pinned by `tests/audit_l5_tokio_facts.rs` in `tests-tokio-and-futures-assumptions.patch`, for tokio 1.45.0, 1.53.3 and 1.54.1. "No user code" isn't true with `tokio_unstable` and `tracing`, see R5 (d). |
 | A4 | **Wakers**, for as long as R5 (a) is broken: the waker of a task that waits for an entry only schedules the task. It doesn't poll or drop the task, it doesn't block, and it doesn't panic. | The TODO of invariant 3 says what happens otherwise. | True for tokio's and `futures`' wakers. An executor that polls inside `wake()` deadlocks the map within milliseconds (`repro/wakers_run_inside_scans.rs`). |
