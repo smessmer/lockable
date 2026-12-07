@@ -48,8 +48,13 @@ pub(super) type Entry<V> = PrimaryArc<tokio::sync::Mutex<EntryValue<V>>>;
 /// A reference to an [Entry], see invariant 2 in [LockableMapImpl].
 type EntryReplica<V> = ReplicaArc<tokio::sync::Mutex<EntryValue<V>>>;
 
-/// A reference to an [Entry] and the result of locking the entry through it.
-type LockedEntry<V> = (EntryReplica<V>, ReplicaOwnedMutexGuard<EntryValue<V>>);
+/// An [Entry] that we have locked.
+struct LockedEntry<V> {
+    /// Our reference to the entry
+    mutex: EntryReplica<V>,
+    /// The result of locking `mutex`
+    guard: ReplicaOwnedMutexGuard<EntryValue<V>>,
+}
 
 pub struct LockableMapImpl<K, V, C>
 where
@@ -104,14 +109,8 @@ where
 }
 
 enum LoadOrInsertMutexResult<V> {
-    Existing {
-        mutex: EntryReplica<V>,
-    },
-    Inserted {
-        mutex: EntryReplica<V>,
-        // The result of locking `mutex`
-        guard: ReplicaOwnedMutexGuard<EntryValue<V>>,
-    },
+    Existing { mutex: EntryReplica<V> },
+    Inserted(LockedEntry<V>),
 }
 
 impl<K, V, C> LockableMapImpl<K, V, C>
@@ -394,7 +393,7 @@ where
                         "We're the only one who has seen this mutex so far. Locking can't fail."
                     );
                 };
-                LoadOrInsertMutexResult::Inserted { mutex, guard }
+                LoadOrInsertMutexResult::Inserted(LockedEntry { mutex, guard })
             }
         }
     }
@@ -413,7 +412,7 @@ where
     ) -> Option<LockedEntry<C::WrappedV<V>>> {
         match Self::_load_or_insert_mutex_for_key(entries, key) {
             LoadOrInsertMutexResult::Existing { mutex } => match mutex.try_lock_owned() {
-                Some(guard) => Some((mutex, guard)),
+                Some(guard) => Some(LockedEntry { mutex, guard }),
                 None => {
                     // Somebody else holds the entry.
                     // Just dropping the [ReplicaArc] here without calling [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock]
@@ -422,18 +421,16 @@ where
                     None
                 }
             },
-            LoadOrInsertMutexResult::Inserted { mutex, guard } => Some((mutex, guard)),
+            LoadOrInsertMutexResult::Inserted(locked_entry) => Some(locked_entry),
         }
     }
 
-    /// `guard` must be the result of locking `mutex`.
     fn _make_guard<S: Borrow<Self>>(
         this: S,
         key: K,
-        mutex: EntryReplica<C::WrappedV<V>>,
-        guard: ReplicaOwnedMutexGuard<EntryValue<C::WrappedV<V>>>,
+        locked_entry: LockedEntry<C::WrappedV<V>>,
     ) -> Guard<K, V, C, S> {
-        EntryHandle::new(this, key, mutex).into_guard(guard)
+        EntryHandle::new(this, key, locked_entry.mutex).into_guard(locked_entry.guard)
     }
 
     #[inline]
@@ -461,9 +458,9 @@ where
                 let guard = handle.mutex().blocking_lock_owned();
                 Ok(handle.into_guard(guard))
             }
-            LoadOrInsertMutexResult::Inserted { mutex, guard } => {
+            LoadOrInsertMutexResult::Inserted(locked_entry) => {
                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
-                Ok(Self::_make_guard(this, key, mutex, guard))
+                Ok(Self::_make_guard(this, key, locked_entry))
             }
         }
     }
@@ -495,9 +492,9 @@ where
                 let guard = handle.mutex().lock_owned().await;
                 Ok(handle.into_guard(guard))
             }
-            LoadOrInsertMutexResult::Inserted { mutex, guard } => {
+            LoadOrInsertMutexResult::Inserted(locked_entry) => {
                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
-                Ok(Self::_make_guard(this, key, mutex, guard))
+                Ok(Self::_make_guard(this, key, locked_entry))
             }
         }
     }
@@ -512,14 +509,14 @@ where
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
-        let guard = {
+        let locked_entry = {
             let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
             Self::_try_lock_mutex_for_key(&mut entries, &key)
         };
         // Now the global mutex is unlocked again so other threads can access the cache.
         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
-        Ok(guard.map(|(mutex, guard)| Self::_make_guard(this, key, mutex, guard)))
+        Ok(locked_entry.map(|locked_entry| Self::_make_guard(this, key, locked_entry)))
     }
 
     #[inline]
@@ -533,15 +530,15 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let (key, guard) = {
+        let (key, locked_entry) = {
             let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
-            let guard = Self::_try_lock_mutex_for_key(&mut entries, &key);
-            (key, guard)
+            let locked_entry = Self::_try_lock_mutex_for_key(&mut entries, &key);
+            (key, locked_entry)
         };
         // Now the global mutex is unlocked again so other threads can access the cache.
         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
-        Ok(guard.map(|(mutex, guard)| Self::_make_guard(this, key, mutex, guard)))
+        Ok(locked_entry.map(|locked_entry| Self::_make_guard(this, key, locked_entry)))
     }
 
     /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
@@ -565,8 +562,7 @@ where
                         previously_unlocked_entries.push(Self::_make_guard(
                             this.clone(),
                             key.clone(),
-                            mutex,
-                            guard,
+                            LockedEntry { mutex, guard },
                         ));
                     }
                     Some(false) => {
@@ -783,7 +779,12 @@ where
             match replica.try_lock_owned() {
                 Some(guard) => {
                     if guard.value.is_some() {
-                        locked.push((key.clone(), replica, guard));
+                        let key = key.clone();
+                        let locked_entry = LockedEntry {
+                            mutex: replica,
+                            guard,
+                        };
+                        locked.push((key, locked_entry));
                     } else {
                         // We have not created this `None` entry and according to invariant 2, we know that there is
                         // a [ReplicaArc] for it somewhere. Even though it seems to be unlocked, we know it exists.
@@ -816,7 +817,7 @@ where
         }
         locked
             .into_iter()
-            .map(|(key, replica, guard)| Self::_make_guard(this.clone(), key, replica, guard))
+            .map(|(key, locked_entry)| Self::_make_guard(this.clone(), key, locked_entry))
             .collect()
     }
 }

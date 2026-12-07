@@ -2,7 +2,6 @@ use derive_more::{Display, Error};
 use std::borrow::Borrow;
 use std::fmt::{self, Debug};
 use std::hash::Hash;
-use std::marker::PhantomData;
 
 use crate::lockable_map_impl::{EntryHandle, EntryValue, LockableMapConfig};
 use crate::utils::primary_arc::ReplicaOwnedMutexGuard;
@@ -24,8 +23,6 @@ where
     // The map, the key, and our reference to the entry that `guard` was locked through.
     // It gets dropped after the entry is unlocked, see [LockableMapImpl::_unlock].
     handle: EntryHandle<K, V, C, P>,
-    _c: PhantomData<C>,
-    _v: PhantomData<V>,
 }
 
 impl<K, V, C, P> Guard<K, V, C, P>
@@ -42,8 +39,6 @@ where
         Self {
             guard: Some(guard),
             handle,
-            _c: PhantomData,
-            _v: PhantomData,
         }
     }
 

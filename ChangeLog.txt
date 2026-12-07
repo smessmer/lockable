@@ -12,6 +12,7 @@ Improvements:
 * LockableHashMap, LockableLruCache and LockPool are now Sync, and their guards and the futures of their async functions are now Send, for keys and values that are Send but not Sync (https://github.com/smessmer/lockable/pull/22)
 * The futures of async_lock_owned, try_lock_owned_async and lock_all_entries_owned don't borrow the Arc anymore, so they can be spawned (https://github.com/smessmer/lockable/pull/17)
 * LockableHashMap and LockableLruCache implement Debug without K: Debug and V: Debug, and LockPool implements Debug (https://github.com/smessmer/lockable/pull/17)
+* Guards implement Unpin without V: Unpin (https://github.com/smessmer/lockable/pull/36)
 * Minor performance optimizations
 
 Bug fixes:

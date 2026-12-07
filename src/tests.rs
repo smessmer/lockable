@@ -162,6 +162,9 @@ pub(crate) fn assert_send<T: Send>(_: &T) {}
 /// Only compiles if the type of the argument is [Sync].
 pub(crate) fn assert_sync<T: Sync>(_: &T) {}
 
+/// Only compiles if the type of the argument is [Unpin].
+pub(crate) fn assert_unpin<T: Unpin>(_: &T) {}
+
 /// Only compiles if `$type` does *not* implement `$trait`.
 ///
 /// It names a function of a helper trait that has two impls: one for all types, and one for all types
@@ -5358,6 +5361,21 @@ macro_rules! instantiate_lockable_tests {
                 assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::Guard<'static>: Send);
                 assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::OwnedGuard: Send);
             }
+        }
+
+        /// A guard doesn't contain the value, the value stays in the entry of the map. So whether a guard is
+        /// [Unpin] doesn't depend on the value type. This checks that at compile time, with a value type that isn't.
+        #[test]
+        fn guards_of_values_that_are_not_unpin_are_unpin() {
+            use std::marker::PhantomPinned;
+            use $crate::tests::assert_unpin;
+
+            let map = Arc::new($lockable_type::<i64, PhantomPinned>::new());
+            let guard = map.blocking_lock(1, SyncLimit::no_limit()).infallible_unwrap();
+            assert_unpin(&guard);
+            std::mem::drop(guard);
+            let guard = map.blocking_lock_owned(1, SyncLimit::no_limit()).infallible_unwrap();
+            assert_unpin(&guard);
         }
     }
 }
