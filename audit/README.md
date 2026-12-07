@@ -350,5 +350,7 @@ The CI job of the patch (not run on GitHub; the nightly toolchain is only needed
   `Arc::strong_count`, `std::sync::Mutex` or anything of tokio, which is what the map is made of.
 - **Miri's GenMC mode** would go through all interleavings, but the Miri that rustup installs is built
   without it ("GenMC is not supported on this target"), and it doesn't support `cargo miri test`.
-- **ThreadSanitizer** builds, and the whole test suite passes without a report. It only sees data races,
-  which safe Rust can't have, and a test that deadlocks on `entries` just hangs under it.
+- **ThreadSanitizer** (`RUSTFLAGS=-Zsanitizer=thread cargo +nightly test -Zbuild-std --target
+  x86_64-unknown-linux-gnu --all-features --lib --tests`): the 1134 unit tests and the integration tests pass
+  without a report. It only sees data races, which safe Rust can't have, and a test that deadlocks on
+  `entries` just hangs under it.
