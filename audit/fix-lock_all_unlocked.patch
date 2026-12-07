@@ -1,0 +1,44 @@
+diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
+index 0442bc9..ef77b4e 100644
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -556,18 +556,19 @@ where
+         take_while_condition: &impl Fn(&C::WrappedV<V>) -> bool,
+     ) -> Vec<Guard<K, V, C, S>> {
+         let entries = this.borrow()._entries();
++        // We must not create a [Guard] while we hold `entries`, see [Self::_lock_up_to_n_first_unlocked_entries]: `K::clone` below
++        // is user code and can panic. Unwinding would then drop the guards we have so far while this thread still holds `entries`,
++        // and dropping a [Guard] locks `entries`. So we collect what the guards are made of and make them once `entries` is unlocked.
++        // If we unwind, dropping these [ReplicaOwnedMutexGuard]s and [ReplicaArc]s without calling
++        // [Self::_delete_if_unlocked_none_and_nobody_waiting_for_lock] is fine despite invariant 2C, because we hold a lock
++        // on `entries` and had that lock since the calls to [PrimaryArc::clone].
+         let mut previously_unlocked_entries = Vec::new();
+         for (key, mutex) in entries.iter() {
+             let mutex = PrimaryArc::clone(mutex);
+             match mutex.try_lock_owned() {
+                 Some(guard) => match guard.value.as_ref().map(take_while_condition) {
+                     Some(true) => {
+-                        previously_unlocked_entries.push(Self::_make_guard(
+-                            this.clone(),
+-                            key.clone(),
+-                            mutex,
+-                            guard,
+-                        ));
++                        previously_unlocked_entries.push((key.clone(), mutex, guard));
+                     }
+                     Some(false) => {
+                         // This is the entry we stop at. We must not put it into a [Guard] for that. Dropping a [Guard] locks `entries`,
+@@ -594,8 +595,13 @@ where
+             }
+         }
+ 
++        std::mem::drop(entries);
++
+         // We return a Vec and not an iterator so that we don't have to keep `entries` locked while the caller goes through the result.
+         previously_unlocked_entries
++            .into_iter()
++            .map(|(key, mutex, guard)| Self::_make_guard(this.clone(), key, mutex, guard))
++            .collect()
+     }
+ 
+     /// Locks all entries in the cache and returns their guards as a stream.

@@ -1,0 +1,1138 @@
+diff --git a/src/audit_stress.rs b/src/audit_stress.rs
+new file mode 100644
+index 0000000..46db896
+--- /dev/null
++++ b/src/audit_stress.rs
+@@ -0,0 +1,555 @@
++//! AUDIT L3: a randomized stress test with oracles for the top-level properties, run with the audit
++//! instrumentation of `utils/audit.rs` switched on (it is always on in unit tests).
++//!
++//! Threads and tokio tasks hammer one map with every locking function, with and without limits, and with
++//! cancellation (lock futures and `lock_all_entries` streams that get dropped while they wait, also after they
++//! were handed a lock). Each worker holds at most one lock while it waits for another one, so the workers can't
++//! deadlock each other.
++//!
++//! Oracles:
++//! - S1 (mutual exclusion): a flag per key that a guard sets while it exists. Two guards for one key trip it.
++//! - S2/S3 (a guard sees and changes the value of the map; no value is lost or duplicated): a shadow value per key
++//!   that is only read and written while a guard for the key exists. Each guard compares it with what it sees.
++//! - S4 (no garbage): when everything is done, the number of entries is the number of values.
++//! - S5/S6 (no deadlock, no lost wakeup): the run finishes.
++//! - the counters of the instrumentation: 2A, 2C, 3 (outside the scans), I5, PIN, I6, RC must not have fired.
++//!
++//! Run with:
++//!   AUDIT_STRESS_SECS=20 cargo test --all-features --lib audit_stress -- --nocapture --test-threads=1
++
++use crate::guard::Guard;
++use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
++use crate::tests::run_with_timeout;
++use crate::utils::audit;
++use crate::{AsyncLimit, SyncLimit};
++use futures::stream::{Stream, StreamExt};
++use std::borrow::Borrow;
++use std::future::Future;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::task::{Context, Poll, Waker};
++use std::time::Duration;
++
++const NUM_KEYS: usize = 6;
++const MAX_ENTRIES: usize = 3;
++const NUM_THREADS: usize = 3;
++const NUM_TASKS: usize = 6;
++
++struct Oracle {
++    has_guard: Vec<AtomicBool>,
++    shadow: Vec<std::sync::Mutex<Option<u64>>>,
++    stop: AtomicBool,
++    guards: AtomicUsize,
++    evicted: AtomicUsize,
++    cancelled_lock_requests: AtomicUsize,
++    cancelled_streams: AtomicUsize,
++    failed_try_locks: AtomicUsize,
++    // How often a waker of a lock request or stream of this test got called, how often that happened on a thread
++    // that held `entries` at that moment, and how often that wasn't in one of the two scans (invariant 3)
++    wakes: AtomicUsize,
++    wakes_under_entries: AtomicUsize,
++    wakes_under_entries_outside_scans: AtomicUsize,
++    next_seed: AtomicUsize,
++}
++
++impl Oracle {
++    fn new() -> Arc<Self> {
++        Arc::new(Self {
++            has_guard: (0..NUM_KEYS).map(|_| AtomicBool::new(false)).collect(),
++            shadow: (0..NUM_KEYS).map(|_| std::sync::Mutex::new(None)).collect(),
++            stop: AtomicBool::new(false),
++            guards: AtomicUsize::new(0),
++            evicted: AtomicUsize::new(0),
++            cancelled_lock_requests: AtomicUsize::new(0),
++            cancelled_streams: AtomicUsize::new(0),
++            failed_try_locks: AtomicUsize::new(0),
++            wakes: AtomicUsize::new(0),
++            wakes_under_entries: AtomicUsize::new(0),
++            wakes_under_entries_outside_scans: AtomicUsize::new(0),
++            next_seed: AtomicUsize::new(1),
++        })
++    }
++
++    fn rng(&self) -> Rng {
++        Rng(0x9E37_79B9_7F4A_7C15u64
++            .wrapping_mul(self.next_seed.fetch_add(1, Ordering::SeqCst) as u64 + 1))
++    }
++
++    fn stopped(&self) -> bool {
++        self.stop.load(Ordering::SeqCst)
++    }
++}
++
++/// A waker that notes whether the thread that calls it holds `entries` (invariant 3), and then calls `inner`
++struct SpyWaker {
++    inner: Waker,
++    oracle: Arc<Oracle>,
++}
++
++impl std::task::Wake for SpyWaker {
++    fn wake(self: Arc<Self>) {
++        self.wake_by_ref();
++    }
++
++    fn wake_by_ref(self: &Arc<Self>) {
++        self.oracle.wakes.fetch_add(1, Ordering::SeqCst);
++        if audit::entries_held() > 0 {
++            self.oracle.wakes_under_entries.fetch_add(1, Ordering::SeqCst);
++            if !audit::in_scan() {
++                self.oracle
++                    .wakes_under_entries_outside_scans
++                    .fetch_add(1, Ordering::SeqCst);
++            }
++            audit::log("WAKE", "a waker runs on a thread that holds `entries`");
++        }
++        self.inner.wake_by_ref();
++    }
++}
++
++fn spy_waker(inner: &Waker, oracle: &Arc<Oracle>) -> Waker {
++    Waker::from(Arc::new(SpyWaker {
++        inner: inner.clone(),
++        oracle: Arc::clone(oracle),
++    }))
++}
++
++/// Polls `future` with a [SpyWaker] around the waker of the task
++struct Spy<F> {
++    future: std::pin::Pin<Box<F>>,
++    oracle: Arc<Oracle>,
++}
++
++impl<F: Future> Future for Spy<F> {
++    type Output = F::Output;
++
++    fn poll(mut self: std::pin::Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
++        let waker = spy_waker(context.waker(), &self.oracle);
++        let mut context = Context::from_waker(&waker);
++        self.future.as_mut().poll(&mut context)
++    }
++}
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++
++    fn below(&mut self, n: usize) -> usize {
++        (self.next() % n as u64) as usize
++    }
++}
++
++/// What every worker does with a guard it got: check it against the oracles, change the value, drop it.
++fn use_guard<C, P>(mut guard: Guard<usize, u64, C, P>, oracle: &Oracle, rng: &mut Rng, evict: bool)
++where
++    C: LockableMapConfig + Clone,
++    P: Borrow<LockableMapImpl<usize, u64, C>>,
++{
++    let key = *guard.key();
++    assert!(
++        !oracle.has_guard[key].swap(true, Ordering::SeqCst),
++        "S1 violated: two guards for key {key} at the same time"
++    );
++    {
++        let mut shadow = oracle.shadow[key]
++            .try_lock()
++            .expect("S1 violated: somebody else is using the value of this key");
++        assert_eq!(
++            *shadow,
++            guard.value().copied(),
++            "S2/S3 violated: the guard for key {key} doesn't show the value that the last guard left behind"
++        );
++        if evict {
++            assert!(shadow.is_some(), "on_evict got an entry without value");
++            oracle.evicted.fetch_add(1, Ordering::SeqCst);
++        }
++        match if evict { 1 } else { rng.below(6) } {
++            0 => {
++                let value = rng.next();
++                assert_eq!(*shadow, guard.insert(value));
++                *shadow = Some(value);
++            }
++            1 => {
++                assert_eq!(*shadow, guard.remove());
++                *shadow = None;
++            }
++            2 => {
++                let value = rng.next();
++                let value = *guard.value_or_insert_with(|| value);
++                if shadow.is_none() {
++                    *shadow = Some(value);
++                }
++                assert_eq!(*shadow, Some(value));
++            }
++            3 => {
++                if let Some(value) = guard.value_mut() {
++                    *value = value.wrapping_add(1);
++                    *shadow = Some(*value);
++                }
++            }
++            _ => {}
++        }
++        if rng.below(4) == 0 {
++            std::thread::yield_now();
++        }
++        assert_eq!(*shadow, guard.value().copied());
++    }
++    oracle.guards.fetch_add(1, Ordering::SeqCst);
++    assert!(oracle.has_guard[key].swap(false, Ordering::SeqCst));
++    std::mem::drop(guard);
++}
++
++fn spin(rng: &mut Rng) {
++    for _ in 0..rng.below(200) {
++        std::hint::spin_loop();
++    }
++    if rng.below(8) == 0 {
++        std::thread::yield_now();
++    }
++}
++
++/// A limit for the async locking functions whose `on_evict` removes the entries it gets
++macro_rules! async_limit {
++    ($map_type:ty, $oracle:expr) => {{
++        let oracle = Arc::clone($oracle);
++        AsyncLimit::SoftLimit {
++            max_entries: MAX_ENTRIES.try_into().unwrap(),
++            on_evict: move |guards: Vec<<$map_type as crate::Lockable<usize, u64>>::OwnedGuard>| {
++                let oracle = Arc::clone(&oracle);
++                async move {
++                    let mut rng = oracle.rng();
++                    for guard in guards {
++                        if rng.below(3) == 0 {
++                            // A place where the locking call can get cancelled while it evicts
++                            tokio::task::yield_now().await;
++                        }
++                        use_guard(guard, &oracle, &mut rng, true);
++                    }
++                    Ok::<(), !>(())
++                }
++            },
++        }
++    }};
++}
++
++macro_rules! instantiate_stress_test {
++    ($test_name:ident, $map_type:ident, $scan:expr) => {
++        #[test]
++        fn $test_name() {
++            type Map = crate::$map_type<usize, u64>;
++
++            fn sync_limit(
++                oracle: &Arc<Oracle>,
++            ) -> SyncLimit<
++                usize,
++                u64,
++                <Map as HasConfig>::Config,
++                Arc<Map>,
++                !,
++                impl FnMut(Vec<<Map as crate::Lockable<usize, u64>>::OwnedGuard>) -> Result<(), !>,
++            > {
++                let oracle = Arc::clone(oracle);
++                SyncLimit::SoftLimit {
++                    max_entries: MAX_ENTRIES.try_into().unwrap(),
++                    on_evict: move |guards| {
++                        let mut rng = oracle.rng();
++                        for guard in guards {
++                            use_guard(guard, &oracle, &mut rng, true);
++                        }
++                        Ok(())
++                    },
++                }
++            }
++
++            fn thread_worker(map: Arc<Map>, oracle: Arc<Oracle>) {
++                let mut rng = oracle.rng();
++                let waker = spy_waker(Waker::noop(), &oracle);
++                let mut context = Context::from_waker(&waker);
++                while !oracle.stopped() {
++                    let key = rng.below(NUM_KEYS);
++                    match rng.below(9) {
++                        0 => {
++                            let Ok(guard) = map.blocking_lock_owned(key, SyncLimit::no_limit());
++                            use_guard(guard, &oracle, &mut rng, false);
++                        }
++                        1 => {
++                            let Ok(guard) = map.blocking_lock_owned(key, sync_limit(&oracle));
++                            use_guard(guard, &oracle, &mut rng, false);
++                        }
++                        2 => match map.try_lock_owned(key, SyncLimit::no_limit()) {
++                            Ok(Some(guard)) => use_guard(guard, &oracle, &mut rng, false),
++                            Ok(None) => {
++                                oracle.failed_try_locks.fetch_add(1, Ordering::SeqCst);
++                            }
++                        },
++                        3 => match map.try_lock_owned(key, sync_limit(&oracle)) {
++                            Ok(Some(guard)) => use_guard(guard, &oracle, &mut rng, false),
++                            Ok(None) => {
++                                oracle.failed_try_locks.fetch_add(1, Ordering::SeqCst);
++                            }
++                        },
++                        4 | 5 => {
++                            // A lock request that gets polled by hand: once, then it either gets dropped, maybe
++                            // after the lock was handed to it, or polled again.
++                            let mut request =
++                                Box::pin(map.async_lock_owned(key, AsyncLimit::no_limit()));
++                            let mut polls_left = rng.below(4);
++                            loop {
++                                match request.as_mut().poll(&mut context) {
++                                    Poll::Ready(Ok(guard)) => {
++                                        use_guard(guard, &oracle, &mut rng, false);
++                                        break;
++                                    }
++                                    Poll::Pending => {
++                                        spin(&mut rng);
++                                        if polls_left == 0 {
++                                            oracle.cancelled_lock_requests.fetch_add(1, Ordering::SeqCst);
++                                            break;
++                                        }
++                                        polls_left -= 1;
++                                    }
++                                }
++                            }
++                            std::mem::drop(request);
++                        }
++                        6 => {
++                            // A stream that gets polled by hand and dropped at some point
++                            let mut stream = Box::pin(map.lock_all_entries_owned());
++                            let Poll::Ready(stream) = stream.as_mut().poll(&mut context) else {
++                                panic!("lock_all_entries_owned doesn't wait for anything");
++                            };
++                            let mut stream = Box::pin(stream);
++                            let mut polls_left = rng.below(2 * NUM_KEYS);
++                            loop {
++                                match stream.as_mut().poll_next(&mut context) {
++                                    Poll::Ready(Some(guard)) => {
++                                        use_guard(guard, &oracle, &mut rng, false)
++                                    }
++                                    Poll::Ready(None) => break,
++                                    Poll::Pending => spin(&mut rng),
++                                }
++                                if polls_left == 0 {
++                                    oracle.cancelled_streams.fetch_add(1, Ordering::SeqCst);
++                                    break;
++                                }
++                                polls_left -= 1;
++                            }
++                            std::mem::drop(stream);
++                        }
++                        7 => {
++                            assert!(map.num_entries_or_locked() <= NUM_KEYS);
++                            assert!(map.keys_with_entries_or_locked().len() <= NUM_KEYS);
++                        }
++                        _ => {
++                            #[allow(clippy::redundant_closure_call)]
++                            ($scan)(&map, &oracle, &mut rng);
++                        }
++                    }
++                }
++            }
++
++            async fn task_worker(map: Arc<Map>, oracle: Arc<Oracle>) {
++                let mut rng = oracle.rng();
++                while !oracle.stopped() {
++                    let key = rng.below(NUM_KEYS);
++                    match rng.below(7) {
++                        0 => {
++                            let Ok(guard) = map.async_lock_owned(key, AsyncLimit::no_limit()).await;
++                            use_guard(guard, &oracle, &mut rng, false);
++                        }
++                        1 => {
++                            let timeout = Duration::from_micros(rng.below(300) as u64);
++                            let request = map.async_lock_owned(key, AsyncLimit::no_limit());
++                            match tokio::time::timeout(timeout, request).await {
++                                Ok(Ok(guard)) => use_guard(guard, &oracle, &mut rng, false),
++                                Err(_) => {
++                                    oracle.cancelled_lock_requests.fetch_add(1, Ordering::SeqCst);
++                                }
++                            }
++                        }
++                        2 => {
++                            let timeout = Duration::from_micros(rng.below(300) as u64);
++                            let request = map.async_lock_owned(key, async_limit!(Map, &oracle));
++                            match tokio::time::timeout(timeout, request).await {
++                                Ok(Ok(guard)) => use_guard(guard, &oracle, &mut rng, false),
++                                Err(_) => {
++                                    oracle.cancelled_lock_requests.fetch_add(1, Ordering::SeqCst);
++                                }
++                            }
++                        }
++                        3 => {
++                            let Ok(guard) = map.async_lock_owned(key, async_limit!(Map, &oracle)).await;
++                            use_guard(guard, &oracle, &mut rng, false);
++                        }
++                        4 => match map.try_lock_owned_async(key, async_limit!(Map, &oracle)).await {
++                            Ok(Some(guard)) => use_guard(guard, &oracle, &mut rng, false),
++                            Ok(None) => {
++                                oracle.failed_try_locks.fetch_add(1, Ordering::SeqCst);
++                            }
++                        },
++                        5 => {
++                            let mut stream = Box::pin(map.lock_all_entries_owned().await);
++                            let mut items_left = rng.below(NUM_KEYS + 1);
++                            loop {
++                                if items_left == 0 {
++                                    oracle.cancelled_streams.fetch_add(1, Ordering::SeqCst);
++                                    break;
++                                }
++                                items_left -= 1;
++                                let timeout = Duration::from_micros(rng.below(500) as u64);
++                                match tokio::time::timeout(timeout, stream.next()).await {
++                                    Ok(Some(guard)) => use_guard(guard, &oracle, &mut rng, false),
++                                    Ok(None) => break,
++                                    Err(_) => {
++                                        oracle.cancelled_streams.fetch_add(1, Ordering::SeqCst);
++                                        break;
++                                    }
++                                }
++                            }
++                            std::mem::drop(stream);
++                        }
++                        _ => tokio::task::yield_now().await,
++                    }
++                }
++            }
++
++            let seconds: u64 = std::env::var("AUDIT_STRESS_SECS")
++                .ok()
++                .and_then(|seconds| seconds.parse().ok())
++                .unwrap_or(5);
++            let violations_before = audit::counters();
++
++            let (map, oracle) = run_with_timeout(Duration::from_secs(seconds + 120), move || {
++                let map = Arc::new(Map::new());
++                let oracle = Oracle::new();
++                let runtime = tokio::runtime::Builder::new_multi_thread()
++                    .worker_threads(2)
++                    .enable_time()
++                    .build()
++                    .unwrap();
++                let tasks: Vec<_> = (0..NUM_TASKS)
++                    .map(|_| {
++                        runtime.spawn(Spy {
++                            future: Box::pin(task_worker(Arc::clone(&map), Arc::clone(&oracle))),
++                            oracle: Arc::clone(&oracle),
++                        })
++                    })
++                    .collect();
++                let threads: Vec<_> = (0..NUM_THREADS)
++                    .map(|_| {
++                        let map = Arc::clone(&map);
++                        let oracle = Arc::clone(&oracle);
++                        std::thread::spawn(move || thread_worker(map, oracle))
++                    })
++                    .collect();
++
++                std::thread::sleep(Duration::from_secs(seconds));
++                oracle.stop.store(true, Ordering::SeqCst);
++
++                for thread in threads {
++                    thread.join().expect("A thread of the stress test panicked");
++                }
++                runtime.block_on(async {
++                    for task in tasks {
++                        task.await.expect("A task of the stress test panicked");
++                    }
++                });
++                std::mem::drop(runtime);
++                (map, oracle)
++            });
++
++            // Everything is done: nobody has a guard, a lock request or a stream
++            let shadow: Vec<Option<u64>> = oracle
++                .shadow
++                .iter()
++                .map(|value| *value.lock().unwrap())
++                .collect();
++            let num_values = shadow.iter().filter(|value| value.is_some()).count();
++            assert_eq!(
++                num_values,
++                map.num_entries_or_locked(),
++                "S4 violated: the map has entries that have no value and that nobody references"
++            );
++            let map = Arc::try_unwrap(map)
++                .unwrap_or_else(|_| panic!("Somebody still has a reference to the map"));
++            let mut entries: Vec<(usize, u64)> = map.into_entries_unordered().collect();
++            entries.sort();
++            let expected: Vec<(usize, u64)> = shadow
++                .iter()
++                .enumerate()
++                .filter_map(|(key, value)| value.map(|value| (key, value)))
++                .collect();
++            assert_eq!(expected, entries, "S3 violated: the map doesn't have the values that the guards left behind");
++
++            let violations_after = audit::counters();
++            println!(
++                "{}: {seconds} s, guards={} evicted={} cancelled_lock_requests={} cancelled_streams={} failed_try_locks={} values_left={num_values}",
++                stringify!($test_name),
++                oracle.guards.load(Ordering::SeqCst),
++                oracle.evicted.load(Ordering::SeqCst),
++                oracle.cancelled_lock_requests.load(Ordering::SeqCst),
++                oracle.cancelled_streams.load(Ordering::SeqCst),
++                oracle.failed_try_locks.load(Ordering::SeqCst),
++            );
++            println!(
++                "    wakes={} wakes_under_entries={} wakes_under_entries_outside_scans={}",
++                oracle.wakes.load(Ordering::SeqCst),
++                oracle.wakes_under_entries.load(Ordering::SeqCst),
++                oracle.wakes_under_entries_outside_scans.load(Ordering::SeqCst),
++            );
++            assert_eq!(
++                0,
++                oracle.wakes_under_entries_outside_scans.load(Ordering::SeqCst),
++                "Invariant 3 violated outside of the scans: a waker ran under `entries`"
++            );
++            for ((name, before), (_, after)) in violations_before.iter().zip(&violations_after) {
++                println!("    {name}: +{}", after - before);
++                // The scans unlock entries while they hold `entries`, see the TODO in invariant 3
++                if name.starts_with("VIOLATED") && *name != "VIOLATED_3_IN_SCAN" {
++                    assert_eq!(before, after, "{name} fired during the stress test");
++                }
++            }
++        }
++    };
++}
++
++/// The type of the config of a map, which the type of a limit needs
++trait HasConfig {
++    type Config: LockableMapConfig + Clone;
++}
++
++impl HasConfig for crate::LockableHashMap<usize, u64> {
++    type Config = crate::lockable_hash_map::LockableHashMapConfig;
++}
++
++#[cfg(feature = "lru")]
++impl HasConfig for crate::LockableLruCache<usize, u64> {
++    type Config = crate::lockable_lru_cache::LockableLruCacheConfig<crate::utils::time::RealTime>;
++}
++
++instantiate_stress_test!(
++    stress_lockable_hash_map,
++    LockableHashMap,
++    |_map: &Arc<Map>, _oracle: &Arc<Oracle>, _rng: &mut Rng| {}
++);
++
++#[cfg(feature = "lru")]
++instantiate_stress_test!(
++    stress_lockable_lru_cache,
++    LockableLruCache,
++    |map: &Arc<Map>, oracle: &Arc<Oracle>, rng: &mut Rng| {
++        // The other scan: all guards exist at the same time
++        let duration = Duration::from_micros(rng.below(50) as u64);
++        let guards: Vec<_> = map
++            .lock_entries_unlocked_for_at_least_owned(duration)
++            .collect();
++        for guard in guards {
++            use_guard(guard, oracle, rng, false);
++        }
++    }
++);
+diff --git a/src/lib.rs b/src/lib.rs
+index 2de767b..c1c634e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -151,3 +151,20 @@ pub use lockable_lru_cache::LockableLruCache;
+ pub use lockable_trait::Lockable;
+ pub use lockpool::{LockPool, LockPoolGuard};
+ pub use utils::never::InfallibleUnwrap;
++
++// AUDIT L3
++#[cfg(test)]
++mod audit_stress;
++
++// AUDIT L3
++#[cfg(test)]
++mod zzzz_audit {
++    use crate::utils::audit;
++
++    /// With `--test-threads=1`, tests run in the order of their names, so this one runs last and writes the final
++    /// counters of the audit instrumentation to the log.
++    #[test]
++    fn zzzz_dump_counters() {
++        audit::dump_counters("final");
++    }
++}
+diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
+index 0442bc9..8e39aa8 100644
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -170,6 +170,9 @@ where
+     }
+ 
+     fn _entries(&self) -> EntriesGuard<'_, K, V, C> {
++        // AUDIT L3
++        #[cfg(any(test, feature = "slow_assertions"))]
++        crate::utils::audit::about_to_lock_entries("_entries");
+         EntriesGuard::new(self.entries
+             .lock()
+             .expect("The global mutex protecting the LockableCache is poisoned. This shouldn't happen since there shouldn't be any user code running while this lock is held so no thread should ever panic with it"))
+@@ -181,6 +184,9 @@ where
+     /// already. A second panic would abort the process, so this returns `None` then and the caller skips its
+     /// cleanup. Nobody can use a poisoned map anymore.
+     fn _entries_for_drop(&self) -> Option<EntriesGuard<'_, K, V, C>> {
++        // AUDIT L3
++        #[cfg(any(test, feature = "slow_assertions"))]
++        crate::utils::audit::about_to_lock_entries("_entries_for_drop");
+         if std::thread::panicking() {
+             match self.entries.lock() {
+                 Ok(entries) => Some(EntriesGuard::new(entries)),
+@@ -555,6 +561,9 @@ where
+         this: S,
+         take_while_condition: &impl Fn(&C::WrappedV<V>) -> bool,
+     ) -> Vec<Guard<K, V, C, S>> {
++        // AUDIT L3
++        #[cfg(any(test, feature = "slow_assertions"))]
++        let _scan = crate::utils::audit::ScanMark::new();
+         let entries = this.borrow()._entries();
+         let mut previously_unlocked_entries = Vec::new();
+         for (key, mutex) in entries.iter() {
+@@ -663,8 +672,14 @@ where
+             #[cfg(test)]
+             run_hook_before_unlock_locks_entries();
+             if let Some(mut entries) = this._entries_for_drop()
+-                && handle.mutex().num_replicas() == OUR_REFERENCES
++                && Self::_audit_decision(
++                    handle.mutex(),
++                    handle.mutex().num_replicas() == OUR_REFERENCES,
++                    "_unlock",
++                )
+             {
++                // AUDIT L3
++                Self::_audit_pin(&entries, &handle.key, handle.mutex(), "_unlock");
+                 let entry_carries_a_value = guard.value.is_some();
+                 std::mem::drop(guard);
+                 std::mem::drop(handle.mutex.take());
+@@ -698,7 +713,11 @@ where
+         // We have a lock on `entries` and invariant 2A ensures that no other threads or tasks can currently
+         // create a [ReplicaArc] for this entry, and a temporary clone can only be made by somebody who has one. This means that
+         // if num_replicas == 1, we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
+-        if entry.num_replicas() == 1 {
++        if Self::_audit_decision(
++            &entry,
++            entry.num_replicas() == 1,
++            "_delete_if_unlocked_none_and_nobody_waiting_for_lock",
++        ) {
+             // Nobody else has the entry locked or waits for it. So locking it can't fail, and unlocking it again
+             // doesn't wake anybody (invariant 3).
+             let locked = entry
+@@ -719,11 +738,60 @@ where
+         }
+     }
+ 
++    /// AUDIT L3: Records whether `nobody_else_by_refcount`, which the caller got from the reference count of the entry
++    /// of `own_replica`, agrees with the number of [ReplicaArc]s that exist. Returns `nobody_else_by_refcount`.
++    #[inline]
++    fn _audit_decision(
++        own_replica: &EntryReplica<C::WrappedV<V>>,
++        nobody_else_by_refcount: bool,
++        how: &str,
++    ) -> bool {
++        #[cfg(any(test, feature = "slow_assertions"))]
++        crate::utils::audit::decision_checked(
++            own_replica.as_ptr() as *const () as usize,
++            nobody_else_by_refcount,
++            1,
++            how,
++        );
++        #[cfg(not(any(test, feature = "slow_assertions")))]
++        let _ = (own_replica, how);
++        nobody_else_by_refcount
++    }
++
++    /// AUDIT L3: Records whether the entry that the map has for `key` is the entry of `replica`.
++    #[inline]
++    fn _audit_pin(
++        entries: &EntriesGuard<'_, K, V, C>,
++        key: &K,
++        replica: &EntryReplica<C::WrappedV<V>>,
++        how: &str,
++    ) {
++        #[cfg(any(test, feature = "slow_assertions"))]
++        if !std::thread::panicking() {
++            // The lookup calls into the key type, which panics on purpose in some tests
++            let holds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                entries
++                    .peek(key)
++                    .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), replica.as_ptr()))
++            }));
++            if let Ok(holds) = holds {
++                crate::utils::audit::pin_checked(holds, how);
++            }
++        }
++        #[cfg(not(any(test, feature = "slow_assertions")))]
++        let _ = (entries, key, replica, how);
++    }
++
+     pub fn into_entries_unordered(self) -> impl Iterator<Item = (K, C::WrappedV<V>)> {
+         let entries: C::MapImpl<K, V> = self.entries.into_inner().expect("Lock poisoned");
+ 
+         #[cfg(any(test, feature = "slow_assertions"))]
+-        EntriesGuard::<K, V, C>::assert_invariant(&entries);
++        {
++            // AUDIT L3: The check makes [ReplicaArc]s. Nobody holds `entries` here, the map was taken out of it.
++            // For the checks of 2A and 2C, having the map to ourselves counts as holding `entries`.
++            let _held = crate::utils::audit::EntriesHeldMark::new();
++            EntriesGuard::<K, V, C>::assert_invariant(&entries);
++        }
+ 
+         // We now have exclusive access to the LockableMapImpl object. Nobody can use a Guard, an [EntryHandle] or a lock future for one of
+         // its entries anymore: The ones that borrow the map are bound to its lifetime, and the owned ones have a reference to the Arc of the
+@@ -762,6 +830,9 @@ where
+         // User code runs in this loop: the iterator can call `K::hash` and `K::eq`, and we call `K::clone`. If it
+         // panics, the entries we have locked so far get unlocked while we hold `entries`. A [Guard] would lock
+         // `entries` again for that and deadlock, so we only make the [Guard]s once the loop is done.
++        // AUDIT L3
++        #[cfg(any(test, feature = "slow_assertions"))]
++        let _scan = crate::utils::audit::ScanMark::new();
+         let mut locked = Vec::with_capacity(num_entries);
+         for (key, mutex) in entries.eviction_order() {
+             // We compare the addresses of the entries and not their keys, which would be one more call into
+@@ -900,6 +971,9 @@ where
+         self,
+         guard: ReplicaOwnedMutexGuard<EntryValue<C::WrappedV<V>>>,
+     ) -> Guard<K, V, C, S> {
++        // AUDIT L3
++        #[cfg(any(test, feature = "slow_assertions"))]
++        crate::utils::audit::guard_checked(guard.is_lock_of(self.mutex()));
+         Guard::new(self, guard)
+     }
+ }
+@@ -915,6 +989,8 @@ where
+         if let Some(mutex) = self.mutex.take() {
+             // To fulfill invariant 2C, we get the lock on `entries` first, then drop the [ReplicaArc] and clean up.
+             if let Some(mut entries) = self.map.borrow()._entries_for_drop() {
++                // AUDIT L3
++                LockableMapImpl::_audit_pin(&entries, &self.key, &mutex, "EntryHandle::drop");
+                 LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
+                     &mut entries,
+                     &self.key,
+@@ -1061,6 +1137,9 @@ where
+     C: LockableMapConfig + Clone,
+ {
+     entries: std::sync::MutexGuard<'a, C::MapImpl<K, V>>,
++    // AUDIT L3: gets dropped after `entries`
++    #[cfg(any(test, feature = "slow_assertions"))]
++    _held: crate::utils::audit::EntriesHeldMark,
+     _k: PhantomData<K>,
+     _v: PhantomData<V>,
+     _c: PhantomData<C>,
+@@ -1073,11 +1152,17 @@ where
+ {
+     #[track_caller]
+     fn new(entries: std::sync::MutexGuard<'a, C::MapImpl<K, V>>) -> Self {
++        // AUDIT L3: declared after `entries`, so if the check below panics, it gets dropped before `entries`.
++        #[cfg(any(test, feature = "slow_assertions"))]
++        let _held = crate::utils::audit::EntriesHeldMark::new();
++
+         #[cfg(any(test, feature = "slow_assertions"))]
+         Self::assert_invariant(&entries);
+ 
+         Self {
+             entries,
++            #[cfg(any(test, feature = "slow_assertions"))]
++            _held,
+             _k: PhantomData,
+             _v: PhantomData,
+             _c: PhantomData,
+@@ -1089,6 +1174,13 @@ where
+     fn assert_invariant(entries: &C::MapImpl<K, V>) {
+         MapLike::assert_invariant(entries);
+         for (_key, entry) in entries.iter() {
++            // AUDIT L3
++            crate::utils::audit::decision_checked(
++                entry.as_ptr() as *const () as usize,
++                entry.num_replicas() == 0,
++                0,
++                "EntriesGuard::assert_invariant",
++            );
+             if entry.num_replicas() == 0 {
+                 let replica = PrimaryArc::clone(entry);
+                 let Ok(guard) = replica.try_lock() else {
+diff --git a/src/utils/audit.rs b/src/utils/audit.rs
+new file mode 100644
+index 0000000..fa614d3
+--- /dev/null
++++ b/src/utils/audit.rs
+@@ -0,0 +1,255 @@
++//! AUDIT L3 INSTRUMENTATION (not part of the crate at HEAD).
++//!
++//! Runtime checks for the invariants that `slow_assertions` doesn't check. Every check only records: it appends
++//! a line to the file named by the environment variable `LOCKABLE_AUDIT_LOG` and bumps a counter. It never panics
++//! and never changes what the map does.
++//!
++//! Checked:
++//! - 2A:  a [ReplicaArc] is only created by a thread that holds `entries`
++//! - 2C:  a [ReplicaArc] is only dropped by a thread that holds `entries`
++//! - 3:   an entry isn't unlocked by a thread that holds `entries` while somebody else has a [ReplicaArc] for it
++//!        (recorded separately for the two scans, which the TODO in invariant 3 documents, and for everything else)
++//! - I5:  a thread that holds `entries` doesn't lock `entries` again (self-deadlock)
++//! - PIN: when an [EntryHandle] gives up its [ReplicaArc], the entry that the map has for the handle's key is the
++//!        entry of that [ReplicaArc] (the converse of invariant 2)
++//! - I6:  the lock that a [Guard] holds is the lock of the entry its [EntryHandle] references
++//! - RC:  at the places where the map decides from `num_replicas()`, the decision "nobody else has a reference"
++//!        agrees with a ghost count of the [ReplicaArc]s that exist for the entry
++#![allow(dead_code)]
++
++use std::cell::Cell;
++use std::collections::HashMap;
++use std::io::Write;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++thread_local! {
++    /// The number of locks on `entries` (of any map) that the current thread holds
++    static ENTRIES_HELD: Cell<usize> = const { Cell::new(0) };
++    /// > 0 while the current thread runs one of the two scans
++    static IN_SCAN: Cell<usize> = const { Cell::new(0) };
++}
++
++/// Ghost state: the number of [ReplicaArc]s that exist for each entry, by the address of the entry
++static GHOST_REPLICAS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
++
++static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
++
++macro_rules! counters {
++    ($($name:ident),+) => {
++        $(pub static $name: AtomicUsize = AtomicUsize::new(0);)+
++        pub fn counters() -> Vec<(&'static str, usize)> {
++            vec![$((stringify!($name), $name.load(Ordering::SeqCst))),+]
++        }
++    };
++}
++
++counters!(
++    CHECKED_2A,
++    VIOLATED_2A,
++    CHECKED_2C,
++    VIOLATED_2C,
++    VIOLATED_2C_WHILE_PANICKING,
++    CHECKED_3,
++    VIOLATED_3_IN_SCAN,
++    VIOLATED_3_ELSEWHERE,
++    CHECKED_I5,
++    VIOLATED_I5,
++    CHECKED_PIN,
++    VIOLATED_PIN,
++    CHECKED_I6,
++    VIOLATED_I6,
++    CHECKED_RC,
++    VIOLATED_RC
++);
++
++pub fn log(class: &str, detail: &str) {
++    let Ok(path) = std::env::var("LOCKABLE_AUDIT_LOG") else {
++        return;
++    };
++    let thread = std::thread::current();
++    let line = format!(
++        "{class}|thread={}|panicking={}|in_scan={}|{detail}\n",
++        thread.name().unwrap_or("<unnamed>"),
++        std::thread::panicking(),
++        in_scan(),
++    );
++    let mut file = LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++    if file.is_none() {
++        *file = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(path)
++            .ok();
++    }
++    if let Some(file) = file.as_mut() {
++        let _ = file.write_all(line.as_bytes());
++        let _ = file.flush();
++    }
++}
++
++pub fn dump_counters(label: &str) {
++    let counters = counters()
++        .into_iter()
++        .map(|(name, value)| format!("{name}={value}"))
++        .collect::<Vec<_>>()
++        .join(" ");
++    log("COUNTERS", &format!("{label} {counters}"));
++}
++
++pub fn entries_held() -> usize {
++    ENTRIES_HELD.with(|held| held.get())
++}
++
++pub fn in_scan() -> bool {
++    IN_SCAN.with(|in_scan| in_scan.get()) > 0
++}
++
++/// Exists for as long as the current thread holds a lock on `entries`
++pub struct EntriesHeldMark(());
++
++impl EntriesHeldMark {
++    pub fn new() -> Self {
++        ENTRIES_HELD.with(|held| held.set(held.get() + 1));
++        Self(())
++    }
++}
++
++impl Drop for EntriesHeldMark {
++    fn drop(&mut self) {
++        ENTRIES_HELD.with(|held| held.set(held.get() - 1));
++    }
++}
++
++/// Exists for as long as the current thread runs one of the two scans
++pub struct ScanMark(());
++
++impl ScanMark {
++    pub fn new() -> Self {
++        IN_SCAN.with(|in_scan| in_scan.set(in_scan.get() + 1));
++        Self(())
++    }
++}
++
++impl Drop for ScanMark {
++    fn drop(&mut self) {
++        IN_SCAN.with(|in_scan| in_scan.set(in_scan.get() - 1));
++    }
++}
++
++fn with_ghost<R>(f: impl FnOnce(&mut HashMap<usize, usize>) -> R) -> R {
++    let mut ghost = GHOST_REPLICAS
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
++    f(ghost.get_or_insert_with(HashMap::new))
++}
++
++/// The number of [ReplicaArc]s that exist for the entry at `address`
++pub fn ghost_replicas(address: usize) -> usize {
++    with_ghost(|ghost| ghost.get(&address).copied().unwrap_or(0))
++}
++
++/// Called by [PrimaryArc::clone]
++pub fn replica_created(address: usize) {
++    with_ghost(|ghost| *ghost.entry(address).or_insert(0) += 1);
++    CHECKED_2A.fetch_add(1, Ordering::SeqCst);
++    if entries_held() == 0 {
++        VIOLATED_2A.fetch_add(1, Ordering::SeqCst);
++        log("2A", "a ReplicaArc was created by a thread that doesn't hold `entries`");
++    }
++}
++
++/// Called when a [ReplicaArc] gets dropped
++pub fn replica_dropped(address: usize) {
++    with_ghost(|ghost| {
++        let count = ghost.get_mut(&address).expect("ghost count underflow");
++        *count -= 1;
++        if *count == 0 {
++            ghost.remove(&address);
++        }
++    });
++    CHECKED_2C.fetch_add(1, Ordering::SeqCst);
++    if entries_held() == 0 {
++        if std::thread::panicking() {
++            VIOLATED_2C_WHILE_PANICKING.fetch_add(1, Ordering::SeqCst);
++        } else {
++            VIOLATED_2C.fetch_add(1, Ordering::SeqCst);
++        }
++        log("2C", "a ReplicaArc was dropped by a thread that doesn't hold `entries`");
++    }
++}
++
++/// Called when the lock of the entry at `address` gets released. `own_replicas` is the number of [ReplicaArc]s
++/// that belong to whoever releases the lock.
++pub fn entry_unlocked(address: usize, own_replicas: usize, how: &str) {
++    if entries_held() == 0 {
++        return;
++    }
++    CHECKED_3.fetch_add(1, Ordering::SeqCst);
++    let replicas = ghost_replicas(address);
++    if replicas > own_replicas {
++        if in_scan() {
++            VIOLATED_3_IN_SCAN.fetch_add(1, Ordering::SeqCst);
++        } else {
++            VIOLATED_3_ELSEWHERE.fetch_add(1, Ordering::SeqCst);
++        }
++        log(
++            "3",
++            &format!(
++                "an entry was unlocked ({how}) by a thread that holds `entries` while {} other ReplicaArc(s) exist for it",
++                replicas - own_replicas
++            ),
++        );
++    }
++}
++
++/// Called right before `entries` gets locked
++pub fn about_to_lock_entries(how: &str) {
++    CHECKED_I5.fetch_add(1, Ordering::SeqCst);
++    if entries_held() > 0 {
++        VIOLATED_I5.fetch_add(1, Ordering::SeqCst);
++        log(
++            "I5",
++            &format!("`entries` gets locked ({how}) by a thread that holds `entries` already"),
++        );
++    }
++}
++
++/// Called with whether the entry that the map has for the key of an [EntryHandle] is the entry of its [ReplicaArc]
++pub fn pin_checked(holds: bool, how: &str) {
++    CHECKED_PIN.fetch_add(1, Ordering::SeqCst);
++    if !holds {
++        VIOLATED_PIN.fetch_add(1, Ordering::SeqCst);
++        log(
++            "PIN",
++            &format!("the map doesn't have the entry of a ReplicaArc under the key of its handle ({how})"),
++        );
++    }
++}
++
++/// Called with whether the lock of a new [Guard] is the lock of the entry of its [EntryHandle]
++pub fn guard_checked(holds: bool) {
++    CHECKED_I6.fetch_add(1, Ordering::SeqCst);
++    if !holds {
++        VIOLATED_I6.fetch_add(1, Ordering::SeqCst);
++        log("I6", "the lock of a Guard isn't the lock of the entry of its handle");
++    }
++}
++
++/// Called where the map decides whether somebody else has a reference to the entry at `address`.
++/// `decision` is what it got from the reference count of the [Arc], `own_replicas` is the number of [ReplicaArc]s
++/// that belong to whoever decides.
++pub fn decision_checked(address: usize, nobody_else_by_refcount: bool, own_replicas: usize, how: &str) {
++    CHECKED_RC.fetch_add(1, Ordering::SeqCst);
++    let replicas = ghost_replicas(address);
++    let nobody_else_by_ghost = replicas == own_replicas;
++    if nobody_else_by_refcount != nobody_else_by_ghost {
++        VIOLATED_RC.fetch_add(1, Ordering::SeqCst);
++        log(
++            "RC",
++            &format!(
++                "{how}: the reference count says nobody_else={nobody_else_by_refcount}, but {replicas} ReplicaArc(s) exist and {own_replicas} of them are our own"
++            ),
++        );
++    }
++}
+diff --git a/src/utils/mod.rs b/src/utils/mod.rs
+index c3708f2..c23a449 100644
+--- a/src/utils/mod.rs
++++ b/src/utils/mod.rs
+@@ -1,3 +1,6 @@
++// AUDIT L3
++#[cfg(any(test, feature = "slow_assertions"))]
++pub mod audit;
+ pub mod never;
+ pub mod primary_arc;
+ 
+diff --git a/src/utils/primary_arc.rs b/src/utils/primary_arc.rs
+index aef0982..48b0498 100644
+--- a/src/utils/primary_arc.rs
++++ b/src/utils/primary_arc.rs
+@@ -21,6 +21,9 @@ impl<T> PrimaryArc<T> {
+     pub fn clone(&self) -> ReplicaArc<T> {
+         #[cfg(test)]
+         NUM_REPLICAS_MADE_ON_THIS_THREAD.with(|num| num.set(num.get() + 1));
++        // AUDIT L3
++        #[cfg(any(test, feature = "slow_assertions"))]
++        super::audit::replica_created(Arc::as_ptr(&self.inner) as *const () as usize);
+         ReplicaArc {
+             inner: Arc::clone(&self.inner),
+         }
+@@ -89,6 +92,15 @@ impl<T> PrimaryArc<Mutex<T>> {
+     #[inline]
+     pub fn is_locked(&self) -> bool {
+         let is_locked = self.inner.try_lock().is_err();
++        // AUDIT L3: if the mutex wasn't locked, the line above has locked and unlocked it
++        #[cfg(any(test, feature = "slow_assertions"))]
++        if !is_locked {
++            super::audit::entry_unlocked(
++                Arc::as_ptr(&self.inner) as *const () as usize,
++                0,
++                "PrimaryArc::is_locked",
++            );
++        }
+         #[cfg(test)]
+         if !is_locked {
+             run_hook_after_is_locked_found_a_mutex_unlocked();
+@@ -141,6 +153,23 @@ impl<T> ReplicaArc<T> {
+     }
+ }
+ 
++// AUDIT L3
++#[cfg(any(test, feature = "slow_assertions"))]
++impl<T> ReplicaArc<T> {
++    /// The address of the value, see [PrimaryArc::as_ptr]
++    pub fn as_ptr(&self) -> *const T {
++        Arc::as_ptr(&self.inner)
++    }
++}
++
++// AUDIT L3
++#[cfg(any(test, feature = "slow_assertions"))]
++impl<T> Drop for ReplicaArc<T> {
++    fn drop(&mut self) {
++        super::audit::replica_dropped(Arc::as_ptr(&self.inner) as *const () as usize);
++    }
++}
++
+ impl<T> Deref for ReplicaArc<T> {
+     type Target = T;
+ 
+@@ -194,6 +223,29 @@ pub struct ReplicaOwnedMutexGuard<T> {
+     inner: OwnedMutexGuard<T>,
+ }
+ 
++// AUDIT L3
++#[cfg(any(test, feature = "slow_assertions"))]
++impl<T> ReplicaOwnedMutexGuard<T> {
++    /// Whether this is a lock of the mutex of `replica`
++    pub fn is_lock_of(&self, replica: &ReplicaArc<Mutex<T>>) -> bool {
++        Arc::ptr_eq(OwnedMutexGuard::mutex(&self.inner), &replica.inner)
++    }
++}
++
++// AUDIT L3
++#[cfg(any(test, feature = "slow_assertions"))]
++impl<T> Drop for ReplicaOwnedMutexGuard<T> {
++    fn drop(&mut self) {
++        // The mutex gets unlocked right after this, when `inner` gets dropped. Whoever has this guard has locked the
++        // mutex through one [ReplicaArc], which is their own.
++        super::audit::entry_unlocked(
++            Arc::as_ptr(OwnedMutexGuard::mutex(&self.inner)) as *const () as usize,
++            1,
++            "ReplicaOwnedMutexGuard::drop",
++        );
++    }
++}
++
+ impl<T> Deref for ReplicaOwnedMutexGuard<T> {
+     type Target = OwnedMutexGuard<T>;
+ 

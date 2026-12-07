@@ -1,0 +1,2327 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 53a2ac6..0b9129e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,10 +27,21 @@ lru = {version = "^0.19", optional = true}
+ tokio = {version = "^1.45", features = ["sync", "time"]}
+ derive_more = {version = "^2.0", features = ["display", "error"]}
+ 
++# Only with RUSTFLAGS="--cfg lockable_loom", for the model tests in tests/loom.rs. The library needs it itself
++# then, for src/utils/sync_loom.rs. Without that flag, cargo doesn't build it.
++# The flag isn't the usual `--cfg loom`, because RUSTFLAGS reach every crate of a build: a crate that depends on
++# this one and tests its own code with loom would turn our model test mode on, and tokio reacts to `loom` as well.
++[target.'cfg(lockable_loom)'.dependencies]
++loom = "0.7"
++
+ [dev-dependencies]
+ tokio = {version = "^1.45", features = ["sync", "time", "macros", "rt-multi-thread"]}
+ criterion = {version = "^0.8", features = ["async_tokio"]}
+ 
++[lints.rust]
++# `lockable_loom` isn't a cfg that rustc knows, see above
++unexpected_cfgs = {level = "warn", check-cfg = ['cfg(lockable_loom)']}
++
+ [lib]
+ # The library has no #[bench] functions. Without `bench = false`, `cargo bench` also runs the
+ # library's unit test binary, which uses the libtest harness, and passes it the arguments after
+diff --git a/loom-mutations/MUT-A.patch b/loom-mutations/MUT-A.patch
+new file mode 100644
+index 0000000..348b94a
+--- /dev/null
++++ b/loom-mutations/MUT-A.patch
+@@ -0,0 +1,15 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 763b856..651ca2d 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -664,9 +664,7 @@ where
++         if handle.mutex().num_replicas() == OUR_REFERENCES {
++             #[cfg(test)]
++             run_hook_before_unlock_locks_entries();
++-            if let Some(mut entries) = this._entries_for_drop()
++-                && handle.mutex().num_replicas() == OUR_REFERENCES
++-            {
+++            if let Some(mut entries) = this._entries_for_drop() {
++                 let entry_carries_a_value = guard.value.is_some();
++                 std::mem::drop(guard);
++                 std::mem::drop(handle.mutex.take());
+diff --git a/loom-mutations/MUT-B.patch b/loom-mutations/MUT-B.patch
+new file mode 100644
+index 0000000..d3b91d0
+--- /dev/null
++++ b/loom-mutations/MUT-B.patch
+@@ -0,0 +1,22 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 763b856..841c67f 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -914,16 +914,7 @@ where
++ {
++     #[inline]
++     fn drop(&mut self) {
++-        if let Some(mutex) = self.mutex.take() {
++-            // To fulfill invariant 2C, we get the lock on `entries` first, then drop the [ReplicaArc] and clean up.
++-            if let Some(mut entries) = self.map.borrow()._entries_for_drop() {
++-                LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
++-                    &mut entries,
++-                    &self.key,
++-                    mutex,
++-                );
++-            }
++-        }
+++        drop(self.mutex.take());
++     }
++ }
++ 
+diff --git a/loom-mutations/MUT-C.patch b/loom-mutations/MUT-C.patch
+new file mode 100644
+index 0000000..dddc4c6
+--- /dev/null
++++ b/loom-mutations/MUT-C.patch
+@@ -0,0 +1,13 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 763b856..5a2b08e 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -700,7 +700,7 @@ where
++         // We have a lock on `entries` and invariant 2A ensures that no other threads or tasks can currently
++         // create a [ReplicaArc] for this entry, and a temporary clone can only be made by somebody who has one. This means that
++         // if num_replicas == 1, we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
++-        if entry.num_replicas() == 1 {
+++        if entry.num_replicas() <= 2 {
++             // Nobody else has the entry locked or waits for it. So locking it can't fail, and unlocking it again
++             // doesn't wake anybody (invariant 3).
++             let locked = entry
+diff --git a/loom-mutations/MUT-D.patch b/loom-mutations/MUT-D.patch
+new file mode 100644
+index 0000000..4ae13d0
+--- /dev/null
++++ b/loom-mutations/MUT-D.patch
+@@ -0,0 +1,17 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 763b856..8a15f27 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -492,10 +492,9 @@ where
++             LoadOrInsertMutexResult::Existing { mutex } => {
++                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
++                 // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
++-                let handle = EntryHandle::new(this, key, mutex);
++                 // The following blocks the task until the mutex for this key is acquired.
++-                let guard = handle.mutex().lock_owned().await;
++-                Ok(handle.into_guard(guard))
+++                let guard = mutex.lock_owned().await;
+++                Ok(Self::_make_guard(this, key, mutex, guard))
++             }
++             LoadOrInsertMutexResult::Inserted { mutex, guard } => {
++                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+diff --git a/loom-mutations/run.sh b/loom-mutations/run.sh
+new file mode 100755
+index 0000000..3aba30b
+--- /dev/null
++++ b/loom-mutations/run.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Runs the loom model tests (tests/loom.rs) on the code as it is in the working tree and writes what happened to
++# the given directory: the test output, and for each model how many runs it took and whether it failed.
++#
++#     loom-mutations/run.sh <name> <output directory> [arguments for the test binary, e.g. a test name]
++#
++# To see what the model tests find in a broken map, apply one of the patches in this directory first and take it
++# away again afterwards:
++#
++#     git apply loom-mutations/MUT-A.patch
++#     loom-mutations/run.sh MUT-A /tmp/loom-results
++#     git apply -R loom-mutations/MUT-A.patch
++#
++# It never fails because of failing tests: failing tests are what it is for.
++set -u
++
++name="$1"
++out="$2"
++shift 2
++
++mkdir -p "$out"
++rm -f "$out/$name.stats"
++
++cd "$(dirname "$0")/.."
++RUSTFLAGS="--cfg lockable_loom" \
++RUST_BACKTRACE=0 \
++LOCKABLE_LOOM_TRACE=1 \
++LOCKABLE_LOOM_STATS="$out/$name.stats" \
++    timeout 1500 cargo test --release --features slow_assertions --test loom --target-dir target/loom -- "$@" \
++    > "$out/$name.log" 2>&1
++echo "cargo test exit code: $?" >> "$out/$name.log"
++
++echo "== $name: tests"
++grep -E "^test (result|.* (ok|FAILED|ignored))" "$out/$name.log"
++echo "== $name: messages of the panics"
++grep -E "P[0-9] violated|Invariant|deadlock;|Nobody else|only one who|only one with|panicked on purpose" "$out/$name.log" \
++    | sed -E 's/^ +//' | sort | uniq -c
++echo "== $name: models"
++sort "$out/$name.stats" | cut -d'|' -f2-4
+diff --git a/src/lib.rs b/src/lib.rs
+index 2de767b..eefc59e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -151,3 +151,11 @@ pub use lockable_lru_cache::LockableLruCache;
+ pub use lockable_trait::Lockable;
+ pub use lockpool::{LockPool, LockPoolGuard};
+ pub use utils::never::InfallibleUnwrap;
++
++/// What the loom model tests in `tests/loom.rs` need from the crate besides its public API.
++/// This only exists with `RUSTFLAGS="--cfg lockable_loom"`, which is only for these tests.
++#[cfg(lockable_loom)]
++#[doc(hidden)]
++pub mod loom_support {
++    pub use crate::utils::sync::support::*;
++}
+diff --git a/src/lockable_hash_map.rs b/src/lockable_hash_map.rs
+index 33ef34c..19206d4 100644
+--- a/src/lockable_hash_map.rs
++++ b/src/lockable_hash_map.rs
+@@ -5,7 +5,6 @@ use std::collections::hash_map::{self, HashMap};
+ use std::fmt::Debug;
+ use std::hash::Hash;
+ use std::sync::Arc;
+-use tokio::sync::Mutex;
+ 
+ use super::guard::Guard;
+ use super::limit::{AsyncLimit, SyncLimit};
+@@ -15,11 +14,13 @@ use super::map_like::MapLike;
+ use crate::lockable_map_impl::{Entry, EntryValue, LockableMapConfig};
+ use crate::map_like::GetOrInsertNoneResult;
+ use crate::utils::primary_arc::{PrimaryArc, WeakArc};
++// [tokio::sync::Mutex], except in the loom model tests, see there
++use crate::utils::sync::Mutex;
+ 
+ /// The map behind a [LockableHashMap]: a [HashMap] that also knows in which order its entries were inserted,
+ /// which is the order in which a limit evicts them.
+ pub struct HashMapWithInsertionOrder<K, V> {
+-    entries: HashMap<K, Entry<V>>,
++    entries: EntryMap<K, V>,
+     /// `None` until the first call of [MapLike::track_eviction_order], so that a map that never gets locked with a
+     /// limit doesn't pay for it.
+     ///
+@@ -37,6 +38,16 @@ pub struct HashMapWithInsertionOrder<K, V> {
+ 
+ type InsertionOrder<K, V> = VecDeque<(K, WeakArc<Mutex<EntryValue<V>>>)>;
+ 
++#[cfg(not(lockable_loom))]
++type EntryMap<K, V> = HashMap<K, Entry<V>>;
++
++/// In the loom model tests, the map has a hasher without a random seed. loom runs a test many times and needs each
++/// run to do the same if the threads are scheduled the same way, and a [HashMap] with the default hasher has
++/// another iteration order each time.
++#[cfg(lockable_loom)]
++type EntryMap<K, V> =
++    HashMap<K, Entry<V>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
++
+ /// So that a map with few entries doesn't go through its whole queue on every other [MapLike::remove]
+ const MAX_EXTRA_STALE_ITEMS: usize = 16;
+ 
+@@ -52,7 +63,7 @@ where
+ 
+     fn new() -> Self {
+         Self {
+-            entries: HashMap::new(),
++            entries: EntryMap::default(),
+             insertion_order: None,
+         }
+     }
+@@ -174,7 +185,7 @@ impl<K, V> IntoIterator for HashMapWithInsertionOrder<K, V> {
+ /// without a lookup in the map. The other entries are locked, or somebody is about to lock them or has just
+ /// unlocked them and hasn't done the cleanup yet. They come last, in the order of the [HashMap].
+ struct InsertionOrderIter<'a, K, V> {
+-    entries: &'a HashMap<K, Entry<V>>,
++    entries: &'a EntryMap<K, V>,
+     insertion_order: &'a mut InsertionOrder<K, V>,
+     /// The number of items at the front that the iterator hasn't taken yet
+     num_unvisited: usize,
+diff --git a/src/lockable_lru_cache.rs b/src/lockable_lru_cache.rs
+index fb7d4b5..dc75c6d 100644
+--- a/src/lockable_lru_cache.rs
++++ b/src/lockable_lru_cache.rs
+@@ -5,11 +5,12 @@ use std::fmt::Debug;
+ use std::hash::Hash;
+ use std::iter::Rev;
+ use std::sync::Arc;
+-use tokio::sync::Mutex;
+ use tokio::time::{Duration, Instant};
+ 
+ use crate::lockable_map_impl::{Entry, EntryValue, LockableMapConfig};
+ use crate::utils::primary_arc::PrimaryArc;
++// [tokio::sync::Mutex], except in the loom model tests, see there
++use crate::utils::sync::Mutex;
+ 
+ use super::guard::Guard;
+ use super::limit::{AsyncLimit, SyncLimit};
+diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
+index 0442bc9..2835531 100644
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -12,6 +12,8 @@ use super::limit::{AsyncLimit, SyncLimit};
+ use super::map_like::{GetOrInsertNoneResult, MapLike};
+ use super::utils::primary_arc::PrimaryArc;
+ use crate::utils::primary_arc::{ReplicaArc, ReplicaOwnedMutexGuard};
++// [tokio::sync::Mutex], [std::sync::Mutex] and [std::sync::MutexGuard], except in the loom model tests, see there
++use crate::utils::sync::{Mutex, StdMutex, StdMutexGuard};
+ 
+ // TODO Does it make sense to make the inner Mutex (i.e. tokio::sync::Mutex) a template parameter with a Mutex trait? It could allow user code to select std::sync::Mutex if they don't need the async_lock functions, or maybe even use their own mutex type if we make the trait public.
+ 
+@@ -43,10 +45,10 @@ pub struct EntryValue<V> {
+     pub(super) value: Option<V>,
+ }
+ 
+-pub(super) type Entry<V> = PrimaryArc<tokio::sync::Mutex<EntryValue<V>>>;
++pub(super) type Entry<V> = PrimaryArc<Mutex<EntryValue<V>>>;
+ 
+ /// A reference to an [Entry], see invariant 2 in [LockableMapImpl].
+-type EntryReplica<V> = ReplicaArc<tokio::sync::Mutex<EntryValue<V>>>;
++type EntryReplica<V> = ReplicaArc<Mutex<EntryValue<V>>>;
+ 
+ /// A reference to an [Entry] and the result of locking the entry through it.
+ type LockedEntry<V> = (EntryReplica<V>, ReplicaOwnedMutexGuard<EntryValue<V>>);
+@@ -95,7 +97,7 @@ where
+     //           `entries`. A lock request that looked such an entry up before can start to wait for it in that moment, and its waker then runs under `entries`.
+     //           The same happens to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::hash`, `K::eq` or `K::clone`
+     //           panics in its loop.
+-    entries: std::sync::Mutex<C::MapImpl<K, V>>,
++    entries: StdMutex<C::MapImpl<K, V>>,
+ 
+     config: C,
+     // The keys and values of the map only live in `entries`, so the map is `Send` and `Sync` if they are `Send` (and `C`
+@@ -122,7 +124,7 @@ where
+     #[inline]
+     pub fn new(config: C) -> Self {
+         Self {
+-            entries: std::sync::Mutex::new(C::MapImpl::<K, V>::new()),
++            entries: StdMutex::new(C::MapImpl::<K, V>::new()),
+             config,
+         }
+     }
+@@ -757,7 +759,7 @@ where
+         this: &S,
+         entries: &mut EntriesGuard<'_, K, V, C>,
+         num_entries: usize,
+-        except_entry: Option<*const tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
++        except_entry: Option<*const Mutex<EntryValue<C::WrappedV<V>>>>,
+     ) -> Vec<Guard<K, V, C, S>> {
+         // User code runs in this loop: the iterator can call `K::hash` and `K::eq`, and we call `K::clone`. If it
+         // panics, the entries we have locked so far get unlocked while we hold `entries`. A [Guard] would lock
+@@ -1060,7 +1062,7 @@ where
+     K: Eq + PartialEq + Hash + Clone,
+     C: LockableMapConfig + Clone,
+ {
+-    entries: std::sync::MutexGuard<'a, C::MapImpl<K, V>>,
++    entries: StdMutexGuard<'a, C::MapImpl<K, V>>,
+     _k: PhantomData<K>,
+     _v: PhantomData<V>,
+     _c: PhantomData<C>,
+@@ -1072,7 +1074,7 @@ where
+     C: LockableMapConfig + Clone,
+ {
+     #[track_caller]
+-    fn new(entries: std::sync::MutexGuard<'a, C::MapImpl<K, V>>) -> Self {
++    fn new(entries: StdMutexGuard<'a, C::MapImpl<K, V>>) -> Self {
+         #[cfg(any(test, feature = "slow_assertions"))]
+         Self::assert_invariant(&entries);
+ 
+@@ -1087,6 +1089,9 @@ where
+     #[cfg(any(test, feature = "slow_assertions"))]
+     #[track_caller]
+     fn assert_invariant(entries: &C::MapImpl<K, V>) {
++        // In the loom model tests, this check isn't a step of the model. It looks at the map as it is at this moment.
++        #[cfg(lockable_loom)]
++        let _not_part_of_the_model = crate::utils::sync::not_part_of_the_model();
+         MapLike::assert_invariant(entries);
+         for (_key, entry) in entries.iter() {
+             if entry.num_replicas() == 0 {
+diff --git a/src/utils/mod.rs b/src/utils/mod.rs
+index c3708f2..f685fc4 100644
+--- a/src/utils/mod.rs
++++ b/src/utils/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod never;
+ pub mod primary_arc;
++pub mod sync;
+ 
+ #[cfg(feature = "lru")]
+ pub mod time;
+diff --git a/src/utils/primary_arc.rs b/src/utils/primary_arc.rs
+index aef0982..355e8a1 100644
+--- a/src/utils/primary_arc.rs
++++ b/src/utils/primary_arc.rs
+@@ -1,6 +1,8 @@
+ use std::ops::{Deref, DerefMut};
+-use std::sync::{Arc, Weak};
+-use tokio::sync::{Mutex, OwnedMutexGuard};
++
++// [std::sync::Arc], [std::sync::Weak], [tokio::sync::Mutex] and [tokio::sync::OwnedMutexGuard],
++// except in the loom model tests, see there
++use crate::utils::sync::{Arc, Mutex, OwnedMutexGuard, Weak};
+ 
+ /// A [PrimaryArc] is an [Arc] that can only be cloned from the [PrimaryArc] instance. Each clone will be a [ReplicaArc] that cannot be cloned further.
+ pub struct PrimaryArc<T> {
+diff --git a/src/utils/sync.rs b/src/utils/sync.rs
+new file mode 100644
+index 0000000..d55f176
+--- /dev/null
++++ b/src/utils/sync.rs
+@@ -0,0 +1,30 @@
++//! The synchronization primitives that the map is built from: the mutex around the whole map ([StdMutex]), the
++//! reference-counted pointers to its entries ([Arc], [Weak]) and the mutex of an entry ([Mutex], [OwnedMutexGuard]).
++//!
++//! In a normal build, these are the types of [std::sync] and [tokio::sync] themselves. This module only gives
++//! them one place to come from and doesn't add any code.
++//!
++//! With `RUSTFLAGS="--cfg lockable_loom"`, they are the wrappers in `sync_loom.rs` instead, for the model tests in
++//! `tests/loom.rs`. The wrappers still use [std::sync::Arc] and [tokio::sync::Mutex] underneath, but they tell
++//! [loom](https://docs.rs/loom) about each operation on them, so that loom can run the threads of a test in every
++//! order that makes a difference. They offer exactly the operations that the crate uses. Code that starts to use
++//! another one doesn't compile with `--cfg lockable_loom` until the wrappers know it too, which is what keeps
++//! operations from slipping past loom. (Code that takes its types from [std::sync] or [tokio::sync] directly
++//! does slip past it.)
++//!
++//! The flag has a name of its own and isn't loom's usual `--cfg loom`: `RUSTFLAGS` reach every crate of a build,
++//! so a crate that depends on this one and tests its own code with loom would switch this crate into its model
++//! test mode too, and tokio is compiled differently in a few places with `--cfg loom`.
++
++#[cfg(not(lockable_loom))]
++pub use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, Weak};
++#[cfg(not(lockable_loom))]
++pub use tokio::sync::{Mutex, OwnedMutexGuard};
++
++#[cfg(lockable_loom)]
++#[path = "sync_loom.rs"]
++mod loom_impl;
++#[cfg(lockable_loom)]
++pub use loom_impl::{
++    Arc, Mutex, OwnedMutexGuard, StdMutex, StdMutexGuard, Weak, not_part_of_the_model, support,
++};
+diff --git a/src/utils/sync_loom.rs b/src/utils/sync_loom.rs
+new file mode 100644
+index 0000000..97ba507
+--- /dev/null
++++ b/src/utils/sync_loom.rs
+@@ -0,0 +1,717 @@
++//! What [crate::utils::sync] is with `--cfg lockable_loom`: the synchronization primitives of the map for the model
++//! tests in `tests/loom.rs`. See [crate::utils::sync] for what that means for the rest of the crate.
++//!
++//! # What loom sees
++//!
++//! loom runs the threads of a test on one OS thread and switches between them only inside operations on its own
++//! types. [std::sync::Arc] and [tokio::sync::Mutex] aren't loom types (tokio only uses loom in its own tests, and
++//! it is built here exactly as in a normal build, see [crate::utils::sync] about the name of the flag), so
++//! each operation on them runs as one step that no other thread can get into. That is how these operations behave:
++//! each of them takes effect at one point in time. What loom has to be told is that it may switch threads between
++//! two of them, and which of them touch the same thing, because it only tries another order for operations that do.
++//!
++//! So every [Arc] and every [Mutex] has a [Probe], a loom atomic that stands for the state loom can't see: the
++//! reference count of the [Arc], or the lock and the queue of waiting lock requests of the [Mutex]. Right before
++//! an operation on the real object, the wrapper reads the [Probe] if the operation only looks at that state
++//! ([Arc::strong_count], [Weak::strong_count]) and writes it otherwise. That access is the scheduling point, and
++//! loom's partial order reduction then explores both orders of two operations exactly if they are on the same
++//! [Probe] and at least one of them writes.
++//!
++//! An operation that is two steps in reality is two steps here: dropping an [OwnedMutexGuard] unlocks the mutex
++//! and then gives up its reference, and so does a lock request that gets dropped while it waits.
++//!
++//! The mutex around the map is a [loom::sync::Mutex], and blocking on an entry ([Arc::blocking_lock_owned]) is
++//! [block_on] instead of tokio's, which would park the OS thread that all the threads of the model run on.
++//!
++//! # What loom doesn't see
++//!
++//! - The inside of an operation of [std::sync::Arc], [tokio::sync::Mutex] or
++//!   [futures::stream::FuturesUnordered]. They are taken to work as documented.
++//! - Poisoning. A [loom::sync::Mutex] doesn't get poisoned.
++//! - Unwinding. While a thread is panicking, the wrappers don't tell loom anything anymore and [StdMutex::lock]
++//!   fails, see [unwinding_outside_of_the_model]. A model that panics is a model that has failed, and this keeps
++//!   a second panic from loom from aborting the process before the first one is reported.
++//!   [support::set_model_unwinding] turns this off.
++//!
++//! # What the wrappers check
++//!
++//! Invariant 3 of [crate::lockable_map_impl::LockableMapImpl]: the waker of a waiting lock request must not be
++//! called by a thread that holds the mutex around the map. Each waker that goes to tokio is wrapped into a
++//! [MonitoredWaker], which counts the calls that break this, for [support::wakers_called_under_map_mutex].
++
++use std::cell::{Cell, RefCell};
++use std::fmt::Write as _;
++use std::future::Future;
++use std::ops::{Deref, DerefMut};
++use std::pin::Pin;
++use std::task::{Context, Poll, Wake, Waker};
++
++use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++use tokio::sync::TryLockError;
++
++thread_local! {
++    // These are real thread-locals, not loom's. loom runs all the threads of a model on the OS thread of the test,
++    // so each test has its own, and all the threads of its model share them.
++
++    /// Greater than zero while the current thread runs code that isn't part of the model, see [not_part_of_the_model]
++    static NOT_PART_OF_THE_MODEL: Cell<usize> = const { Cell::new(0) };
++    /// See [support::set_model_unwinding]
++    static MODEL_UNWINDING: Cell<bool> = const { Cell::new(false) };
++    /// See [support::wakers_called_under_map_mutex]
++    static WAKERS_CALLED_UNDER_MAP_MUTEX: Cell<usize> = const { Cell::new(0) };
++    /// The number that the next [Probe] gets, which only serves to tell them apart in the trace
++    static NEXT_PROBE_ID: Cell<usize> = const { Cell::new(0) };
++    /// See [support::set_trace]. `None` if the trace is off.
++    static TRACE: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
++}
++
++loom::thread_local! {
++    /// How many [StdMutexGuard]s the current thread of the model has. The map has one [StdMutex], so this is 1 while
++    /// the thread holds the mutex around a map and 0 otherwise.
++    static MAP_MUTEXES_HELD: Cell<usize> = Cell::new(0);
++}
++
++/// One line of the trace, see [support::set_trace]
++struct Event {
++    thread: loom::thread::ThreadId,
++    /// The kind of object and its number, e.g. `("refcount", 2)`
++    object: (&'static str, usize),
++    action: &'static str,
++}
++
++fn record(object: (&'static str, usize), action: &'static str) {
++    TRACE.with(|trace| {
++        if let Some(trace) = trace.borrow_mut().as_mut() {
++            trace.push(Event {
++                thread: loom::thread::current().id(),
++                object,
++                action,
++            });
++        }
++    });
++}
++
++/// Whether the current thread is unwinding from a panic and that isn't part of the model (which it only is after
++/// [support::set_model_unwinding]).
++///
++/// After a panic, the model has failed and all that is left to do is to report it. loom itself panics when it finds
++/// a deadlock, and it would do so again at the next scheduling point, i.e. in a destructor that runs while the
++/// first panic unwinds, which aborts the process. So the wrappers keep away from loom then.
++fn unwinding_outside_of_the_model() -> bool {
++    std::thread::panicking() && !MODEL_UNWINDING.get()
++}
++
++/// Whether the wrappers tell loom about the operations of the current thread at the moment.
++/// They don't inside [not_part_of_the_model] and when [unwinding_outside_of_the_model].
++fn scheduling_enabled() -> bool {
++    NOT_PART_OF_THE_MODEL.get() == 0 && !unwinding_outside_of_the_model()
++}
++
++/// Until the returned object gets dropped, the wrappers don't tell loom about the operations of the current thread,
++/// so loom doesn't switch threads in them and they don't count as steps of the model.
++///
++/// This is for the invariant check that the map runs each time it locks or unlocks its mutex (with the
++/// `slow_assertions` feature). The check isn't part of the algorithm. It looks at the map at that one moment, which
++/// is what the model needs to be checked at, and the only entries it does more to than reading their reference
++/// count are entries that no other thread has a reference to.
++///
++/// The code that runs in the meantime must not block or use loom types itself.
++pub fn not_part_of_the_model() -> impl Drop {
++    struct Reset;
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            NOT_PART_OF_THE_MODEL.set(NOT_PART_OF_THE_MODEL.get() - 1);
++        }
++    }
++    NOT_PART_OF_THE_MODEL.set(NOT_PART_OF_THE_MODEL.get() + 1);
++    Reset
++}
++
++/// Stands for state that loom can't see, see the documentation of this module.
++struct Probe {
++    // `None` if this was made while the wrappers keep away from loom, see [unwinding_outside_of_the_model]
++    state: Option<AtomicUsize>,
++    kind: &'static str,
++    id: usize,
++}
++
++impl Probe {
++    fn new(kind: &'static str) -> Self {
++        let state = if unwinding_outside_of_the_model() {
++            None
++        } else {
++            let state = AtomicUsize::new(0);
++            if scheduling_enabled() {
++                // loom doesn't take the initial value of an atomic for a `SeqCst` store. A thread that reads the
++                // atomic later could get that value or the one of a write that it hasn't synchronized with, and
++                // loom would run the model once for each of them, although nobody looks at the value. With this
++                // store, and with [Self::write] being a read-modify-write, there is always exactly one value that
++                // an access can see.
++                state.store(1, SeqCst);
++            }
++            Some(state)
++        };
++        let id = NEXT_PROBE_ID.get();
++        NEXT_PROBE_ID.set(id + 1);
++        Self { state, kind, id }
++    }
++
++    /// A scheduling point before an operation that only reads the state this stands for
++    fn read(&self, action: &'static str) {
++        if let Some(state) = &self.state
++            && scheduling_enabled()
++        {
++            state.load(SeqCst);
++            record((self.kind, self.id), action);
++        }
++    }
++
++    /// A scheduling point before an operation that changes the state this stands for, or might
++    fn write(&self, action: &'static str) {
++        if let Some(state) = &self.state
++            && scheduling_enabled()
++        {
++            state.fetch_add(1, SeqCst);
++            record((self.kind, self.id), action);
++        }
++    }
++}
++
++/// [std::sync::Arc] with a scheduling point before each operation on its strong reference count.
++///
++/// It only has the operations that [crate::utils::primary_arc] uses.
++pub struct Arc<T> {
++    // Declared before `inner`, so that it gets dropped first: the scheduling point comes before the reference count
++    // goes down. This isn't a [Drop] implementation of [Arc] itself so that [Arc::into_inner] and the lock
++    // functions can take an [Arc] apart.
++    refcount: DropPoint,
++    inner: std::sync::Arc<T>,
++}
++
++/// The [Probe] for the reference count of an allocation, in an [Arc] of that allocation.
++/// Dropping it is the scheduling point for dropping that [Arc].
++struct DropPoint(std::sync::Arc<Probe>);
++
++impl Drop for DropPoint {
++    fn drop(&mut self) {
++        self.0.write("drop Arc");
++    }
++}
++
++impl<T> Arc<T> {
++    pub fn new(value: T) -> Self {
++        Self {
++            refcount: DropPoint(std::sync::Arc::new(Probe::new("refcount"))),
++            inner: std::sync::Arc::new(value),
++        }
++    }
++
++    pub fn strong_count(this: &Self) -> usize {
++        this.refcount.0.read("strong_count");
++        std::sync::Arc::strong_count(&this.inner)
++    }
++
++    pub fn into_inner(this: Self) -> Option<T> {
++        let Self { refcount, inner } = this;
++        std::mem::drop(refcount);
++        std::sync::Arc::into_inner(inner)
++    }
++
++    pub fn as_ptr(this: &Self) -> *const T {
++        std::sync::Arc::as_ptr(&this.inner)
++    }
++
++    pub fn downgrade(this: &Self) -> Weak<T> {
++        // Not a scheduling point. This changes the weak reference count, which nothing looks at.
++        Weak {
++            refcount: std::sync::Arc::clone(&this.refcount.0),
++            inner: std::sync::Arc::downgrade(&this.inner),
++        }
++    }
++}
++
++impl<T> Clone for Arc<T> {
++    fn clone(&self) -> Self {
++        self.refcount.0.write("clone Arc");
++        Self {
++            refcount: DropPoint(std::sync::Arc::clone(&self.refcount.0)),
++            inner: std::sync::Arc::clone(&self.inner),
++        }
++    }
++}
++
++impl<T> Deref for Arc<T> {
++    type Target = T;
++
++    fn deref(&self) -> &T {
++        &self.inner
++    }
++}
++
++/// [std::sync::Weak] with a scheduling point before it reads the strong reference count.
++pub struct Weak<T> {
++    refcount: std::sync::Arc<Probe>,
++    inner: std::sync::Weak<T>,
++}
++
++impl<T> Weak<T> {
++    pub fn strong_count(&self) -> usize {
++        self.refcount.read("Weak::strong_count");
++        self.inner.strong_count()
++    }
++
++    pub fn as_ptr(&self) -> *const T {
++        self.inner.as_ptr()
++    }
++}
++
++/// [tokio::sync::Mutex] with a scheduling point before each operation on it.
++///
++/// The real mutex has an [std::sync::Arc] of its own, because [tokio::sync::Mutex::lock_owned] needs one and
++/// can't take the [Arc] of this module. Nothing looks at the reference count of that inner one. The reference
++/// count that the map looks at is the one of the [Arc] around this [Mutex], and the lock functions keep the
++/// clone they are called on for as long as tokio keeps its clone: while the lock request waits and while the guard
++/// exists.
++///
++/// It only has the operations that the crate uses.
++pub struct Mutex<T> {
++    tokio: std::sync::Arc<tokio::sync::Mutex<T>>,
++    /// Stands for the lock and the queue of the lock requests that wait for it
++    lock: Probe,
++}
++
++impl<T> Mutex<T> {
++    pub fn new(value: T) -> Self {
++        Self {
++            tokio: std::sync::Arc::new(tokio::sync::Mutex::new(value)),
++            lock: Probe::new("lock"),
++        }
++    }
++
++    pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
++        self.lock.write("try_lock");
++        let guard = self.tokio.try_lock()?;
++        Ok(MutexGuard {
++            guard: Some(guard),
++            lock: &self.lock,
++        })
++    }
++
++    pub fn into_inner(self) -> T {
++        std::sync::Arc::into_inner(self.tokio)
++            .expect("A guard or a lock request for this mutex still exists")
++            .into_inner()
++    }
++}
++
++/// [tokio::sync::MutexGuard] with a scheduling point before it unlocks the mutex.
++pub struct MutexGuard<'a, T> {
++    // Always `Some` until this gets dropped
++    guard: Option<tokio::sync::MutexGuard<'a, T>>,
++    lock: &'a Probe,
++}
++
++impl<T> Deref for MutexGuard<'_, T> {
++    type Target = T;
++
++    fn deref(&self) -> &T {
++        self.guard.as_ref().expect("Only `None` in drop")
++    }
++}
++
++impl<T> Drop for MutexGuard<'_, T> {
++    fn drop(&mut self) {
++        self.lock.write("unlock");
++        // If a lock request waits for the mutex, tokio hands it the lock and calls its waker in here
++        std::mem::drop(self.guard.take());
++    }
++}
++
++/// [tokio::sync::OwnedMutexGuard] with a scheduling point before it unlocks the mutex, and another one before it
++/// gives up its reference to the mutex after that.
++pub struct OwnedMutexGuard<T> {
++    // Always `Some` until this gets dropped
++    guard: Option<tokio::sync::OwnedMutexGuard<T>>,
++    // The [Arc] that the lock function was called on. It gets dropped after [Self::drop] has unlocked the mutex.
++    mutex: Arc<Mutex<T>>,
++}
++
++impl<T> Deref for OwnedMutexGuard<T> {
++    type Target = T;
++
++    fn deref(&self) -> &T {
++        self.guard.as_ref().expect("Only `None` in drop")
++    }
++}
++
++impl<T> DerefMut for OwnedMutexGuard<T> {
++    fn deref_mut(&mut self) -> &mut T {
++        self.guard.as_mut().expect("Only `None` in drop")
++    }
++}
++
++impl<T> Drop for OwnedMutexGuard<T> {
++    fn drop(&mut self) {
++        self.mutex.lock.write("unlock");
++        // If a lock request waits for the mutex, tokio hands it the lock and calls its waker in here
++        std::mem::drop(self.guard.take());
++    }
++}
++
++impl<T> Arc<Mutex<T>> {
++    /// [tokio::sync::Mutex::lock_owned]
++    pub async fn lock_owned(self) -> OwnedMutexGuard<T> {
++        let tokio_lock = std::pin::pin!(std::sync::Arc::clone(&self.tokio).lock_owned());
++        let guard = LockRequest {
++            tokio_lock,
++            lock: &self.lock,
++            waiting: false,
++        }
++        .await;
++        // If this future gets dropped while it waits, the [LockRequest] goes first, with its scheduling point,
++        // then tokio's future, which takes the request out of the queue, and then `self`, with the scheduling
++        // point of an [Arc] that gets dropped. tokio does these two things in the same order.
++        OwnedMutexGuard {
++            guard: Some(guard),
++            mutex: self,
++        }
++    }
++
++    /// [tokio::sync::Mutex::blocking_lock_owned], which is tokio's `block_on` around
++    /// [tokio::sync::Mutex::lock_owned]. That one parks the OS thread, this one blocks the thread of the model.
++    pub fn blocking_lock_owned(self) -> OwnedMutexGuard<T> {
++        block_on(self.lock_owned())
++    }
++
++    /// [tokio::sync::Mutex::try_lock_owned]
++    pub fn try_lock_owned(self) -> Result<OwnedMutexGuard<T>, TryLockError> {
++        self.lock.write("try_lock_owned");
++        // If this fails, `self` gets dropped, with the scheduling point of an [Arc] that gets dropped
++        let guard = std::sync::Arc::clone(&self.tokio).try_lock_owned()?;
++        Ok(OwnedMutexGuard {
++            guard: Some(guard),
++            mutex: self,
++        })
++    }
++}
++
++/// The future of [tokio::sync::Mutex::lock_owned] with a scheduling point before each time it gets polled and
++/// before it gets dropped while it waits.
++struct LockRequest<'a, F> {
++    tokio_lock: Pin<&'a mut F>,
++    lock: &'a Probe,
++    /// Whether tokio's future is in the queue of the mutex, or was handed the lock there and doesn't know it yet
++    waiting: bool,
++}
++
++impl<F: Future> Future for LockRequest<'_, F> {
++    type Output = F::Output;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        let this = self.get_mut();
++        this.lock.write("poll lock request");
++        let waker = MonitoredWaker::wrap(cx.waker());
++        let result = this
++            .tokio_lock
++            .as_mut()
++            .poll(&mut Context::from_waker(&waker));
++        this.waiting = result.is_pending();
++        result
++    }
++}
++
++impl<F> Drop for LockRequest<'_, F> {
++    fn drop(&mut self) {
++        if self.waiting {
++            // tokio's future gets dropped right after this. It leaves the queue, and if it was handed the lock
++            // already, it hands the lock on and calls the waker of the next lock request.
++            self.lock.write("drop waiting lock request");
++        }
++    }
++}
++
++/// The waker that tokio gets for a lock request, around the waker the request was polled with.
++///
++/// Its clones are clones of an [std::sync::Arc], which matters because tokio clones the waker while it holds its
++/// internal lock on the queue of the mutex. The waker of `loom::future::block_on` is a [loom::sync::Arc], whose
++/// clone is a scheduling point. If loom switched threads there, the next thread that needs the queue would block
++/// the OS thread for good.
++///
++/// And it checks invariant 3 when it is called, see the documentation of this module.
++struct MonitoredWaker {
++    // Always `Some` until this gets dropped
++    waker: Option<Waker>,
++}
++
++impl MonitoredWaker {
++    fn wrap(waker: &Waker) -> Waker {
++        Waker::from(std::sync::Arc::new(Self {
++            waker: Some(waker.clone()),
++        }))
++    }
++}
++
++impl Wake for MonitoredWaker {
++    fn wake(self: std::sync::Arc<Self>) {
++        self.wake_by_ref();
++    }
++
++    fn wake_by_ref(self: &std::sync::Arc<Self>) {
++        if !scheduling_enabled() {
++            // Unwinding from a panic, see [unwinding_outside_of_the_model]. The waker could be a scheduling point too.
++            return;
++        }
++        if MAP_MUTEXES_HELD.with(Cell::get) > 0 {
++            WAKERS_CALLED_UNDER_MAP_MUTEX.set(WAKERS_CALLED_UNDER_MAP_MUTEX.get() + 1);
++            record(("waker", 0), "CALLED WHILE THIS THREAD HOLDS THE MAP MUTEX");
++        } else {
++            record(("waker", 0), "called");
++        }
++        self.waker
++            .as_ref()
++            .expect("Only `None` in drop")
++            .wake_by_ref();
++    }
++}
++
++impl Drop for MonitoredWaker {
++    fn drop(&mut self) {
++        if !scheduling_enabled() {
++            // Unwinding from a panic, see [unwinding_outside_of_the_model]. Dropping the waker could be a scheduling
++            // point too.
++            std::mem::forget(self.waker.take());
++        }
++    }
++}
++
++/// [std::sync::Mutex] for the mutex around the map, as a [loom::sync::Mutex].
++///
++/// It only has the operations that [crate::lockable_map_impl::LockableMapImpl] uses.
++pub struct StdMutex<T> {
++    inner: loom::sync::Mutex<T>,
++    id: usize,
++}
++
++/// What [StdMutex::lock] fails with while the thread is unwinding from a panic, see
++/// [unwinding_outside_of_the_model]. That is the only case. loom doesn't poison its mutexes.
++#[derive(Debug)]
++pub struct Poisoned;
++
++impl<T> StdMutex<T> {
++    pub fn new(value: T) -> Self {
++        let id = NEXT_PROBE_ID.get();
++        NEXT_PROBE_ID.set(id + 1);
++        Self {
++            inner: loom::sync::Mutex::new(value),
++            id,
++        }
++    }
++
++    pub fn lock(&self) -> Result<StdMutexGuard<'_, T>, Poisoned> {
++        if unwinding_outside_of_the_model() {
++            return Err(Poisoned);
++        }
++        let inner = self.inner.lock().expect("loom doesn't poison its mutexes");
++        MAP_MUTEXES_HELD.with(|held| held.set(held.get() + 1));
++        record(("map mutex", self.id), "locked");
++        Ok(StdMutexGuard { inner, id: self.id })
++    }
++
++    pub fn into_inner(self) -> Result<T, Poisoned> {
++        Ok(self
++            .inner
++            .into_inner()
++            .expect("loom doesn't poison its mutexes"))
++    }
++}
++
++/// [std::sync::MutexGuard] for [StdMutex]
++pub struct StdMutexGuard<'a, T> {
++    inner: loom::sync::MutexGuard<'a, T>,
++    id: usize,
++}
++
++impl<T> Deref for StdMutexGuard<'_, T> {
++    type Target = T;
++
++    fn deref(&self) -> &T {
++        &self.inner
++    }
++}
++
++impl<T> DerefMut for StdMutexGuard<'_, T> {
++    fn deref_mut(&mut self) -> &mut T {
++        &mut self.inner
++    }
++}
++
++impl<T> Drop for StdMutexGuard<'_, T> {
++    fn drop(&mut self) {
++        // Not while a panic unwinds, see [unwinding_outside_of_the_model]. After loom has found a deadlock, it
++        // doesn't have a current thread anymore, and looking at a thread-local of that thread would panic again.
++        if !unwinding_outside_of_the_model() {
++            MAP_MUTEXES_HELD.with(|held| held.set(held.get() - 1));
++            if scheduling_enabled() {
++                record(("map mutex", self.id), "unlock");
++            }
++        }
++        // `inner` gets dropped after this, which unlocks the mutex. That isn't a scheduling point of its own, and
++        // loom can do it after a deadlock.
++    }
++}
++
++/// Runs a future to completion on the current thread of the model, like `loom::future::block_on`.
++///
++/// The waker of that one is a [loom::sync::Arc], so cloning and dropping it are scheduling points. This one is a
++/// [std::sync::Arc], which keeps the model smaller and, more importantly, doesn't run into loom when a future
++/// that holds a clone of the waker gets dropped while a panic unwinds (the wrappers keep away from loom then,
++/// unless [support::set_model_unwinding] says otherwise).
++pub fn block_on<F: Future>(future: F) -> F::Output {
++    struct Unpark(loom::sync::Notify);
++
++    impl Wake for Unpark {
++        fn wake(self: std::sync::Arc<Self>) {
++            self.wake_by_ref();
++        }
++
++        fn wake_by_ref(self: &std::sync::Arc<Self>) {
++            if scheduling_enabled() {
++                self.0.notify();
++            }
++        }
++    }
++
++    let mut future = std::pin::pin!(future);
++    let unpark = std::sync::Arc::new(Unpark(loom::sync::Notify::new()));
++    let waker = Waker::from(std::sync::Arc::clone(&unpark));
++    let mut cx = Context::from_waker(&waker);
++    loop {
++        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
++            return output;
++        }
++        // loom also tries a spurious wakeup here, once for each call of `block_on`. The future gets polled again then
++        // although nobody has called its waker.
++        unpark.0.wait();
++    }
++}
++
++/// The clock of a [crate::LockableLruCache] in a model, in place of the real one: `LockableLruCache<K, V, LogicalTime>`.
++///
++/// It is one nanosecond later each time somebody reads it, so what a model does doesn't depend on how fast it runs.
++/// Reading it is a scheduling point, and all the threads of a model read the same clock, so loom runs two threads
++/// that read it in both orders. Two reads never give the same time.
++#[cfg(feature = "lru")]
++#[derive(Clone)]
++pub struct LogicalTime {
++    start: tokio::time::Instant,
++    clock: std::sync::Arc<Clock>,
++}
++
++#[cfg(feature = "lru")]
++struct Clock {
++    probe: Probe,
++    // How often the clock was read. A [std::sync::atomic] and not the [Probe] itself, which can't be read while
++    // the wrappers keep away from loom, see [scheduling_enabled].
++    reads: std::sync::atomic::AtomicU64,
++}
++
++#[cfg(feature = "lru")]
++impl Default for LogicalTime {
++    fn default() -> Self {
++        Self {
++            start: tokio::time::Instant::now(),
++            clock: std::sync::Arc::new(Clock {
++                probe: Probe::new("clock"),
++                reads: std::sync::atomic::AtomicU64::new(0),
++            }),
++        }
++    }
++}
++
++#[cfg(feature = "lru")]
++impl crate::utils::time::TimeProvider for LogicalTime {
++    fn now(&self) -> tokio::time::Instant {
++        self.clock.probe.write("read");
++        let reads = self
++            .clock
++            .reads
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        self.start + std::time::Duration::from_nanos(reads + 1)
++    }
++}
++
++/// What the model tests in `tests/loom.rs` need from the crate besides its public API.
++/// It is public as `lockable::loom_support`, with `--cfg lockable_loom` only.
++pub mod support {
++    use super::*;
++
++    #[cfg(feature = "lru")]
++    pub use super::LogicalTime;
++    pub use super::block_on;
++
++    /// Resets what the functions of this module report. A model calls this at the start of each of its runs.
++    pub fn start_iteration() {
++        WAKERS_CALLED_UNDER_MAP_MUTEX.set(0);
++        NEXT_PROBE_ID.set(0);
++        TRACE.with(|trace| {
++            if let Some(trace) = trace.borrow_mut().as_mut() {
++                trace.clear();
++            }
++        });
++    }
++
++    /// How often the waker of a waiting lock request was called by a thread that held the mutex around a map at
++    /// that moment, since the last call of [start_iteration]. Invariant 3 of the map says that this doesn't happen.
++    pub fn wakers_called_under_map_mutex() -> usize {
++        WAKERS_CALLED_UNDER_MAP_MUTEX.get()
++    }
++
++    /// Whether the current thread of the model holds the mutex around a map
++    pub fn current_thread_holds_map_mutex() -> bool {
++        MAP_MUTEXES_HELD.with(Cell::get) > 0
++    }
++
++    /// Normally, the map stops being part of the model while a thread unwinds from a panic: loom doesn't get to
++    /// switch threads anymore, and locking the mutex around the map fails as if it were poisoned, which makes the
++    /// map skip its cleanup. That gives a failing model a clean report.
++    ///
++    /// With `true`, unwinding is part of the model like everything else, for tests of what the map does when user
++    /// code panics. A deadlock or a second panic while unwinding aborts the process then.
++    pub fn set_model_unwinding(model_unwinding: bool) {
++        MODEL_UNWINDING.set(model_unwinding);
++    }
++
++    /// Turns the trace on or off: the list of the operations of the current run of the model, in the order in which
++    /// they ran. It is for looking at a failing run and slows the model down.
++    pub fn set_trace(enabled: bool) {
++        TRACE.with(|trace| {
++            let mut trace = trace.borrow_mut();
++            if enabled && trace.is_none() {
++                *trace = Some(Vec::new());
++            } else if !enabled {
++                *trace = None;
++            }
++        });
++    }
++
++    /// Adds a line to the trace
++    pub fn note(note: &'static str) {
++        if scheduling_enabled() {
++            record(("test", 0), note);
++        }
++    }
++
++    /// The trace of the current run of the model so far, one operation per line, or `None` if the trace is off.
++    pub fn trace() -> Option<String> {
++        TRACE.with(|trace| {
++            let trace = trace.try_borrow().ok()?;
++            let trace = trace.as_ref()?;
++            let mut result = String::new();
++            for event in trace {
++                let (kind, id) = event.object;
++                let _ = writeln!(result, "{:?}  {kind} #{id}: {}", event.thread, event.action);
++            }
++            Some(result)
++        })
++    }
++}
+diff --git a/tests/loom.rs b/tests/loom.rs
+new file mode 100644
+index 0000000..b355524
+--- /dev/null
++++ b/tests/loom.rs
+@@ -0,0 +1,1197 @@
++//! Model tests with [loom](https://docs.rs/loom).
++//!
++//! Each test is a small scenario of two or three threads that use one map. loom runs the scenario over and over,
++//! each time with the steps of the threads in another order, until it has seen every order that makes a
++//! difference. (A scenario with a preemption bound only gets the orders with at most that many preemptions.)
++//! What counts as a step is in `src/utils/sync_loom.rs`: each operation on the reference count of an entry, on
++//! the lock of an entry and on the mutex around the map.
++//!
++//! Each run checks:
++//!
++//! - P1: Only one guard at a time has a key locked ([acquire]).
++//! - P2: Invariant 2 of the map, which the `slow_assertions` feature makes the map check each time it locks and
++//!   unlocks its mutex, and that no entry without a value is left once all threads are done
++//!   ([World::assert_quiescent]).
++//! - P3: No assertion in the map fails.
++//! - P4: The threads don't deadlock. loom panics if they do.
++//! - P5: Invariant 3 of the map: no waker of a waiting lock request gets called by a thread that holds the mutex
++//!   around the map ([Model::check]).
++//! - P6: No value gets lost: a guard shows the value that the last guard for its key left ([acquire]), and
++//!   in the end the map has the values that the guards left ([World::assert_quiescent]).
++//!
++//! Run them with
++//!
++//! ```text
++//! RUSTFLAGS="--cfg lockable_loom" cargo test --release --features slow_assertions --test loom -- --test-threads=1
++//! ```
++//!
++//! Without `--cfg lockable_loom`, this file is empty, and with it, the other tests of the crate don't work. The
++//! models don't get faster when they run next to each other, hence the one test thread.
++//!
++//! What each model cost goes to stdout (`-- --nocapture`), and to the file `$LOCKABLE_LOOM_STATS` if that is set.
++//! With `LOCKABLE_LOOM_TRACE=1`, a failing run also prints the steps it took. With `LOCKABLE_LOOM_UNBOUNDED=1`,
++//! the scenarios that have a preemption bound run without it: minutes instead of seconds for the ones with two
++//! threads, and the one with three threads doesn't finish. The `LOOM_*` variables of loom work as usual.
++
++#![cfg(lockable_loom)]
++
++use std::future::Future;
++use std::num::NonZeroUsize;
++use std::pin::{Pin, pin};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize as Counter, Ordering::Relaxed};
++use std::task::{Context, Poll, Wake, Waker};
++use std::time::{Duration, Instant};
++
++use futures::stream::{Stream, StreamExt};
++use lockable::loom_support as support;
++use lockable::{
++    AsyncLimit, InfallibleUnwrap, LockPool, Lockable, LockableHashMap, LockableLruCache, SyncLimit,
++};
++use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++
++// ---------------------------------------------------------------------------------------------------------------
++// The harness
++// ---------------------------------------------------------------------------------------------------------------
++
++/// The stack size of the threads of a model, in machine words.
++///
++/// loom gives its threads 32 KiB (the default of the `generator` crate that they are made of) unless they ask
++/// for more, and the thread that a model starts in can't ask. So a model only uses that one to start a thread
++/// with this stack size, which then runs the scenario.
++///
++/// This is headroom, not a need: the scenarios in this file also pass with 32 KiB, in debug builds too.
++const STACK_SIZE: usize = 1 << 16;
++
++/// The longest run of a model, in scheduling decisions and atomic loads. loom's default is 1000, which is enough
++/// for the scenarios in this file as well. A run that is longer than this fails the model.
++const MAX_BRANCHES: usize = 20_000;
++
++/// A scenario and how loom explores it
++struct Model {
++    name: String,
++    preemption_bound: Option<usize>,
++    tolerate_wakers_under_map_mutex: bool,
++}
++
++impl Model {
++    fn new(name: impl Into<String>) -> Self {
++        Self {
++            name: name.into(),
++            preemption_bound: None,
++            tolerate_wakers_under_map_mutex: false,
++        }
++    }
++
++    /// Only explore the runs in which loom takes the processor away from a thread that could go on at most
++    /// `bound` times. Without this, loom explores all runs. `LOOM_MAX_PREEMPTIONS` overrides it, and
++    /// `LOCKABLE_LOOM_UNBOUNDED` turns it off.
++    fn preemption_bound(mut self, bound: usize) -> Self {
++        self.preemption_bound = Some(bound);
++        self
++    }
++
++    /// Don't check P5 in this model, only count the runs that break it.
++    ///
++    /// This is for the scenarios with a scan in them. The scans of the map are known to break P5, see the TODO
++    /// in invariant 3 of the map and the `real_1_*` tests.
++    fn tolerate_wakers_under_map_mutex(mut self) -> Self {
++        self.tolerate_wakers_under_map_mutex = true;
++        self
++    }
++
++    /// Lets loom run `scenario` in all the orders of its threads' steps.
++    /// Panics with what went wrong in the first run in which a check fails.
++    fn check(self, scenario: impl Fn() + Send + Sync + 'static) {
++        print_trace_on_panic();
++        let trace = std::env::var_os("LOCKABLE_LOOM_TRACE").is_some();
++
++        let mut builder = loom::model::Builder::new();
++        if builder.preemption_bound.is_none()
++            && std::env::var_os("LOCKABLE_LOOM_UNBOUNDED").is_none()
++        {
++            builder.preemption_bound = self.preemption_bound;
++        }
++        if std::env::var_os("LOOM_MAX_BRANCHES").is_none() {
++            builder.max_branches = MAX_BRANCHES;
++        }
++        if std::env::var_os("LOOM_CHECKPOINT_INTERVAL").is_none() {
++            // loom only looks at `LOOM_MAX_DURATION` and `LOOM_MAX_PERMUTATIONS` once per interval
++            builder.checkpoint_interval = 1000;
++        }
++
++        let runs = Arc::new(Counter::new(0));
++        let runs_with_wakers_under_map_mutex = Arc::new(Counter::new(0));
++        let scenario = Arc::new(scenario);
++        let start = Instant::now();
++
++        /// Says in which run a model has failed
++        struct ReportFailure<'a> {
++            name: &'a str,
++            runs: &'a Counter,
++            start: Instant,
++        }
++        impl Drop for ReportFailure<'_> {
++            fn drop(&mut self) {
++                if std::thread::panicking() {
++                    report(&format!(
++                        "loom model | {} | FAILED in run {} | seconds: {:.2}",
++                        self.name,
++                        self.runs.load(Relaxed),
++                        self.start.elapsed().as_secs_f64(),
++                    ));
++                }
++            }
++        }
++        let report_failure = ReportFailure {
++            name: &self.name,
++            runs: &runs,
++            start,
++        };
++
++        builder.check({
++            let runs = Arc::clone(&runs);
++            let runs_with_wakers_under_map_mutex = Arc::clone(&runs_with_wakers_under_map_mutex);
++            let tolerate_wakers_under_map_mutex = self.tolerate_wakers_under_map_mutex;
++            move || {
++                runs.fetch_add(1, Relaxed);
++                support::start_iteration();
++                support::set_trace(trace);
++
++                let scenario = Arc::clone(&scenario);
++                join(spawn(move || scenario()));
++
++                // P5
++                let wakers_under_map_mutex = support::wakers_called_under_map_mutex();
++                if wakers_under_map_mutex > 0 {
++                    runs_with_wakers_under_map_mutex.fetch_add(1, Relaxed);
++                    assert!(
++                        tolerate_wakers_under_map_mutex,
++                        "P5 violated (invariant 3): {wakers_under_map_mutex} time(s), the waker of a waiting lock \
++                         request was called by a thread that held the mutex around the map"
++                    );
++                }
++            }
++        });
++        std::mem::drop(report_failure);
++        let elapsed = start.elapsed();
++        let runs = runs.load(Relaxed);
++
++        // loom doesn't say whether it has seen all runs or stopped because of `LOOM_MAX_DURATION` or
++        // `LOOM_MAX_PERMUTATIONS`. It only stops for them right before a run whose number is a multiple of the
++        // checkpoint interval.
++        let out_of_budget = builder.max_duration.is_some_and(|max| elapsed >= max)
++            || builder.max_permutations.is_some_and(|max| runs + 1 >= max);
++        let stopped_early = out_of_budget && (runs + 1).is_multiple_of(builder.checkpoint_interval);
++
++        report(&format!(
++            "loom model | {} | runs: {} | seconds: {:.2} | preemption bound: {} | {} | runs with a waker called under the map mutex: {}",
++            self.name,
++            runs,
++            elapsed.as_secs_f64(),
++            builder
++                .preemption_bound
++                .map_or_else(|| String::from("none"), |bound| bound.to_string()),
++            if stopped_early {
++                "STOPPED EARLY"
++            } else {
++                "complete"
++            },
++            runs_with_wakers_under_map_mutex.load(Relaxed),
++        ));
++        assert!(
++            !stopped_early || std::env::var_os("LOCKABLE_LOOM_ALLOW_INCOMPLETE").is_some(),
++            "loom ran out of its budget (LOOM_MAX_DURATION or LOOM_MAX_PERMUTATIONS) after {runs} runs of the model \
++             `{}`, so it hasn't seen all of them. Set LOCKABLE_LOOM_ALLOW_INCOMPLETE to let that pass.",
++            self.name
++        );
++    }
++}
++
++fn report(line: &str) {
++    println!("{line}");
++    if let Some(path) = std::env::var_os("LOCKABLE_LOOM_STATS") {
++        use std::io::Write;
++        let file = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(path);
++        // This also runs while a panic unwinds, so it doesn't panic itself
++        match file.and_then(|mut file| writeln!(file, "{line}")) {
++            Ok(()) => {}
++            Err(error) => {
++                eprintln!("Can't write to the file that LOCKABLE_LOOM_STATS names: {error}")
++            }
++        }
++    }
++}
++
++/// With `LOCKABLE_LOOM_TRACE=1`, a panic in a model also prints the steps of the run that it happened in.
++fn print_trace_on_panic() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let default_hook = std::panic::take_hook();
++        std::panic::set_hook(Box::new(move |info| {
++            default_hook(info);
++            if let Some(trace) = support::trace() {
++                eprintln!(
++                    "----- The steps of this run of the model, in the order in which they ran -----\n{trace}-----"
++                );
++            }
++        }));
++    });
++}
++
++/// Starts a thread of the model
++fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> loom::thread::JoinHandle<T> {
++    loom::thread::Builder::new()
++        .stack_size(STACK_SIZE)
++        .spawn(f)
++        .expect("loom can't fail to start a thread")
++}
++
++fn join<T>(thread: loom::thread::JoinHandle<T>) -> T {
++    thread
++        .join()
++        .expect("A panic in a thread of a model doesn't get here, it ends the model")
++}
++
++/// Polls `future` once, with a waker that doesn't do anything.
++fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
++    future.poll(&mut Context::from_waker(Waker::noop()))
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// What the threads of a scenario share, and what they check while they have a key locked
++// ---------------------------------------------------------------------------------------------------------------
++
++/// The scenarios use the keys `0..NUM_KEYS`
++const NUM_KEYS: usize = 3;
++
++/// What the scenario knows about each key, next to the map
++struct Keys {
++    keys: [KeyState; NUM_KEYS],
++}
++
++struct KeyState {
++    /// How many guards have the key locked at the moment (P1).
++    ///
++    /// This is a loom atomic so that loom tries to get a second thread in while the first one has the guard.
++    guards: AtomicUsize,
++    /// The value that the last guard for the key left (P6). Only a thread that has the key locked changes it.
++    value: std::sync::Mutex<Option<u32>>,
++}
++
++impl Keys {
++    fn new() -> Self {
++        Self {
++            keys: std::array::from_fn(|_| KeyState {
++                guards: AtomicUsize::new(0),
++                value: std::sync::Mutex::new(None),
++            }),
++        }
++    }
++
++    /// The keys that should have a value in the map, with their values, sorted by key
++    fn values(&self) -> Vec<(u8, u32)> {
++        (0u8..)
++            .zip(&self.keys)
++            .filter_map(|(key, state)| Some((key, (*state.value.lock().unwrap())?)))
++            .collect()
++    }
++}
++
++/// What a thread does with the value of a key while it has the key locked
++#[derive(Clone, Copy)]
++enum Action {
++    /// Leave it as it is
++    Keep,
++    /// Add one to the value. A key without value gets the value 1.
++    Increment,
++    /// Remove the value
++    Remove,
++}
++
++/// The guards of the maps in the scenarios: wrappers around a [lockable::Guard] for the key type `u8` and the
++/// value type `u32`. (The trait can't be implemented for `<Map as Lockable<u8, u32>>::Guard<'_>` and
++/// `<Map as Lockable<u8, u32>>::OwnedGuard` themselves: rustc takes two such impls for overlapping.)
++trait Held {
++    fn held_key(&self) -> u8;
++    fn current_value(&self) -> Option<u32>;
++    fn set_value(&mut self, value: Option<u32>);
++}
++
++macro_rules! impl_held {
++    ($($guard:ty),* $(,)?) => {$(
++        impl Held for $guard {
++            fn held_key(&self) -> u8 {
++                *self.0.key()
++            }
++
++            fn current_value(&self) -> Option<u32> {
++                self.0.value().copied()
++            }
++
++            fn set_value(&mut self, value: Option<u32>) {
++                match value {
++                    Some(value) => {
++                        self.0.insert(value);
++                    }
++                    None => {
++                        self.0.remove();
++                    }
++                }
++            }
++        }
++    )*};
++}
++
++/// What a thread does when it has gotten `guard`: checks P1 and P6 and does `action`.
++/// It has the key locked until it calls [release] with the guard.
++fn acquire<G: Held>(keys: &Keys, mut guard: G, action: Action) -> G {
++    let key = &keys.keys[usize::from(guard.held_key())];
++    assert_eq!(
++        0,
++        key.guards.fetch_add(1, SeqCst),
++        "P1 violated: two guards have the same key locked at the same time"
++    );
++    let mut value = key.value.lock().unwrap();
++    assert_eq!(
++        *value,
++        guard.current_value(),
++        "P6 violated: the guard doesn't show the value that the last guard for the key left"
++    );
++    let new_value = match action {
++        Action::Keep => return guard,
++        Action::Increment => Some(value.unwrap_or(0) + 1),
++        Action::Remove => None,
++    };
++    guard.set_value(new_value);
++    *value = new_value;
++    guard
++}
++
++/// Unlocks the key of `guard`, which went through [acquire]
++fn release<G: Held>(keys: &Keys, guard: G) {
++    let key = &keys.keys[usize::from(guard.held_key())];
++    assert_eq!(
++        1,
++        key.guards.fetch_sub(1, SeqCst),
++        "P1 violated: two guards have the same key locked at the same time"
++    );
++    std::mem::drop(guard);
++}
++
++/// [acquire] and [release]
++fn hold<G: Held>(keys: &Keys, guard: G, action: Action) {
++    release(keys, acquire(keys, guard, action));
++}
++
++/// The maps that the scenarios run on, with the key type `u8` and the value type `u32`
++trait Subject: Default + Send + Sync + 'static {
++    type Guard<'a>: Held;
++    type OwnedGuard: Held + Send + 'static;
++
++    fn len(&self) -> usize;
++    fn into_entries(self) -> Vec<(u8, u32)>;
++
++    /// `blocking_lock`
++    fn lock(&self, key: u8) -> Self::Guard<'_>;
++    /// `try_lock`
++    fn lock_if_unlocked(&self, key: u8) -> Option<Self::Guard<'_>>;
++    /// `async_lock`
++    fn lock_async(&self, key: u8) -> impl Future<Output = Self::Guard<'_>>;
++    /// `async_lock_owned`
++    fn lock_async_owned(
++        self: &Arc<Self>,
++        key: u8,
++    ) -> Pin<Box<dyn Future<Output = Self::OwnedGuard> + Send>>;
++    /// `blocking_lock` with a limit of `max_entries` entries for the map. It removes the values of the entries
++    /// that the map evicts for that.
++    fn lock_with_limit(&self, keys: &Keys, key: u8, max_entries: usize) -> Self::Guard<'_>;
++    /// `lock_all_entries`
++    fn stream(&self) -> Pin<Box<dyn Stream<Item = Self::Guard<'_>> + '_>>;
++    /// `lock_all_entries_owned`
++    fn stream_owned(self: &Arc<Self>) -> Pin<Box<dyn Stream<Item = Self::OwnedGuard> + Send>>;
++}
++
++macro_rules! impl_subject {
++    ($map:ty, $guard:ident, $owned_guard:ident) => {
++        struct $guard<'a>(<$map as Lockable<u8, u32>>::Guard<'a>);
++        struct $owned_guard(<$map as Lockable<u8, u32>>::OwnedGuard);
++
++        impl_held!($guard<'_>, $owned_guard);
++
++        impl Subject for $map {
++            type Guard<'a> = $guard<'a>;
++            type OwnedGuard = $owned_guard;
++
++            fn len(&self) -> usize {
++                self.num_entries_or_locked()
++            }
++
++            fn into_entries(self) -> Vec<(u8, u32)> {
++                self.into_entries_unordered().collect()
++            }
++
++            fn lock(&self, key: u8) -> Self::Guard<'_> {
++                $guard(
++                    self.blocking_lock(key, SyncLimit::no_limit())
++                        .infallible_unwrap(),
++                )
++            }
++
++            fn lock_if_unlocked(&self, key: u8) -> Option<Self::Guard<'_>> {
++                self.try_lock(key, SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .map($guard)
++            }
++
++            async fn lock_async(&self, key: u8) -> Self::Guard<'_> {
++                $guard(
++                    self.async_lock(key, AsyncLimit::no_limit())
++                        .await
++                        .infallible_unwrap(),
++                )
++            }
++
++            fn lock_async_owned(
++                self: &Arc<Self>,
++                key: u8,
++            ) -> Pin<Box<dyn Future<Output = Self::OwnedGuard> + Send>> {
++                let request = self.async_lock_owned(key, AsyncLimit::no_limit());
++                Box::pin(async move { $owned_guard(request.await.infallible_unwrap()) })
++            }
++
++            fn lock_with_limit(&self, keys: &Keys, key: u8, max_entries: usize) -> Self::Guard<'_> {
++                $guard(
++                    self.blocking_lock(
++                        key,
++                        SyncLimit::SoftLimit {
++                            max_entries: NonZeroUsize::new(max_entries).unwrap(),
++                            on_evict: |evicted: Vec<_>| {
++                                for guard in evicted {
++                                    hold(keys, $guard(guard), Action::Remove);
++                                }
++                                Ok::<(), !>(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap(),
++                )
++            }
++
++            fn stream(&self) -> Pin<Box<dyn Stream<Item = Self::Guard<'_>> + '_>> {
++                // The future only makes the stream. It doesn't wait for anything.
++                Box::pin(support::block_on(self.lock_all_entries()).map($guard))
++            }
++
++            fn stream_owned(
++                self: &Arc<Self>,
++            ) -> Pin<Box<dyn Stream<Item = Self::OwnedGuard> + Send>> {
++                Box::pin(support::block_on(self.lock_all_entries_owned()).map($owned_guard))
++            }
++        }
++    };
++}
++
++type Map = LockableHashMap<u8, u32>;
++/// With a clock that doesn't depend on how fast the model runs, see [support::LogicalTime].
++type Cache = LockableLruCache<u8, u32, support::LogicalTime>;
++
++impl_subject!(Map, MapGuard, OwnedMapGuard);
++impl_subject!(Cache, CacheGuard, OwnedCacheGuard);
++
++/// How a thread locks a key
++#[derive(Clone, Copy)]
++enum Lock {
++    Blocking,
++    Async,
++    Try,
++}
++
++/// A map and what the scenario knows about its keys. Each thread of a scenario has a clone of this.
++struct World<M> {
++    map: Arc<M>,
++    keys: Arc<Keys>,
++}
++
++impl<M> Clone for World<M> {
++    fn clone(&self) -> Self {
++        Self {
++            map: Arc::clone(&self.map),
++            keys: Arc::clone(&self.keys),
++        }
++    }
++}
++
++impl<M: Subject> World<M> {
++    fn new() -> Self {
++        Self {
++            map: Arc::new(M::default()),
++            keys: Arc::new(Keys::new()),
++        }
++    }
++
++    /// Gives `key` the value 1. This is for setting a scenario up, before it starts its other threads.
++    fn insert(&self, key: u8) {
++        hold(&self.keys, self.map.lock(key), Action::Increment);
++    }
++
++    /// Locks `key`, does `action` and unlocks `key`.
++    /// Returns whether it got the lock, which only [Lock::Try] can fail to.
++    fn lock_and_unlock(&self, lock: Lock, key: u8, action: Action) -> bool {
++        let guard = match lock {
++            Lock::Blocking => self.map.lock(key),
++            Lock::Async => support::block_on(self.map.lock_async(key)),
++            Lock::Try => match self.map.lock_if_unlocked(key) {
++                Some(guard) => guard,
++                None => return false,
++            },
++        };
++        hold(&self.keys, guard, action);
++        true
++    }
++
++    /// What has to be true once all threads of the scenario are done (P2 and P6)
++    fn assert_quiescent(self) {
++        let expected = self.keys.values();
++        assert_eq!(
++            expected.len(),
++            self.map.len(),
++            "P2 violated: the map has entries that it shouldn't have anymore, or it has lost some"
++        );
++        let map = Arc::into_inner(self.map)
++            .expect("A thread of the scenario is still running or has leaked a guard");
++        // This panics if the map still has an entry without a value
++        let mut entries = map.into_entries();
++        entries.sort_unstable();
++        assert_eq!(
++            expected, entries,
++            "P6 violated: the map doesn't have the values that the guards left"
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// Two threads lock the same key
++// ---------------------------------------------------------------------------------------------------------------
++
++/// Two threads each lock key 1 once, do something with its value and unlock it.
++fn two_threads_lock_the_same_key<M: Subject>(
++    name: &str,
++    key_has_value: bool,
++    first: (Lock, Action),
++    second: (Lock, Action),
++) {
++    Model::new(name).check(move || {
++        let world = World::<M>::new();
++        if key_has_value {
++            world.insert(1);
++        }
++        let other = spawn({
++            let world = world.clone();
++            move || world.lock_and_unlock(second.0, 1, second.1)
++        });
++        let locked = world.lock_and_unlock(first.0, 1, first.1);
++        let other_locked = join(other);
++        assert!(
++            locked || other_locked,
++            "Both threads failed to lock the key, but a `try_lock` only fails if somebody else has the key locked"
++        );
++        world.assert_quiescent();
++    });
++}
++
++#[test]
++fn blocking_lock_vs_blocking_lock_on_a_key_without_value() {
++    two_threads_lock_the_same_key::<Map>(
++        "blocking_lock vs blocking_lock, the key never has a value",
++        false,
++        (Lock::Blocking, Action::Keep),
++        (Lock::Blocking, Action::Keep),
++    );
++}
++
++#[test]
++fn blocking_lock_vs_async_lock_that_both_insert() {
++    two_threads_lock_the_same_key::<Map>(
++        "blocking_lock vs async_lock, both insert",
++        false,
++        (Lock::Blocking, Action::Increment),
++        (Lock::Async, Action::Increment),
++    );
++}
++
++#[test]
++fn async_lock_vs_async_lock_where_one_removes_the_value() {
++    two_threads_lock_the_same_key::<Map>(
++        "async_lock vs async_lock, one removes the value",
++        true,
++        (Lock::Async, Action::Remove),
++        (Lock::Async, Action::Increment),
++    );
++}
++
++#[test]
++fn try_lock_vs_try_lock() {
++    two_threads_lock_the_same_key::<Map>(
++        "try_lock vs try_lock, both insert",
++        false,
++        (Lock::Try, Action::Increment),
++        (Lock::Try, Action::Increment),
++    );
++}
++
++#[test]
++fn try_lock_vs_blocking_lock_where_one_removes_the_value() {
++    two_threads_lock_the_same_key::<Map>(
++        "try_lock vs blocking_lock, one removes the value",
++        true,
++        (Lock::Try, Action::Remove),
++        (Lock::Blocking, Action::Increment),
++    );
++}
++
++#[test]
++fn blocking_lock_vs_blocking_lock_in_a_cache() {
++    two_threads_lock_the_same_key::<Cache>(
++        "LockableLruCache: blocking_lock vs blocking_lock, one removes the value",
++        true,
++        (Lock::Blocking, Action::Remove),
++        (Lock::Blocking, Action::Increment),
++    );
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// A thread unlocks a key while another thread does something with the same key
++// ---------------------------------------------------------------------------------------------------------------
++
++/// The first thread has key 1 locked and unlocks it while the second thread runs `other`.
++/// With `key_has_value`, the key has a value all the time. Without, it never has one.
++fn unlock_vs<M: Subject>(name: &str, key_has_value: bool, other: fn(&World<M>, Action)) {
++    let name = format!(
++        "{name}, the key {}",
++        if key_has_value {
++            "has a value"
++        } else {
++            "never has a value"
++        }
++    );
++    // What the second thread does if it gets the key
++    let action = if key_has_value {
++        Action::Increment
++    } else {
++        Action::Keep
++    };
++    Model::new(name).check(move || {
++        let world = World::<M>::new();
++        if key_has_value {
++            world.insert(1);
++        }
++        let guard = acquire(&world.keys, world.map.lock(1), Action::Keep);
++        let other = spawn({
++            let world = world.clone();
++            move || other(&world, action)
++        });
++        release(&world.keys, guard);
++        join(other);
++        world.assert_quiescent();
++    });
++}
++
++#[test]
++fn unlock_vs_blocking_lock() {
++    for key_has_value in [false, true] {
++        unlock_vs::<Map>("unlock vs blocking_lock", key_has_value, |world, action| {
++            world.lock_and_unlock(Lock::Blocking, 1, action);
++        });
++    }
++}
++
++#[test]
++fn unlock_vs_try_lock() {
++    for key_has_value in [false, true] {
++        unlock_vs::<Map>("unlock vs try_lock", key_has_value, |world, action| {
++            world.lock_and_unlock(Lock::Try, 1, action);
++        });
++    }
++}
++
++/// The second thread starts an `async_lock`, polls it once and gives up if it didn't get the key.
++#[test]
++fn unlock_vs_async_lock_that_gives_up() {
++    for key_has_value in [false, true] {
++        unlock_vs::<Map>(
++            "unlock vs async_lock that gets polled once and dropped",
++            key_has_value,
++            |world, action| {
++                let request = pin!(world.map.lock_async(1));
++                if let Poll::Ready(guard) = poll_once(request) {
++                    hold(&world.keys, guard, action);
++                }
++            },
++        );
++    }
++}
++
++/// The lock request waits for the key already when the first thread starts to unlock the key, and the second
++/// thread only drops the request. So the request can get dropped right after it was handed the lock.
++#[test]
++fn unlock_vs_drop_of_a_waiting_async_lock() {
++    for key_has_value in [false, true] {
++        Model::new(format!(
++            "unlock vs drop of a waiting async_lock, the key {}",
++            if key_has_value {
++                "has a value"
++            } else {
++                "never has a value"
++            }
++        ))
++        .check(move || {
++            let world = World::<Map>::new();
++            if key_has_value {
++                world.insert(1);
++            }
++            let guard = acquire(&world.keys, world.map.lock(1), Action::Keep);
++            let mut request = world.map.lock_async_owned(1);
++            assert!(poll_once(request.as_mut()).is_pending());
++            let other = spawn(move || std::mem::drop(request));
++            release(&world.keys, guard);
++            join(other);
++            world.assert_quiescent();
++        });
++    }
++}
++
++/// The second thread goes through all entries with a `lock_all_entries` stream.
++#[test]
++fn unlock_vs_lock_all_entries() {
++    for key_has_value in [false, true] {
++        unlock_vs::<Map>(
++            "unlock vs lock_all_entries",
++            key_has_value,
++            |world, action| {
++                let mut stream = world.map.stream();
++                while let Some(guard) = support::block_on(stream.next()) {
++                    hold(&world.keys, guard, action);
++                }
++            },
++        );
++    }
++}
++
++/// The second thread polls a `lock_all_entries` stream once and gives up if it didn't get the key.
++#[test]
++fn unlock_vs_lock_all_entries_that_gives_up() {
++    for key_has_value in [false, true] {
++        unlock_vs::<Map>(
++            "unlock vs lock_all_entries that gets polled once and dropped",
++            key_has_value,
++            |world, action| {
++                let mut stream = world.map.stream();
++                if let Poll::Ready(Some(guard)) = poll_once(pin!(stream.next())) {
++                    hold(&world.keys, guard, action);
++                }
++            },
++        );
++    }
++}
++
++/// The stream waits for the key already when the first thread starts to unlock the key, and the second thread
++/// only drops the stream.
++#[test]
++fn unlock_vs_drop_of_a_waiting_lock_all_entries_stream() {
++    for key_has_value in [false, true] {
++        Model::new(format!(
++            "unlock vs drop of a waiting lock_all_entries stream, the key {}",
++            if key_has_value {
++                "has a value"
++            } else {
++                "never has a value"
++            }
++        ))
++        .check(move || {
++            let world = World::<Map>::new();
++            if key_has_value {
++                world.insert(1);
++            }
++            let guard = acquire(&world.keys, world.map.lock(1), Action::Keep);
++            let mut stream = world.map.stream_owned();
++            assert!(poll_once(pin!(stream.next())).is_pending());
++            let other = spawn(move || std::mem::drop(stream));
++            release(&world.keys, guard);
++            join(other);
++            world.assert_quiescent();
++        });
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// Scans: a thread goes through the entries of the map while it holds the mutex around the map
++// ---------------------------------------------------------------------------------------------------------------
++
++/// Key 1 has a value. One thread locks key 2 with a limit of one entry, so the map looks for an entry to evict,
++/// which can only be key 1. The other thread locks key 1 in the meantime.
++fn eviction_vs_lock<M: Subject>(model: Model) {
++    model.check(|| {
++        let world = World::<M>::new();
++        world.insert(1);
++        let other = spawn({
++            let world = world.clone();
++            move || {
++                let guard = world.map.lock_with_limit(&world.keys, 2, 1);
++                hold(&world.keys, guard, Action::Increment);
++            }
++        });
++        world.lock_and_unlock(Lock::Blocking, 1, Action::Increment);
++        join(other);
++        world.assert_quiescent();
++    });
++}
++
++// Without the preemption bound, this model has 1.5 million runs.
++#[test]
++fn eviction_vs_blocking_lock() {
++    eviction_vs_lock::<Map>(
++        Model::new("blocking_lock with a limit that evicts vs blocking_lock")
++            .preemption_bound(6)
++            .tolerate_wakers_under_map_mutex(),
++    );
++}
++
++#[test]
++fn eviction_vs_blocking_lock_in_a_cache() {
++    eviction_vs_lock::<Cache>(
++        Model::new("LockableLruCache: blocking_lock with a limit that evicts vs blocking_lock")
++            .preemption_bound(6)
++            .tolerate_wakers_under_map_mutex(),
++    );
++}
++
++/// Keys 1 and 2 have values. One thread locks all entries that are unlocked, with
++/// `lock_entries_unlocked_for_at_least`, and removes their values. The other thread locks key 1 in the meantime.
++///
++/// With a duration of zero, the scan takes the entries that it finds unlocked. The only entry that it unlocks
++/// again while it holds the mutex around the map is one that was unlocked after the scan read the clock, and in
++/// this scenario nobody waits for the entry at that point. So P5 holds here.
++#[test]
++fn lock_entries_unlocked_for_at_least_vs_blocking_lock() {
++    Model::new("LockableLruCache: lock_entries_unlocked_for_at_least(0) vs blocking_lock").check(
++        || {
++            let world = World::<Cache>::new();
++            world.insert(1);
++            world.insert(2);
++            let other = spawn({
++                let world = world.clone();
++                move || {
++                    for guard in world.map.lock_entries_unlocked_for_at_least(Duration::ZERO) {
++                        hold(&world.keys, CacheGuard(guard), Action::Remove);
++                    }
++                }
++            });
++            world.lock_and_unlock(Lock::Blocking, 1, Action::Increment);
++            join(other);
++            world.assert_quiescent();
++        },
++    );
++}
++
++/// Further back than any entry of a model was unlocked. [support::LogicalTime] goes ahead by a nanosecond each
++/// time it gets read.
++const LONG_AGO: Duration = Duration::from_micros(1);
++
++/// A scan that looks at an entry locks it for a moment. A `try_lock` at that moment must not fail because of that.
++#[test]
++fn try_lock_doesnt_fail_because_a_scan_looks_at_the_entry() {
++    Model::new("LockableLruCache: lock_entries_unlocked_for_at_least that only looks vs try_lock")
++        .check(|| {
++            let world = World::<Cache>::new();
++            world.insert(1);
++            let other = spawn({
++                let world = world.clone();
++                move || {
++                    let found = world.map.lock_entries_unlocked_for_at_least(LONG_AGO);
++                    assert_eq!(0, found.count());
++                }
++            });
++            assert!(
++                world.lock_and_unlock(Lock::Try, 1, Action::Increment),
++                "`try_lock` failed although nobody had the key locked"
++            );
++            join(other);
++            world.assert_quiescent();
++        });
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// More threads, more keys, and the lock pool
++// ---------------------------------------------------------------------------------------------------------------
++
++/// One thread locks key 1 twice in a row, the other one once. The entry of the key can go away after the first
++/// time and come back for the second, while the other thread still has the old one.
++#[test]
++fn blocking_lock_twice_vs_blocking_lock() {
++    Model::new("blocking_lock twice vs blocking_lock, the key never has a value")
++        .preemption_bound(6)
++        .check(|| {
++            let world = World::<Map>::new();
++            let other = spawn({
++                let world = world.clone();
++                move || world.lock_and_unlock(Lock::Blocking, 1, Action::Keep)
++            });
++            world.lock_and_unlock(Lock::Blocking, 1, Action::Keep);
++            world.lock_and_unlock(Lock::Blocking, 1, Action::Keep);
++            join(other);
++            world.assert_quiescent();
++        });
++}
++
++// With a bound of 4, this model has 310 thousand runs, and with 5, 2.8 million.
++#[test]
++fn three_threads_lock_the_same_key() {
++    Model::new("blocking_lock vs blocking_lock vs blocking_lock, the key never has a value")
++        .preemption_bound(3)
++        .check(|| {
++            let world = World::<Map>::new();
++            let others = [(); 2].map(|()| {
++                spawn({
++                    let world = world.clone();
++                    move || world.lock_and_unlock(Lock::Blocking, 1, Action::Keep)
++                })
++            });
++            world.lock_and_unlock(Lock::Blocking, 1, Action::Keep);
++            for other in others {
++                join(other);
++            }
++            world.assert_quiescent();
++        });
++}
++
++#[test]
++fn two_threads_lock_different_keys() {
++    Model::new("blocking_lock vs blocking_lock on different keys, both insert").check(|| {
++        let world = World::<Map>::new();
++        let other = spawn({
++            let world = world.clone();
++            move || world.lock_and_unlock(Lock::Blocking, 2, Action::Increment)
++        });
++        world.lock_and_unlock(Lock::Blocking, 1, Action::Increment);
++        join(other);
++        world.assert_quiescent();
++    });
++}
++
++#[test]
++fn lock_pool() {
++    Model::new("LockPool: blocking_lock vs async_lock").check(|| {
++        let pool = Arc::new(LockPool::<u8>::new());
++        let guards = Arc::new(AtomicUsize::new(0));
++        let enter_and_leave = |guards: &AtomicUsize| {
++            assert_eq!(0, guards.fetch_add(1, SeqCst), "P1 violated");
++            assert_eq!(1, guards.fetch_sub(1, SeqCst), "P1 violated");
++        };
++        let other = spawn({
++            let pool = Arc::clone(&pool);
++            let guards = Arc::clone(&guards);
++            move || {
++                let guard = support::block_on(pool.async_lock(1));
++                enter_and_leave(&guards);
++                std::mem::drop(guard);
++            }
++        });
++        let guard = pool.blocking_lock(1);
++        enter_and_leave(&guards);
++        std::mem::drop(guard);
++        join(other);
++        assert_eq!(0, pool.num_locked(), "P2 violated: a key is still locked");
++    });
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// The checks themselves. They have to fail when there is something to find, and no mutation of the map that
++// was tried got as far as P1 or P6: an assertion of the map itself or P2 failed first.
++// ---------------------------------------------------------------------------------------------------------------
++
++/// Two threads lock key 1 in two different maps that share what the scenario knows about the keys. To the
++/// checks, that looks like one map that gives out two guards for one key. loom has to find a run in which both
++/// threads have their guard at the same time.
++#[test]
++#[should_panic(expected = "P1 violated")]
++fn the_check_of_p1_fails_if_two_guards_have_the_same_key() {
++    Model::new("self-test of P1: two maps that share the knowledge about the keys").check(|| {
++        let world = World::<Map>::new();
++        let other_world = World {
++            map: Arc::new(Map::default()),
++            keys: Arc::clone(&world.keys),
++        };
++        let other = spawn(move || {
++            other_world.lock_and_unlock(Lock::Blocking, 1, Action::Keep);
++        });
++        world.lock_and_unlock(Lock::Blocking, 1, Action::Keep);
++        join(other);
++    });
++}
++
++/// The same with a value: the guard of the second map doesn't show the value that the guard of the first map
++/// left.
++#[test]
++#[should_panic(expected = "P6 violated")]
++fn the_check_of_p6_fails_if_a_guard_doesnt_show_the_last_value() {
++    Model::new("self-test of P6: two maps that share the knowledge about the keys").check(|| {
++        let world = World::<Map>::new();
++        let other_world = World {
++            map: Arc::new(Map::default()),
++            keys: Arc::clone(&world.keys),
++        };
++        world.insert(1);
++        other_world.lock_and_unlock(Lock::Blocking, 1, Action::Keep);
++    });
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// Known problems of the map. These tests pass because the map fails them.
++// ---------------------------------------------------------------------------------------------------------------
++
++/// The scan that looks for entries to evict tells whether an entry is locked by locking it for a moment, while
++/// it holds the mutex around the map. A lock request that looked the entry up before can start to wait for it
++/// in that moment. Then the scan hands it the lock when it unlocks the entry, and calls its waker.
++#[test]
++#[should_panic(expected = "P5 violated")]
++fn real_1_eviction_scan_wakes_a_lock_request_under_the_map_mutex() {
++    eviction_vs_lock::<Map>(Model::new(
++        "REAL-1: blocking_lock with a limit that evicts vs blocking_lock, with P5",
++    ));
++}
++
++/// The same for the scan of `lock_entries_unlocked_for_at_least`, at the first entry that wasn't unlocked for
++/// long enough.
++#[test]
++#[should_panic(expected = "P5 violated")]
++fn real_1_lock_entries_unlocked_for_at_least_wakes_a_lock_request_under_the_map_mutex() {
++    Model::new(
++        "REAL-1: lock_entries_unlocked_for_at_least that only looks vs blocking_lock, with P5",
++    )
++    .check(|| {
++        let world = World::<Cache>::new();
++        world.insert(1);
++        let other = spawn({
++            let world = world.clone();
++            move || {
++                let found = world.map.lock_entries_unlocked_for_at_least(LONG_AGO);
++                assert_eq!(0, found.count());
++            }
++        });
++        world.lock_and_unlock(Lock::Blocking, 1, Action::Increment);
++        join(other);
++        world.assert_quiescent();
++    });
++}
++
++/// What that does to a waker that uses the map itself, like the waker of an executor that polls the task right
++/// away: the thread of the scan locks the mutex around the map a second time.
++#[test]
++#[should_panic(expected = "deadlock")]
++fn real_1_waker_that_uses_the_map_deadlocks_with_a_scan() {
++    struct UsesTheMap {
++        map: Arc<Cache>,
++        woken: loom::sync::Notify,
++    }
++
++    impl Wake for UsesTheMap {
++        fn wake(self: Arc<Self>) {
++            self.wake_by_ref();
++        }
++
++        fn wake_by_ref(self: &Arc<Self>) {
++            self.map.num_entries_or_locked();
++            self.woken.notify();
++        }
++    }
++
++    Model::new("REAL-1: lock_entries_unlocked_for_at_least that only looks vs async_lock with a waker that uses the map")
++        .tolerate_wakers_under_map_mutex()
++        .check(|| {
++            let world = World::<Cache>::new();
++            world.insert(1);
++            let other = spawn({
++                let world = world.clone();
++                move || {
++                    let found = world.map.lock_entries_unlocked_for_at_least(LONG_AGO);
++                    assert_eq!(0, found.count());
++                }
++            });
++            {
++                let uses_the_map = Arc::new(UsesTheMap {
++                    map: Arc::clone(&world.map),
++                    woken: loom::sync::Notify::new(),
++                });
++                let waker = Waker::from(Arc::clone(&uses_the_map));
++                let mut request = pin!(world.map.lock_async(1));
++                let guard = loop {
++                    match request.as_mut().poll(&mut Context::from_waker(&waker)) {
++                        Poll::Ready(guard) => break guard,
++                        Poll::Pending => uses_the_map.woken.wait(),
++                    }
++                };
++                hold(&world.keys, guard, Action::Increment);
++            }
++            join(other);
++            world.assert_quiescent();
++        });
++}
++
++/// `Clone` of a key panics in the scan of `lock_entries_unlocked_for_at_least` when the scan has locked an entry
++/// already. The guard of that entry gets dropped while the panic unwinds and the scan still holds the mutex
++/// around the map, and dropping a guard locks that mutex.
++///
++/// One thread is enough for this, so it doesn't need loom, and loom doesn't report it well: it panics about the
++/// deadlock while the first panic unwinds, and that aborts the process. Hence `#[ignore]`.
++#[test]
++#[ignore = "aborts the test process, because the map deadlocks while it unwinds"]
++fn real_2_panic_in_key_clone_during_a_scan() {
++    thread_local! {
++        /// The clone with this number panics, counted from 1 since the number was set
++        static CLONE_THAT_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++    }
++
++    #[derive(PartialEq, Eq, Hash)]
++    struct Key(u8);
++
++    impl Clone for Key {
++        fn clone(&self) -> Self {
++            let remaining = CLONE_THAT_PANICS.get();
++            CLONE_THAT_PANICS.set(remaining.saturating_sub(1));
++            if remaining == 1 {
++                panic!("The key panicked on purpose");
++            }
++            Self(self.0)
++        }
++    }
++
++    Model::new("REAL-2: Clone of a key panics in lock_entries_unlocked_for_at_least").check(|| {
++        // Unwinding is part of this model
++        support::set_model_unwinding(true);
++        let cache = LockableLruCache::<Key, u32, support::LogicalTime>::new();
++        for key in [1, 2] {
++            cache
++                .blocking_lock(Key(key), SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(0);
++        }
++        CLONE_THAT_PANICS.set(2);
++        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            cache
++                .lock_entries_unlocked_for_at_least(Duration::ZERO)
++                .count()
++        }));
++        assert!(result.is_err(), "The scan should have panicked");
++        // Both entries are unlocked again
++        assert_eq!(
++            2,
++            cache
++                .lock_entries_unlocked_for_at_least(Duration::ZERO)
++                .count()
++        );
++    });
++}
