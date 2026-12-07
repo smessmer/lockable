@@ -1,13 +1,39 @@
+diff --git a/src/limit.rs b/src/limit.rs
+index 44abac0..a935650 100644
+--- a/src/limit.rs
++++ b/src/limit.rs
+@@ -138,6 +138,10 @@ where
+         ///
+         /// Each of the guards is for an entry that has a value, [Guard::value] returns `Some` for all of them.
+         ///
++        /// The locking call drops this callback and what it owns before it returns. It may own guards of the same
++        /// map. The call can already hold the lock for its key at that point, so a destructor of something that the
++        /// callback owns must not lock that key.
++        ///
+         #[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
+         on_evict: OnEvictFn,
+         // TODO Once Rust has async drop, user code should do this in V::drop and we should remove `on_evict`. But we need to be careful that the entry stays locked while drop is running, so that user code doing a cache writeback can rely that no other thread tries to read it while it's written back.
+@@ -298,6 +302,10 @@ where
+         /// you need to clean up or flush data from those entries before you delete them. It is not `async`. If you need
+         /// an `async` callback, take a look at the functions taking [AsyncLimit] instead of [SyncLimit].
+         ///
++        /// The locking call drops this callback and what it owns before it returns. It may own guards of the same
++        /// map. The call can already hold the lock for its key at that point, so a destructor of something that the
++        /// callback owns must not lock that key.
++        ///
+         #[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
+         on_evict: OnEvictFn,
+     },
 diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
-index 0442bc9..2141a62 100644
+index 0442bc9..cf6cc9c 100644
 --- a/src/lockable_map_impl.rs
 +++ b/src/lockable_map_impl.rs
-@@ -200,10 +200,16 @@ where
+@@ -200,11 +200,24 @@ where
      /// captures its arguments into its future, so with a `&K` argument, this future would be `Send` only if `K` is
      /// `Sync`, whether or not the key is used after an `.await`. And so would the futures of [Self::async_lock] and
      /// [Self::try_lock_async], which hold this future while they await it.
 +    ///
-+    /// The limit stays with the caller, because `on_evict` and what it owns are the user's and dropping them is user
++    /// The caller gets the limit back, because `on_evict` and what it owns are the user's and dropping them is user
 +    /// code. It must not run while `entries` is locked: if `on_evict` owns a [Guard] of this map, dropping it locks
 +    /// `entries`. So the caller must not drop the limit before it has unlocked the `entries` that this returns. And if
 +    /// it has a [ReplicaArc] at that point, that one must be in an [EntryHandle] or a [Guard] first, because dropping
@@ -16,25 +42,72 @@ index 0442bc9..2141a62 100644
          this: &'s S,
          key: K,
 -        limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
-+        limit: &mut AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
-     ) -> Result<(K, EntriesGuard<'s, K, V, C>), E>
+-    ) -> Result<(K, EntriesGuard<'s, K, V, C>), E>
++        mut limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
++    ) -> Result<
++        (
++            K,
++            AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
++            EntriesGuard<'s, K, V, C>,
++        ),
++        E,
++    >
      where
          K: 's,
-@@ -221,7 +227,7 @@ where
+         V: 's,
+@@ -214,15 +227,20 @@ where
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
+         // Note: this logic is duplicated in _lock_entries_for_key_sync without the .await calls
+-        let entries = match limit {
+-            AsyncLimit::NoLimit { .. } => {
++        // We only borrow the limit for a moment and never across an `.await`: a `&mut` that lives in this future
++        // would make it, and the futures of [Self::async_lock] and [Self::try_lock_async], `!UnwindSafe`. And we
++        // don't move anything out of it, so that it gets dropped as a whole: by the caller, or, if this returns an
++        // error or panics, here, after `entries` got unlocked.
++        let max_entries = match &limit {
++            AsyncLimit::NoLimit { .. } => None,
++            AsyncLimit::SoftLimit { max_entries, .. } => Some(*max_entries),
++        };
++        let entries = match max_entries {
++            None => {
+                 // do nothing
+                 this.borrow()._entries()
              }
-             AsyncLimit::SoftLimit {
-                 max_entries,
+-            AsyncLimit::SoftLimit {
+-                max_entries,
 -                mut on_evict,
-+                on_evict,
-             } => {
+-            } => {
++            Some(max_entries) => {
                  // free up space for the new entry if necessary
                  loop {
-@@ -289,10 +295,12 @@ where
+                     let locked = {
+@@ -278,21 +296,30 @@ where
+                         std::mem::drop(entries);
+                         locked
+                     };
+-                    on_evict(locked).await?;
++                    let evicting = match &mut limit {
++                        AsyncLimit::SoftLimit { on_evict, .. } => on_evict(locked),
++                        AsyncLimit::NoLimit { .. } => {
++                            unreachable!("We only get here with a soft limit")
++                        }
++                    };
++                    evicting.await?;
+                 }
+             }
+         };
+-        Ok((key, entries))
++        Ok((key, limit, entries))
+     }
+ 
+     /// Locks `entries` for a locking call for `key`.
      ///
      /// With [SyncLimit::SoftLimit], it first evicts entries if the map, with an entry for `key`, has more than `max_entries` entries.
      /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
 +    ///
-+    /// The limit stays with the caller. See [Self::_lock_entries_for_key_async] for when the caller may drop it.
++    /// The limit stays with the caller. See [Self::_lock_entries_for_key_async] for why, and for when the caller may
++    /// drop it.
      fn _lock_entries_for_key_sync<'s, S, E, OnEvictFn>(
          this: &'s S,
          key: &K,
@@ -43,7 +116,7 @@ index 0442bc9..2141a62 100644
      ) -> Result<EntriesGuard<'s, K, V, C>, E>
      where
          K: 's,
-@@ -309,7 +317,7 @@ where
+@@ -309,7 +336,7 @@ where
              }
              SyncLimit::SoftLimit {
                  max_entries,
@@ -52,18 +125,24 @@ index 0442bc9..2141a62 100644
              } => {
                  // free up space for the new entry if necessary
                  loop {
-@@ -446,8 +454,9 @@ where
+@@ -440,14 +467,14 @@ where
+     pub fn blocking_lock<S, E, OnEvictFn>(
+         this: S,
+         key: K,
+-        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
++        mut limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
+     ) -> Result<Guard<K, V, C, S>, E>
+     where
          S: Borrow<Self> + Clone,
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
      {
-+        let mut limit = limit;
          let mutex = {
 -            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
 +            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
              Self::_load_or_insert_mutex_for_key(&mut entries, &key)
          };
          // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
-@@ -457,13 +466,20 @@ where
+@@ -457,13 +484,20 @@ where
                  // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
                  // It cleans up if we don't get the lock, i.e. if the following panics because we're in an async context.
                  let handle = EntryHandle::new(this, key, mutex);
@@ -85,19 +164,24 @@ index 0442bc9..2141a62 100644
              }
          }
      }
-@@ -479,8 +495,10 @@ where
+@@ -479,10 +513,13 @@ where
          F: Future<Output = Result<(), E>>,
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
      {
-+        let mut limit = limit;
-         let (key, mutex) = {
+-        let (key, mutex) = {
 -            let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
-+            let (key, mut entries) =
-+                Self::_lock_entries_for_key_async(&this, key, &mut limit).await?;
++        let (key, limit, mutex) = {
++            let (key, limit, entries) =
++                Self::_lock_entries_for_key_async(&this, key, limit).await?;
++            // Declared after `limit`, so that `entries` gets unlocked before `limit` gets dropped if the following panics
++            let mut entries = entries;
              let mutex = Self::_load_or_insert_mutex_for_key(&mut entries, &key);
-             (key, mutex)
+-            (key, mutex)
++            (key, limit, mutex)
          };
-@@ -491,13 +509,20 @@ where
+         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
+ 
+@@ -491,13 +528,20 @@ where
                  // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
                  // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
                  let handle = EntryHandle::new(this, key, mutex);
@@ -119,11 +203,17 @@ index 0442bc9..2141a62 100644
              }
          }
      }
-@@ -512,14 +537,19 @@ where
+@@ -506,20 +550,24 @@ where
+     pub fn try_lock<S, E, OnEvictFn>(
+         this: S,
+         key: K,
+-        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
++        mut limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
+     ) -> Result<Option<Guard<K, V, C, S>>, E>
+     where
          S: Borrow<Self> + Clone,
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
      {
-+        let mut limit = limit;
          let guard = {
 -            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
 +            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
@@ -141,17 +231,20 @@ index 0442bc9..2141a62 100644
      }
  
      #[inline]
-@@ -533,15 +563,21 @@ where
+@@ -533,15 +581,22 @@ where
          F: Future<Output = Result<(), E>>,
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
      {
-+        let mut limit = limit;
-         let (key, guard) = {
+-        let (key, guard) = {
 -            let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
-+            let (key, mut entries) =
-+                Self::_lock_entries_for_key_async(&this, key, &mut limit).await?;
++        let (key, limit, guard) = {
++            let (key, limit, entries) =
++                Self::_lock_entries_for_key_async(&this, key, limit).await?;
++            // Declared after `limit`, so that `entries` gets unlocked before `limit` gets dropped if the following panics
++            let mut entries = entries;
              let guard = Self::_try_lock_mutex_for_key(&mut entries, &key);
-             (key, guard)
+-            (key, guard)
++            (key, limit, guard)
          };
          // Now the global mutex is unlocked again so other threads can access the cache.
          // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
@@ -165,3 +258,38 @@ index 0442bc9..2141a62 100644
      }
  
      /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
+diff --git a/src/tests.rs b/src/tests.rs
+index f611b41..a1d048b 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -162,6 +162,9 @@ pub(crate) fn assert_send<T: Send>(_: &T) {}
+ /// Only compiles if the type of the argument is [Sync].
+ pub(crate) fn assert_sync<T: Sync>(_: &T) {}
+ 
++/// Only compiles if the type of the argument is [UnwindSafe](std::panic::UnwindSafe).
++pub(crate) fn assert_unwind_safe<T: std::panic::UnwindSafe>(_: &T) {}
++
+ /// Only compiles if `$type` does *not* implement `$trait`.
+ ///
+ /// It names a function of a helper trait that has two impls: one for all types, and one for all types
+@@ -5359,5 +5362,20 @@ macro_rules! instantiate_lockable_tests {
+                 assert_not_impl!(<$lockable_type<Rc<i64>, String> as Lockable<Rc<i64>, String>>::OwnedGuard: Send);
+             }
+         }
++
++        /// The futures of `try_lock_async` and `try_lock_owned_async` are `UnwindSafe` if their limit is, so that they
++        /// can be used with `FutureExt::catch_unwind`. They would lose that with a `&mut` that lives across an `.await`.
++        /// This is checked at compile time, the futures don't get polled.
++        mod unwind_safe {
++            use super::*;
++            use $crate::tests::assert_unwind_safe;
++
++            #[test]
++            fn futures_of_try_lock_async() {
++                let map = Arc::new($lockable_type::<i64, String>::new());
++                assert_unwind_safe(&map.try_lock_async(1, AsyncLimit::no_limit()));
++                assert_unwind_safe(&map.try_lock_owned_async(1, AsyncLimit::no_limit()));
++            }
++        }
+     }
+ }

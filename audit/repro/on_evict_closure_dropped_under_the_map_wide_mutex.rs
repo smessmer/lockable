@@ -10,7 +10,8 @@
 //! Dropping what the closure owns is user code:
 //!  - If it owns a guard of the same map, dropping that guard locks `entries`. The thread holds that mutex
 //!    already, so it hangs forever, and it never releases `entries`, so every other thread that uses the map
-//!    hangs as well. The same goes for a lock request that waits and for a stream of `lock_all_entries`.
+//!    hangs as well. The same goes for a lock request that waits and for a stream of `lock_all_entries` that
+//!    waits for an entry.
 //!  - If a destructor panics, `entries` stays locked for good: the lock on it is the value of that match arm,
 //!    and Rust (1.100) doesn't drop the value of an arm when the destructor of one of the arm's variables
 //!    panics. The map isn't poisoned, every later call on it hangs.
@@ -21,6 +22,7 @@
 //! Uses only the public API. Run with:
 //!   cargo test --test on_evict_closure_dropped_under_the_map_wide_mutex
 
+use futures::Stream;
 use futures::executor::block_on;
 use lockable::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
 use std::future::Future;
@@ -181,6 +183,31 @@ fn closure_owns_a_lock_request_that_waits(call: Call) {
     assert_eq!(Outcome::Returned(()), outcome);
 }
 
+/// The closure owns a `lock_all_entries` stream that waits for key 1, the call is for key 2.
+/// At HEAD, the call hangs.
+fn closure_owns_a_stream_that_waits(call: Call) {
+    let outcome = outcome_of(move || {
+        let map = Arc::new(Map::new());
+        let mut guard_for_key_1 = map
+            .blocking_lock(1, SyncLimit::no_limit())
+            .infallible_unwrap();
+        guard_for_key_1.insert(String::from("Value"));
+        let mut stream = Box::pin(block_on(map.lock_all_entries()));
+        let waker = futures::task::noop_waker();
+        let is_waiting = stream
+            .as_mut()
+            .poll_next(&mut Context::from_waker(&waker))
+            .is_pending();
+        assert!(is_waiting);
+
+        call(&map, 2, Box::new(stream));
+
+        drop(guard_for_key_1);
+        assert_eq!(1, map.num_entries_or_locked());
+    });
+    assert_eq!(Outcome::Returned(()), outcome);
+}
+
 /// When it gets dropped, it lets another thread use the map and reports whether that thread got its answer.
 /// `num_entries_or_locked` locks the mutex around all entries, so if it doesn't answer, somebody holds that
 /// mutex.
@@ -294,6 +321,11 @@ macro_rules! tests_for {
             #[test]
             fn closure_owns_a_lock_request_that_waits() {
                 super::closure_owns_a_lock_request_that_waits(super::$call);
+            }
+
+            #[test]
+            fn closure_owns_a_stream_that_waits() {
+                super::closure_owns_a_stream_that_waits(super::$call);
             }
 
             #[test]
