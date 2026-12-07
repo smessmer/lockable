@@ -13,6 +13,7 @@ to keep it out of the published crate.
 | [`proposed-invariants.md`](proposed-invariants.md) | A list of invariants, rules and assumptions that the guarantees do follow from, with what today's comment says about each item and whether the code keeps it. |
 | `repro/` | Eight integration tests on the public API. Seven show a finding each, one states what a candidate fix leaves. |
 | `fix-lock_all_unlocked.patch`, `fix-drop-of-on_evict-closure.patch` | Candidate fixes for two of the hangs that were found. |
+| `auto-trait-probes/` | 2113 compile probes for the auto traits of the futures that the async locking calls return, to see whether a change to these calls changes any of them. |
 | `tests-*.patch`, `stress-test.patch`, `fault-injection-sweep.py` | Tests that look at one area each: what the crate assumes about tokio and `futures`, cancellation and streams, panics in user code, the two map backends and the limits, and a stress test. |
 | `model/` | An abstract model of the locking protocol, checked exhaustively with stateright. |
 | `loom-prototype.patch`, `shuttle-prototype.patch`, `miri-prototype.patch` | Three ways to check the real code on CI, as prototypes. |
@@ -64,6 +65,24 @@ behind. The second let `_lock_entries_for_key_async` borrow the limit too. A `&m
 `try_lock_owned_async` lost `UnwindSafe`, and a `FutureExt::catch_unwind` on them stopped compiling. Now
 nothing borrows the limit across an `.await`, and the patch adds a test that checks `UnwindSafe` for these
 two futures at compile time.
+
+`auto-trait-probes/` asks the same kind of question 2113 times, each in a test target of its own: is the
+future of this call `Send`, `Sync`, `UnwindSafe`, `RefUnwindSafe`, `Unpin`, `'static`, and does it compile
+in a spawned task, in a `Box<dyn Future + Send>`, with `catch_unwind` and so on, for keys, values, closures
+and `on_evict` futures that are `Send + Sync`, only one of the two, or neither. 931 probes compile at
+`5e4e2c2` and 1182 don't, and a change to the locking calls shouldn't move a probe from one side to the
+other:
+
+```
+python3 audit/auto-trait-probes/probe.py run <checkout of 5e4e2c2> /tmp/probes-before
+python3 audit/auto-trait-probes/probe.py run <checkout with the change> /tmp/probes-after
+python3 audit/auto-trait-probes/probe.py compare /tmp/probes-before/results.tsv /tmp/probes-after/results.tsv
+```
+
+One run takes about half a minute. With this version of the patch no probe differs, and the ones that
+don't compile fail with the same first error. With the second version, 38 probes that compile at `5e4e2c2`
+didn't anymore, and 215 others failed with another first error, all 253 of them about `UnwindSafe` or
+`catch_unwind`.
 
 What the patch can't change: a new entry gets locked while the map-wide mutex is held, and `try_lock` and
 `try_lock_async` lock under it on purpose. On those paths the call holds the lock for its key when it drops
