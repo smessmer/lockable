@@ -1524,66 +1524,106 @@ index 0000000..b2cf617
 +}
 diff --git a/src/l8_panic_in_key.rs b/src/l8_panic_in_key.rs
 new file mode 100644
-index 0000000..08d0a5b
+index 0000000..35f76ef
 --- /dev/null
 +++ b/src/l8_panic_in_key.rs
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,97 @@
 +//! L8 audit.
-+//! A panic in `K::hash` (or `K::eq`) in the middle of [InsertionOrderIter::next] loses the item that the iterator
-+//! had taken out of the queue: its entry stays in the map without an item, so it would never be returned by
-+//! `eviction_order` again. In [LockableMapImpl] the panic poisons `entries`, so nobody gets to see that.
++//! A panic in `K::hash` or `K::eq` in the middle of [InsertionOrderIter::next] loses the item that the iterator
++//! had taken out of the queue: its entry stays in the map without an item. `eviction_order` then returns that
++//! entry only while somebody other than the map has a reference to it. In [LockableMapImpl] the panic normally
++//! poisons `entries`, so nobody gets to see that.
 +use super::*;
 +use std::cell::Cell;
 +use std::hash::{Hash, Hasher};
 +use std::panic::{AssertUnwindSafe, catch_unwind};
 +
-+thread_local! {
-+    static HASH_PANICS: Cell<bool> = const { Cell::new(false) };
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Method {
++    Hash,
++    Eq,
 +}
 +
-+#[derive(Clone, PartialEq, Eq, Debug)]
++thread_local! {
++    /// The method of [Key] that panics on this thread
++    static PANICS: Cell<Option<Method>> = const { Cell::new(None) };
++}
++
++#[derive(Clone, Debug)]
 +struct Key(u8);
 +impl Hash for Key {
 +    fn hash<H: Hasher>(&self, state: &mut H) {
-+        assert!(!HASH_PANICS.get(), "Key::hash panicked on purpose");
++        assert!(
++            PANICS.get() != Some(Method::Hash),
++            "Key::hash panicked on purpose"
++        );
 +        self.0.hash(state);
 +    }
 +}
++impl PartialEq for Key {
++    fn eq(&self, other: &Self) -> bool {
++        assert!(
++            PANICS.get() != Some(Method::Eq),
++            "Key::eq panicked on purpose"
++        );
++        self.0 == other.0
++    }
++}
++impl Eq for Key {}
 +
-+#[test]
-+fn l8_panic_in_hash_during_next_loses_the_item() {
++fn keys_in_eviction_order(map: &mut HashMapWithInsertionOrder<Key, u64>) -> Vec<u8> {
++    map.eviction_order().map(|(key, _entry)| key.0).collect()
++}
++
++fn panic_during_next_loses_the_item(method: Method) {
 +    let mut map = HashMapWithInsertionOrder::<Key, u64>::new();
 +    map.track_eviction_order();
 +    for key in 0..3 {
 +        let _ = map.get_or_insert_none(&Key(key));
 +    }
 +    map.assert_invariant();
-+    let keys = |map: &mut HashMapWithInsertionOrder<Key, u64>| -> Vec<u8> {
-+        map.eviction_order().map(|(key, _entry)| key.0).collect()
-+    };
-+    assert_eq!(vec![0, 1, 2], keys(&mut map));
++    assert_eq!(vec![0, 1, 2], keys_in_eviction_order(&mut map));
 +
-+    HASH_PANICS.set(true);
++    PANICS.set(Some(method));
 +    let result = catch_unwind(AssertUnwindSafe(|| {
 +        let mut iter = map.eviction_order();
 +        let _ = iter.next();
 +    }));
-+    HASH_PANICS.set(false);
++    PANICS.set(None);
 +    assert!(result.is_err());
 +
 +    println!(
-+        "after the panic: entries={} items in the insertion order={} eviction_order={:?}",
++        "after the panic of Key::{method:?}: entries={} items in the insertion order={} eviction_order={:?}",
 +        map.len(),
 +        map.insertion_order.as_ref().unwrap().len(),
-+        keys(&mut map)
++        keys_in_eviction_order(&mut map)
 +    );
 +    assert_eq!(3, map.len());
 +    assert_eq!(2, map.insertion_order.as_ref().unwrap().len());
 +    // The entry of key 0 is in the map, nobody has a reference to it, and eviction_order doesn't return it
 +    assert!(map.peek(&Key(0)).is_some());
-+    assert_eq!(vec![1, 2], keys(&mut map));
++    assert_eq!(vec![1, 2], keys_in_eviction_order(&mut map));
++    // It comes last while somebody has a reference to it, like a locking call has between looking the entry up
++    // and locking it
++    let replica = PrimaryArc::clone(map.peek(&Key(0)).unwrap());
++    assert_eq!(vec![1, 2, 0], keys_in_eviction_order(&mut map));
++    std::mem::drop(replica);
++    assert_eq!(vec![1, 2], keys_in_eviction_order(&mut map));
 +    let invariant = catch_unwind(AssertUnwindSafe(|| map.assert_invariant()));
-+    assert!(invariant.is_err(), "assert_invariant must notice the missing item");
++    assert!(
++        invariant.is_err(),
++        "assert_invariant must notice the missing item"
++    );
++}
++
++#[test]
++fn l8_panic_in_hash_during_next_loses_the_item() {
++    panic_during_next_loses_the_item(Method::Hash);
++}
++
++#[test]
++fn l8_panic_in_eq_during_next_loses_the_item() {
++    panic_during_next_loses_the_item(Method::Eq);
 +}
 diff --git a/src/lib.rs b/src/lib.rs
 index 2de767b..e43bad9 100644

@@ -31,7 +31,8 @@ thread_local! {
 }
 
 /// A key whose `Hash` panics on its third call within one locking call, if that is switched on.
-/// A locking call hashes its key once. Only a rehash hashes more often.
+/// A locking call without a limit hashes its key once, or twice if the key is new in a `LockableLruCache`.
+/// A third call can only come from a rehash.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Key(u64);
 
@@ -207,7 +208,7 @@ macro_rules! instantiate_tests {
             }
 
             /// The destructor of the value asks the map for its number of entries.
-            /// At HEAD, a `LockableHashMap` runs it while it holds `entries`, and the thread hangs.
+            /// At `5e4e2c2`, a `LockableHashMap` runs it while it holds `entries`, and the thread hangs.
             #[test]
             fn destructor_of_the_value_uses_the_map() {
                 assert_eq!(LockingCall::Panicked, run(true));

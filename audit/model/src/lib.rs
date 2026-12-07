@@ -175,7 +175,7 @@ pub struct Config {
     /// `K::clone` can panic in `lock_all_unlocked` once the scan has collected a guard (REAL-2)
     pub key_clone_panics: bool,
 
-    // ----- the rules of the protocol. `true` is what the code at HEAD does. -----
+    // ----- the rules of the protocol. `true` is what the code at `5e4e2c2` does. -----
     /// 2A: a reference to an entry is only made from the map's `PrimaryArc` while `entries` is locked.
     /// `false`: the lock request looks the entry up under `entries` and makes its reference afterwards.
     pub rule_2a: bool,
@@ -204,7 +204,7 @@ pub struct Config {
     /// `false`: that path locks `entries` first, like the code before PR #34.
     pub unlock_outside: bool,
 
-    // ----- rules that the crate follows but doesn't state. `false` is what the code at HEAD does. -----
+    // ----- rules that the crate follows but doesn't state. `false` is what the code at `5e4e2c2` does. -----
     /// P3 (entry identity): the cleanup of `EntryHandle::drop` removes an entry without value that
     /// it can lock, whether or not somebody else has a reference to it.
     pub remove_referenced: bool,

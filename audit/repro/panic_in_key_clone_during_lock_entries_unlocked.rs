@@ -129,7 +129,7 @@ fn clone_of_the_first_key_panics() {
 }
 
 /// The key of the second entry panics, when the guard for the first entry exists already.
-/// The panic must come out of the call here too. At HEAD, the call hangs instead.
+/// The panic must come out of the call here too. At `5e4e2c2`, the call hangs instead.
 #[test]
 fn clone_of_the_second_key_panics() {
     assert_eq!(

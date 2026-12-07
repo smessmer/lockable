@@ -226,7 +226,7 @@ macro_rules! instantiate_tests {
             }
 
             /// The locking call runs while its thread unwinds from another panic.
-            /// At HEAD, the map goes on working, without the entries that the hash table dropped.
+            /// At `5e4e2c2`, the map goes on working, without the entries that the hash table dropped.
             #[test]
             fn locking_call_on_a_thread_that_is_unwinding() {
                 let outcome = outcome(true);

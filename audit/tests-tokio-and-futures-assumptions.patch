@@ -640,10 +640,10 @@ index aef0982..adb4310 100644
  /// The next time [PrimaryArc::is_locked] finds a mutex unlocked on the current thread, it calls `hook` right before it
 diff --git a/tests/audit_l5_tokio_facts.rs b/tests/audit_l5_tokio_facts.rs
 new file mode 100644
-index 0000000..2cbeabc
+index 0000000..9ae2be9
 --- /dev/null
 +++ b/tests/audit_l5_tokio_facts.rs
-@@ -0,0 +1,782 @@
+@@ -0,0 +1,798 @@
 +// L5 audit: tests that pin down the behaviour of tokio::sync::Mutex, tokio's task wakers and
 +// futures::stream::FuturesUnordered that the lockable crate relies on or defends against.
 +// Lines starting with "FACT" are printed for the report (run with --nocapture).
@@ -920,17 +920,23 @@ index 0000000..2cbeabc
 +    assert!(futures::poll!(waiter.as_mut()).is_pending());
 +    std::mem::drop(holder);
 +    use_up_the_budget_of_this_task().await;
-+    let poll = futures::poll!(waiter.as_mut());
++    let (waker, woken) = counting_waker();
++    let poll = poll_once(&mut waiter, &waker);
 +    let is_pending = poll.is_pending();
 +    std::mem::drop(poll);
 +    let locked = mutex.try_lock().is_err();
++    let woken_during_the_poll = woken.load(Ordering::SeqCst);
++    // tokio wakes the task again so that it comes back with a new budget: during that poll if the thread isn't
++    // running the scheduler of a runtime, and otherwise once the task has given control back to the scheduler
++    tokio::task::yield_now().await;
++    let woken_after_a_yield = woken.load(Ordering::SeqCst);
 +    println!(
-+        "FACT4b: waiter that was handed the lock, task without budget: poll is pending: {is_pending}; mutex is locked meanwhile: {locked}"
++        "FACT4b: waiter that was handed the lock, task without budget: poll is pending: {is_pending}; mutex is locked meanwhile: {locked}; wakes during that poll: {woken_during_the_poll}, until the task has yielded once: {woken_after_a_yield}"
 +    );
 +    assert!(is_pending);
 +    assert!(locked);
++    assert_eq!(1, woken_after_a_yield);
 +    // With a new budget it gets the lock
-+    tokio::task::yield_now().await;
 +    assert!(futures::poll!(waiter.as_mut()).is_ready());
 +
 +    // (c) try_lock doesn't use the budget and doesn't care about it
@@ -1211,6 +1217,16 @@ index 0000000..2cbeabc
 +    );
 +    // It stops after two of them and leaves the others unpolled for this call
 +    assert_eq!(vec![1, 1, 0, 0], polls);
++    // It has woken the task that polled it. The first of the two wakes is the one that the first future's own
++    // wake-up passed on, the second is the one for stopping early.
++    assert_eq!(2, parent_woken.load(Ordering::SeqCst));
++    // The next poll_next goes on with the futures that it left out
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++    let polls: Vec<usize> = handles
++        .iter()
++        .map(|handle| handle.polls.load(Ordering::SeqCst))
++        .collect();
++    assert_eq!(vec![1, 1, 1, 1], polls);
 +}
 +
 +#[test]

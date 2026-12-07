@@ -154,7 +154,7 @@ macro_rules! instantiate_tests {
                 );
             }
 
-            /// At HEAD, three of the four lock requests that were in line behind the stream wait forever.
+            /// At `5e4e2c2`, three of the four lock requests that were in line behind the stream wait forever.
             #[test]
             fn stream_gets_dropped_on_a_poisoned_map() {
                 let outcomes = stream_gets_dropped(4, true);
@@ -202,7 +202,7 @@ macro_rules! instantiate_tests {
 
             /// Which of the stream's requests gets dropped first is up to `FuturesUnordered`, so this looks
             /// at both cases.
-            /// At HEAD, the lock request waits forever in one of them.
+            /// At `5e4e2c2`, the lock request waits forever in one of them.
             #[test]
             fn key_hash_panics_in_the_cleanup_of_a_dropped_stream() {
                 let outcomes = [
