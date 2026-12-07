@@ -133,6 +133,8 @@ where
     }
 
     /// Return the number of locked keys in the pool.
+    /// A key that several calls wanted to lock at the same time can still be counted for a moment after
+    /// the last of them has unlocked it.
     ///
     /// Examples
     /// -----
@@ -178,8 +180,9 @@ where
     /// - Called from async code that runs on a tokio runtime (in a task, or in a future that `Runtime::block_on` runs),
     ///   this function panics if the key has an entry in the [LockableHashMap] that the pool is built on, because it then
     ///   locks the entry with [tokio::sync::Mutex::blocking_lock_owned], which panics there. A key has an entry while it
-    ///   is locked and while other calls wait for it. For a key without an entry, the function creates the entry and
-    ///   locks it without waiting, and doesn't panic. Under other async runtimes, it doesn't panic.
+    ///   is locked and while other calls wait for it, and it can still have one for a moment after that. For a key
+    ///   without an entry, the function creates the entry and locks it without waiting, and doesn't panic. Under other
+    ///   async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -398,6 +401,8 @@ where
     // }
 
     /// Returns all of the keys that are currently locked.
+    /// A key that several calls wanted to lock at the same time can still be listed for a moment after
+    /// the last of them has unlocked it.
     ///
     /// This function has a high performance cost because it needs to lock the whole
     /// map to get a consistent snapshot and clone all the keys.
@@ -666,6 +671,42 @@ mod tests {
             "LockPool { map: LockableHashMap { map_impl: LockableMapImpl } }",
             format!("{pool:?}"),
         );
+    }
+
+    /// Like the tests of the same name for [LockableHashMap]: Unlocking a key calls the waker of the task that
+    /// waits for the key, and here that waker polls the task on the thread that unlocks the key.
+    mod unlocking_a_key_that_a_task_waits_for {
+        use super::*;
+        use crate::tests::{InlineTask, OnWake, run_with_timeout};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+
+        #[test]
+        fn waker_polls_the_task_which_panics_while_it_has_the_lock() {
+            let (pool, unlock_panic) = run_with_timeout(Duration::from_secs(10), || {
+                let pool = Arc::new(LockPool::<isize>::new());
+                let holder = pool.blocking_lock(4);
+                let task = InlineTask::new(OnWake::Poll, {
+                    let pool = Arc::clone(&pool);
+                    async move {
+                        let _guard = pool.async_lock(4).await;
+                        panic!("The task panics on purpose");
+                    }
+                });
+                task.poll();
+                assert!(!task.is_gone(), "The task must be waiting for the key now");
+
+                let unlock_panic = catch_unwind(AssertUnwindSafe(move || std::mem::drop(holder)))
+                    .err()
+                    .map(|payload| crate::tests::panic_message(&*payload));
+                (pool, unlock_panic)
+            });
+            assert_eq!(
+                Some(String::from("The task panics on purpose")),
+                unlock_panic
+            );
+            assert_eq!(0, pool.num_locked());
+        }
     }
 
     /// Like the tests of the same name for [LockableHashMap]: The pool, its guards and its futures only need

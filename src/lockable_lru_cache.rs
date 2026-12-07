@@ -55,10 +55,6 @@ where
         }
     }
 
-    fn get(&mut self, key: &K) -> Option<&Entry<V>> {
-        LruCache::get(self, key)
-    }
-
     fn peek(&self, key: &K) -> Option<&Entry<V>> {
         // Unlike [LruCache::get], this doesn't change the LRU order
         LruCache::peek(self, key)
@@ -353,6 +349,8 @@ where
     /// Return the number of cache entries.
     ///
     /// Corner case: Currently locked keys are counted even if they don't have any data in the cache.
+    /// A key that several calls wanted to lock at the same time can still be counted for a moment after
+    /// the last of them has unlocked it.
     ///
     /// Examples
     /// -----
@@ -408,7 +406,8 @@ where
     ///   this function panics if the key has a value in the cache, or is locked, or other calls are waiting to lock it.
     ///   It then locks the key with [tokio::sync::Mutex::blocking_lock_owned], which panics there, also if the key isn't
     ///   locked. A key without a value that nobody has locked or is waiting for gets locked without waiting, and then
-    ///   this function doesn't panic. Under other async runtimes, it doesn't panic.
+    ///   this function doesn't panic. For a moment after several calls wanted to lock the key at the same time, it
+    ///   can still panic. Under other async runtimes, it doesn't panic.
     ///
     /// Examples
     /// -----
@@ -800,6 +799,8 @@ where
 
     /// Returns all of the keys that currently have an entry in the map.
     /// Caveat: Currently locked keys are listed even if they don't carry a value.
+    /// A key that several calls wanted to lock at the same time can still be listed for a moment after
+    /// the last of them has unlocked it.
     ///
     /// This function has a high performance cost because it needs to lock the whole
     /// map to get a consistent snapshot and clone all the keys.
@@ -1957,6 +1958,49 @@ mod tests {
         assert_eq!(vec![1], thread.join().unwrap());
     }
 
+    /// Unlocking an entry counts as unlocking it also if a lock request waits for the entry at that moment.
+    /// The request here gives up after it was handed the lock, so the unlock of the guard stays the last one.
+    #[test]
+    fn unlocking_an_entry_that_a_lock_request_waits_for_sets_the_time_of_the_last_unlock() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let map = LockableLruCache::<i64, String, MockTime>::new();
+        let mut holder = map.blocking_lock(1, SyncLimit::no_limit()).unwrap();
+        holder.insert(String::from("Value 1"));
+
+        let mut request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "The request must be waiting for the key now"
+        );
+
+        // The entry gets unlocked one second after it got its value. The request is handed the lock and gives
+        // it up without having used the entry.
+        map.time_provider().advance_time(Duration::from_secs(1));
+        std::mem::drop(holder);
+        std::mem::drop(request);
+
+        // 400ms after the unlock, the entry isn't old enough. Counted from when it got its value, it would be.
+        map.time_provider().advance_time(Duration::from_millis(400));
+        let old_enough: Vec<i64> = map
+            .lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+            .map(|guard| *guard.key())
+            .collect();
+        assert_eq!(Vec::<i64>::new(), old_enough);
+
+        // 800ms after the unlock, it is
+        map.time_provider().advance_time(Duration::from_millis(400));
+        let old_enough: Vec<i64> = map
+            .lock_entries_unlocked_for_at_least(Duration::from_millis(500))
+            .map(|guard| *guard.key())
+            .collect();
+        assert_eq!(vec![1], old_enough);
+    }
+
     mod try_lock_while_another_thread_calls_lock_entries_unlocked_for_at_least {
         // `lock_entries_unlocked_for_at_least` locks some entries for a moment to look at them, while it holds the
         // map-wide lock: the first unlocked entry that isn't old enough, where it stops, and entries without value,
@@ -2097,6 +2141,28 @@ mod tests {
         // And the same after the stream returned all entries
         assert_eq!(2, stream.count().await);
         assert_eq!(vec![1, 2, 3], map.keys_with_entries_or_locked());
+    }
+
+    #[tokio::test]
+    async fn unlocking_a_key_doesnt_change_the_lru_order() {
+        // Only locking an entry by its key is a use of it. Unlocking it isn't, also not for a key without a value
+        // whose entry stays in the cache because another lock request waits for it.
+        let map = LockableLruCache::<i64, String>::new();
+        let guard = map.async_lock(1, AsyncLimit::no_limit()).await.unwrap();
+        let mut lock_request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
+        assert!(futures::poll!(lock_request.as_mut()).is_pending());
+        map.async_lock(2, AsyncLimit::no_limit())
+            .await
+            .unwrap()
+            .insert(String::from("Value 2"));
+        assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
+
+        std::mem::drop(guard);
+        assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
+
+        // And the same for the lock request, which gives the key a value
+        lock_request.await.unwrap().insert(String::from("Value 1"));
+        assert_eq!(vec![1, 2], map.keys_with_entries_or_locked());
     }
 
     #[tokio::test]
