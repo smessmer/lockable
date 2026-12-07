@@ -1,0 +1,167 @@
+diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
+index 0442bc9..2141a62 100644
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -200,10 +200,16 @@ where
+     /// captures its arguments into its future, so with a `&K` argument, this future would be `Send` only if `K` is
+     /// `Sync`, whether or not the key is used after an `.await`. And so would the futures of [Self::async_lock] and
+     /// [Self::try_lock_async], which hold this future while they await it.
++    ///
++    /// The limit stays with the caller, because `on_evict` and what it owns are the user's and dropping them is user
++    /// code. It must not run while `entries` is locked: if `on_evict` owns a [Guard] of this map, dropping it locks
++    /// `entries`. So the caller must not drop the limit before it has unlocked the `entries` that this returns. And if
++    /// it has a [ReplicaArc] at that point, that one must be in an [EntryHandle] or a [Guard] first, because dropping
++    /// the limit can panic (see invariant 2C).
+     async fn _lock_entries_for_key_async<'s, S, E, F, OnEvictFn>(
+         this: &'s S,
+         key: K,
+-        limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
++        limit: &mut AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
+     ) -> Result<(K, EntriesGuard<'s, K, V, C>), E>
+     where
+         K: 's,
+@@ -221,7 +227,7 @@ where
+             }
+             AsyncLimit::SoftLimit {
+                 max_entries,
+-                mut on_evict,
++                on_evict,
+             } => {
+                 // free up space for the new entry if necessary
+                 loop {
+@@ -289,10 +295,12 @@ where
+     ///
+     /// With [SyncLimit::SoftLimit], it first evicts entries if the map, with an entry for `key`, has more than `max_entries` entries.
+     /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
++    ///
++    /// The limit stays with the caller. See [Self::_lock_entries_for_key_async] for when the caller may drop it.
+     fn _lock_entries_for_key_sync<'s, S, E, OnEvictFn>(
+         this: &'s S,
+         key: &K,
+-        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
++        limit: &mut SyncLimit<K, V, C, S, E, OnEvictFn>,
+     ) -> Result<EntriesGuard<'s, K, V, C>, E>
+     where
+         K: 's,
+@@ -309,7 +317,7 @@ where
+             }
+             SyncLimit::SoftLimit {
+                 max_entries,
+-                mut on_evict,
++                on_evict,
+             } => {
+                 // free up space for the new entry if necessary
+                 loop {
+@@ -446,8 +454,9 @@ where
+         S: Borrow<Self> + Clone,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
+     {
++        let mut limit = limit;
+         let mutex = {
+-            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
++            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
+             Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+         };
+         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
+@@ -457,13 +466,20 @@ where
+                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                 // It cleans up if we don't get the lock, i.e. if the following panics because we're in an async context.
+                 let handle = EntryHandle::new(this, key, mutex);
++                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [EntryHandle]
++                // cleans up if it panics, and before we wait for the entry, which something that it owns may have locked.
++                std::mem::drop(limit);
+                 // The following blocks the thread until the mutex for this key is acquired.
+                 let guard = handle.mutex().blocking_lock_owned();
+                 Ok(handle.into_guard(guard))
+             }
+             LoadOrInsertMutexResult::Inserted { mutex, guard } => {
+                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+-                Ok(Self::_make_guard(this, key, mutex, guard))
++                let guard = Self::_make_guard(this, key, mutex, guard);
++                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
++                // cleans up if it panics.
++                std::mem::drop(limit);
++                Ok(guard)
+             }
+         }
+     }
+@@ -479,8 +495,10 @@ where
+         F: Future<Output = Result<(), E>>,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
++        let mut limit = limit;
+         let (key, mutex) = {
+-            let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
++            let (key, mut entries) =
++                Self::_lock_entries_for_key_async(&this, key, &mut limit).await?;
+             let mutex = Self::_load_or_insert_mutex_for_key(&mut entries, &key);
+             (key, mutex)
+         };
+@@ -491,13 +509,20 @@ where
+                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                 // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
+                 let handle = EntryHandle::new(this, key, mutex);
++                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [EntryHandle]
++                // cleans up if it panics, and before we wait for the entry, which something that it owns may have locked.
++                std::mem::drop(limit);
+                 // The following blocks the task until the mutex for this key is acquired.
+                 let guard = handle.mutex().lock_owned().await;
+                 Ok(handle.into_guard(guard))
+             }
+             LoadOrInsertMutexResult::Inserted { mutex, guard } => {
+                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+-                Ok(Self::_make_guard(this, key, mutex, guard))
++                let guard = Self::_make_guard(this, key, mutex, guard);
++                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
++                // cleans up if it panics.
++                std::mem::drop(limit);
++                Ok(guard)
+             }
+         }
+     }
+@@ -512,14 +537,19 @@ where
+         S: Borrow<Self> + Clone,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
+     {
++        let mut limit = limit;
+         let guard = {
+-            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
++            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
+             Self::_try_lock_mutex_for_key(&mut entries, &key)
+         };
+         // Now the global mutex is unlocked again so other threads can access the cache.
+         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
+-        Ok(guard.map(|(mutex, guard)| Self::_make_guard(this, key, mutex, guard)))
++        let guard = guard.map(|(mutex, guard)| Self::_make_guard(this, key, mutex, guard));
++        // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
++        // cleans up if it panics.
++        std::mem::drop(limit);
++        Ok(guard)
+     }
+ 
+     #[inline]
+@@ -533,15 +563,21 @@ where
+         F: Future<Output = Result<(), E>>,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
++        let mut limit = limit;
+         let (key, guard) = {
+-            let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
++            let (key, mut entries) =
++                Self::_lock_entries_for_key_async(&this, key, &mut limit).await?;
+             let guard = Self::_try_lock_mutex_for_key(&mut entries, &key);
+             (key, guard)
+         };
+         // Now the global mutex is unlocked again so other threads can access the cache.
+         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
+-        Ok(guard.map(|(mutex, guard)| Self::_make_guard(this, key, mutex, guard)))
++        let guard = guard.map(|(mutex, guard)| Self::_make_guard(this, key, mutex, guard));
++        // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
++        // cleans up if it panics.
++        std::mem::drop(limit);
++        Ok(guard)
+     }
+ 
+     /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
