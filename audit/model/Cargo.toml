@@ -1,0 +1,20 @@
+[package]
+name = "lockable-model"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Abstract, exhaustively model-checked model of the locking protocol of the lockable crate"
+
+# This is a standalone project. It is not a member of the workspace of the lockable crate
+# and nothing in the crate depends on it.
+[workspace]
+
+[dependencies]
+stateright = "0.31"
+# Both are dependencies of stateright already. `src/explore.rs` uses them for its state table.
+ahash = "0.8"
+hashbrown = "0.14"
+
+[profile.release]
+opt-level = 3
+debug = false

@@ -1,0 +1,1878 @@
+diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
+index 0442bc9..dde03cd 100644
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -1459,3 +1459,7 @@ mod tests {
+         assert!(map.entries.is_poisoned());
+     }
+ }
++
++// Audit lens L6 (not part of HEAD)
++#[cfg(test)]
++mod audit_l6;
+diff --git a/src/lockable_map_impl/audit_l6.rs b/src/lockable_map_impl/audit_l6.rs
+new file mode 100644
+index 0000000..4921142
+--- /dev/null
++++ b/src/lockable_map_impl/audit_l6.rs
+@@ -0,0 +1,10 @@
++//! Audit lens L6 (not part of HEAD): async cancellation, leaking, the `lock_all_entries` stream, liveness.
++//!
++//! This module is a child module of `lockable_map_impl`, so it can use the private items and the test-only
++//! hooks of that file. To run it at HEAD, add `#[cfg(test)] mod audit_l6;` at the end of
++//! `src/lockable_map_impl.rs` and put these files into `src/lockable_map_impl/`.
++
++mod c1_stream_lock_is_visible_to_try_lock;
++mod c3_stream_returns_with_an_unpolled_future;
++mod sweep;
++mod targeted;
+diff --git a/src/lockable_map_impl/audit_l6/c1_stream_lock_is_visible_to_try_lock.rs b/src/lockable_map_impl/audit_l6/c1_stream_lock_is_visible_to_try_lock.rs
+new file mode 100644
+index 0000000..eaf4698
+--- /dev/null
++++ b/src/lockable_map_impl/audit_l6/c1_stream_lock_is_visible_to_try_lock.rs
+@@ -0,0 +1,370 @@
++//! C1: `try_lock` returns `None` for a key that nobody has locked while a `lock_all_entries` stream looks at the
++//! entry of that key.
++//!
++//! `LockAllEntriesStream::poll_next` locks an entry with `handle.try_lock()` after it has unlocked `entries`. If the
++//! entry has no value, the stream unlocks it again without returning it. In between, the entry is locked without a
++//! [Guard] that a user could see, and `entries` is not locked, so `try_lock` and `try_lock_async` of another thread
++//! can run and find the entry locked.
++//!
++//! Place this file at `src/lockable_map_impl/audit_l6/c1_stream_lock_is_visible_to_try_lock.rs`.
++//! Run with `cargo test --all-features --lib audit_l6::c1`.
++
++use crate::lockable_hash_map::{HashMapWithInsertionOrder, LockableHashMapConfig};
++use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
++use crate::tests::{InlineTask, OnWake, run_with_timeout, try_lock_while_another_thread_scans};
++use crate::{AsyncLimit, InfallibleUnwrap, SyncLimit};
++use futures::stream::StreamExt;
++use std::cell::{Cell, RefCell};
++use std::hash::Hash;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::task::{Context, Poll};
++use std::time::Duration;
++
++thread_local! {
++    static HOOK_IN_ON_UNLOCK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
++}
++
++/// The next time a guard gets dropped on the current thread, `hook` runs at the start of
++/// [LockableMapImpl::_unlock], i.e. while the entry is still locked and `entries` isn't locked.
++/// That is a place where another thread can run.
++fn set_hook_in_on_unlock(hook: impl FnOnce() + 'static) {
++    HOOK_IN_ON_UNLOCK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
++}
++
++/// Like [LockableHashMapConfig], but `on_unlock` runs the hook. `on_unlock` of the two real configs doesn't do
++/// anything for an entry without a value, so this doesn't change what the map does.
++#[derive(Clone)]
++struct ConfigWithHook;
++
++impl LockableMapConfig for ConfigWithHook {
++    type WrappedV<V> = V;
++    type MapImpl<K, V>
++        = HashMapWithInsertionOrder<K, V>
++    where
++        K: Eq + PartialEq + Hash + Clone;
++
++    fn borrow_value<V>(v: &V) -> &V {
++        v
++    }
++    fn borrow_value_mut<V>(v: &mut V) -> &mut V {
++        v
++    }
++    fn wrap_value<V>(&self, v: V) -> V {
++        v
++    }
++    fn unwrap_value<V>(v: V) -> V {
++        v
++    }
++    fn on_unlock<V>(&self, _v: Option<&mut V>) {
++        let hook = HOOK_IN_ON_UNLOCK.with(|cell| cell.borrow_mut().take());
++        if let Some(hook) = hook {
++            hook();
++        }
++    }
++}
++
++type MapWithHook = LockableMapImpl<i64, String, ConfigWithHook>;
++
++fn try_lock_gets_the_lock(map: &Arc<MapWithHook>, key: i64) -> bool {
++    MapWithHook::try_lock(Arc::clone(map), key, SyncLimit::no_limit())
++        .infallible_unwrap()
++        .is_some()
++}
++
++fn try_lock_async_gets_the_lock(map: &Arc<MapWithHook>, key: i64) -> bool {
++    futures::executor::block_on(MapWithHook::try_lock_async(
++        Arc::clone(map),
++        key,
++        AsyncLimit::no_limit(),
++    ))
++    .infallible_unwrap()
++    .is_some()
++}
++
++/// Deterministic, one thread. The entry of key 1 has no value and nobody has it locked. It is in the map because
++/// somebody has a reference to it, like a locking call that has looked it up and hasn't locked it yet.
++/// `try_lock` runs at the moment in which the stream has the entry locked to look at it.
++#[test]
++fn try_lock_while_the_stream_looks_at_an_entry_without_value() {
++    let map = Arc::new(MapWithHook::new(ConfigWithHook));
++    let guard =
++        MapWithHook::blocking_lock(Arc::clone(&map), 1, SyncLimit::no_limit()).infallible_unwrap();
++    let reference = MapWithHook::hold_entry_without_locking_it(Arc::clone(&map), &1).unwrap();
++    std::mem::drop(guard);
++    assert_eq!(vec![1], map.keys_with_entries_or_locked());
++    assert!(
++        try_lock_gets_the_lock(&map, 1),
++        "Test setup failed: somebody has key 1 locked"
++    );
++
++    let mut stream = futures::executor::block_on(MapWithHook::lock_all_entries(Arc::clone(&map)));
++    let seen = Rc::new(Cell::new(None));
++    set_hook_in_on_unlock({
++        let map = Arc::clone(&map);
++        let seen = Rc::clone(&seen);
++        move || {
++            seen.set(Some((
++                try_lock_gets_the_lock(&map, 1),
++                try_lock_async_gets_the_lock(&map, 1),
++            )));
++        }
++    });
++    let waker = futures::task::noop_waker();
++    let mut context = Context::from_waker(&waker);
++    let Poll::Ready(None) = stream.poll_next_unpin(&mut context) else {
++        panic!("The stream must end without returning the entry of key 1, which has no value");
++    };
++    let (try_lock, try_lock_async) = seen.get().expect("The hook didn't run");
++
++    // And afterwards the key can be locked again
++    assert!(try_lock_gets_the_lock(&map, 1));
++    std::mem::drop(reference);
++    assert_eq!(0, map.num_entries_or_locked());
++
++    assert!(
++        try_lock && try_lock_async,
++        "Nobody has key 1 locked, but while the stream looked at its entry: try_lock got the lock: {try_lock}, try_lock_async got the lock: {try_lock_async}"
++    );
++}
++
++/// Deterministic, one thread, and nothing but a guard that is being dropped keeps the entry in the map.
++///
++/// A holder has key 1 locked and a task waits for it. The holder drops its guard. That hands the lock to the task
++/// and calls its waker, which polls the task right there (an executor that polls in `wake()`, see [InlineTask]).
++/// So the task runs between the moment in which the holder has unlocked the entry and the cleanup of the holder's
++/// [EntryHandle](crate::lockable_map_impl::EntryHandle). With threads, that is a thread that got the lock while
++/// the thread of the holder hasn't gotten to its cleanup yet.
++///
++/// The task locks key 1 and unlocks it again. At that point every guard of key 1 has unlocked it: the task could
++/// only get the lock after the holder had given it up, and the guard of the task is gone. No locking call is on
++/// its way. A `try_lock` that starts now can only find the key unlocked, and that is what it finds before and
++/// after the stream. But while the stream looks at the entry, it returns `None`.
++#[test]
++fn try_lock_while_the_stream_looks_at_an_entry_that_was_just_unlocked() {
++    let (seen, num_entries_at_the_end) = run_with_timeout(Duration::from_secs(10), || {
++        let map = Arc::new(MapWithHook::new(ConfigWithHook));
++        let holder = MapWithHook::blocking_lock(Arc::clone(&map), 1, SyncLimit::no_limit())
++            .infallible_unwrap();
++        let seen = Arc::new(std::sync::Mutex::new(vec![]));
++        let task = InlineTask::new(OnWake::Poll, {
++            let map = Arc::clone(&map);
++            let seen = Arc::clone(&seen);
++            async move {
++                let guard = MapWithHook::async_lock(Arc::clone(&map), 1, AsyncLimit::no_limit())
++                    .await
++                    .infallible_unwrap();
++                std::mem::drop(guard);
++
++                let try_lock = try_lock_gets_the_lock(&map, 1);
++                seen.lock().unwrap().push(("before the stream", try_lock));
++
++                let mut stream = MapWithHook::lock_all_entries(Arc::clone(&map)).await;
++                set_hook_in_on_unlock({
++                    let map = Arc::clone(&map);
++                    let seen = Arc::clone(&seen);
++                    move || {
++                        let try_lock = try_lock_gets_the_lock(&map, 1);
++                        seen.lock()
++                            .unwrap()
++                            .push(("while the stream looks at the entry", try_lock));
++                    }
++                });
++                assert!(stream.next().await.is_none());
++
++                let try_lock = try_lock_gets_the_lock(&map, 1);
++                seen.lock().unwrap().push(("after the stream", try_lock));
++            }
++        });
++        task.poll();
++        assert!(!task.is_gone(), "The task must be waiting for the key now");
++
++        std::mem::drop(holder);
++        assert!(task.is_gone(), "The task didn't finish");
++        let seen = seen.lock().unwrap().clone();
++        (seen, map.num_entries_or_locked())
++    });
++
++    assert_eq!(0, num_entries_at_the_end);
++    assert_eq!(
++        vec![
++            ("before the stream", true),
++            ("while the stream looks at the entry", true),
++            ("after the stream", true),
++        ],
++        seen,
++        "Whether try_lock got the lock of a key that nobody has locked"
++    );
++}
++
++/// What [race_against_streams] saw.
++#[derive(Debug, Default)]
++struct RaceAgainstStreams {
++    /// How often `try_lock` was called
++    num_calls: u64,
++    /// How many streams the other thread consumed in that time
++    num_streams: u64,
++    /// Calls that didn't get the lock while exactly one stream was at work, and that stream never had to wait for
++    /// the entry: its first poll returned `Ready(None)`. So it only had the entry locked for the moment in which
++    /// it looked at it.
++    num_failed_calls_next_to_a_stream_that_didnt_wait: u64,
++    /// Calls that didn't get the lock while exactly one stream was at work, and that stream had to wait for the
++    /// entry because the calling thread had it locked at that moment. The stream got the lock when the caller
++    /// unlocked the entry, and unlocked it when it was polled again.
++    num_failed_calls_next_to_a_stream_that_waited: u64,
++    /// Calls that didn't get the lock and that overlapped with more than one stream
++    num_failed_calls_that_cant_be_attributed: u64,
++}
++
++/// Two threads and the real [LockableHashMapConfig], no hooks. This thread calls `try_lock` over and over for two
++/// seconds, the other one consumes one stream after the other. The entry of key 1 has no value and nobody has it
++/// locked. It is in the map because somebody has a reference to it, like a locking call that has looked it up and
++/// hasn't locked it yet.
++fn race_against_streams(
++    try_lock: impl Fn(&Arc<LockableMapImpl<i64, String, LockableHashMapConfig>>) -> bool,
++) -> RaceAgainstStreams {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++    type Map = LockableMapImpl<i64, String, LockableHashMapConfig>;
++
++    let map = Arc::new(Map::new(LockableHashMapConfig));
++    let guard = Map::blocking_lock(Arc::clone(&map), 1, SyncLimit::no_limit()).infallible_unwrap();
++    let reference = Map::hold_entry_without_locking_it(Arc::clone(&map), &1).unwrap();
++    std::mem::drop(guard);
++
++    let stop = AtomicBool::new(false);
++    let num_streams_started = AtomicU64::new(0);
++    let num_streams_finished = AtomicU64::new(0);
++    // For each stream, in the order in which they were started, whether it had to wait for the entry
++    let stream_waited = std::sync::Mutex::new(Vec::<bool>::new());
++    let mut result = RaceAgainstStreams::default();
++    // (index of the stream, ..) for each failed call that overlapped with exactly one stream
++    let mut failed_calls = vec![];
++
++    std::thread::scope(|scope| {
++        let consumer = scope.spawn(|| {
++            let waker = futures::task::noop_waker();
++            let mut context = Context::from_waker(&waker);
++            while !stop.load(Ordering::SeqCst) {
++                num_streams_started.fetch_add(1, Ordering::SeqCst);
++                let mut stream =
++                    futures::executor::block_on(Map::lock_all_entries(Arc::clone(&map)));
++                let waited = match stream.poll_next_unpin(&mut context) {
++                    Poll::Ready(None) => false,
++                    Poll::Ready(Some(_)) => panic!("The entry has no value"),
++                    Poll::Pending => {
++                        assert!(futures::executor::block_on(stream.next()).is_none());
++                        true
++                    }
++                };
++                std::mem::drop(stream);
++                stream_waited.lock().unwrap().push(waited);
++                num_streams_finished.fetch_add(1, Ordering::SeqCst);
++            }
++        });
++
++        let start = std::time::Instant::now();
++        while start.elapsed() < Duration::from_secs(2) {
++            let started_before = num_streams_started.load(Ordering::SeqCst);
++            let finished_before = num_streams_finished.load(Ordering::SeqCst);
++            let got_the_lock = try_lock(&map);
++            let started_after = num_streams_started.load(Ordering::SeqCst);
++            result.num_calls += 1;
++            if !got_the_lock {
++                if started_before == started_after && finished_before + 1 == started_before {
++                    // The stream with the index `finished_before` was at work when the call started, all streams
++                    // before it were finished, and no other stream was started until the call returned.
++                    failed_calls.push(finished_before as usize);
++                } else {
++                    result.num_failed_calls_that_cant_be_attributed += 1;
++                }
++            }
++        }
++        stop.store(true, Ordering::SeqCst);
++        consumer.join().unwrap();
++    });
++
++    let stream_waited = stream_waited.into_inner().unwrap();
++    result.num_streams = stream_waited.len() as u64;
++    for stream_index in failed_calls {
++        if stream_waited[stream_index] {
++            result.num_failed_calls_next_to_a_stream_that_waited += 1;
++        } else {
++            result.num_failed_calls_next_to_a_stream_that_didnt_wait += 1;
++        }
++    }
++    std::mem::drop(reference);
++    assert_eq!(0, map.num_entries_or_locked());
++    result
++}
++
++#[test]
++fn try_lock_while_another_thread_consumes_streams() {
++    let race = race_against_streams(|map| {
++        LockableMapImpl::try_lock(Arc::clone(map), 1, SyncLimit::no_limit())
++            .infallible_unwrap()
++            .is_some()
++    });
++    println!("try_lock: {race:?}");
++    assert!(race.num_streams > 0);
++    assert_eq!(
++        (0, 0, 0),
++        (
++            race.num_failed_calls_next_to_a_stream_that_didnt_wait,
++            race.num_failed_calls_next_to_a_stream_that_waited,
++            race.num_failed_calls_that_cant_be_attributed
++        ),
++        "try_lock didn't get the lock of a key that nobody has locked: {race:?}"
++    );
++}
++
++#[test]
++fn try_lock_async_while_another_thread_consumes_streams() {
++    let race = race_against_streams(|map| {
++        futures::executor::block_on(LockableMapImpl::try_lock_async(
++            Arc::clone(map),
++            1,
++            AsyncLimit::no_limit(),
++        ))
++        .infallible_unwrap()
++        .is_some()
++    });
++    println!("try_lock_async: {race:?}");
++    assert!(race.num_streams > 0);
++    assert_eq!(
++        (0, 0, 0),
++        (
++            race.num_failed_calls_next_to_a_stream_that_didnt_wait,
++            race.num_failed_calls_next_to_a_stream_that_waited,
++            race.num_failed_calls_that_cant_be_attributed
++        ),
++        "try_lock_async didn't get the lock of a key that nobody has locked: {race:?}"
++    );
++}
++
++/// Control for the two race tests: the race that the crate tests, against the scan of
++/// `LockableLruCache::lock_entries_unlocked_for_at_least`, which holds `entries` while it has the entry locked.
++/// `try_lock` gets the lock every time.
++#[test]
++fn control_try_lock_while_another_thread_scans() {
++    type Map = LockableMapImpl<i64, String, LockableHashMapConfig>;
++
++    let map = Arc::new(Map::new(LockableHashMapConfig));
++    let guard = Map::blocking_lock(Arc::clone(&map), 1, SyncLimit::no_limit()).infallible_unwrap();
++    let reference = Map::hold_entry_without_locking_it(Arc::clone(&map), &1).unwrap();
++    std::mem::drop(guard);
++
++    let race = try_lock_while_another_thread_scans(
++        || {
++            Map::try_lock(Arc::clone(&map), 1, SyncLimit::no_limit())
++                .infallible_unwrap()
++                .is_some()
++        },
++        || {
++            let guards = Map::lock_all_unlocked(Arc::clone(&map), &|_value| true);
++            assert!(guards.is_empty());
++        },
++    );
++    std::mem::drop(reference);
++    println!("{race:?}");
++    race.assert_every_call_got_the_lock();
++}
+diff --git a/src/lockable_map_impl/audit_l6/c3_stream_returns_with_an_unpolled_future.rs b/src/lockable_map_impl/audit_l6/c3_stream_returns_with_an_unpolled_future.rs
+new file mode 100644
+index 0000000..60381e4
+--- /dev/null
++++ b/src/lockable_map_impl/audit_l6/c3_stream_returns_with_an_unpolled_future.rs
+@@ -0,0 +1,139 @@
++//! C3: the stream can return an entry while the future that it has just put into `waiting` for another entry has
++//! not been polled, so the stream is not in line for that other entry yet.
++//!
++//! Run with `cargo test --all-features --lib audit_l6::c3 -- --nocapture`.
++
++use crate::lockable_hash_map::HashMapWithInsertionOrder;
++use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
++use crate::{AsyncLimit, InfallibleUnwrap, SyncLimit};
++use futures::stream::StreamExt;
++use std::cell::RefCell;
++use std::hash::Hash;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Wake, Waker};
++
++thread_local! {
++    static HOOK_IN_ON_UNLOCK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
++}
++
++/// The next time a guard gets dropped on the current thread, `hook` runs at the start of
++/// [LockableMapImpl::_unlock], i.e. while the entry is still locked and `entries` isn't locked.
++/// That is a place where another thread can run.
++fn set_hook_in_on_unlock(hook: impl FnOnce() + 'static) {
++    HOOK_IN_ON_UNLOCK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
++}
++
++/// Like `LockableHashMapConfig`, but `on_unlock` runs the hook.
++#[derive(Clone)]
++struct ConfigWithHook;
++
++impl LockableMapConfig for ConfigWithHook {
++    type WrappedV<V> = V;
++    type MapImpl<K, V>
++        = HashMapWithInsertionOrder<K, V>
++    where
++        K: Eq + PartialEq + Hash + Clone;
++
++    fn borrow_value<V>(v: &V) -> &V {
++        v
++    }
++    fn borrow_value_mut<V>(v: &mut V) -> &mut V {
++        v
++    }
++    fn wrap_value<V>(&self, v: V) -> V {
++        v
++    }
++    fn unwrap_value<V>(v: V) -> V {
++        v
++    }
++    fn on_unlock<V>(&self, _v: Option<&mut V>) {
++        let hook = HOOK_IN_ON_UNLOCK.with(|cell| cell.borrow_mut().take());
++        if let Some(hook) = hook {
++            hook();
++        }
++    }
++}
++
++type MapWithHook = LockableMapImpl<i64, String, ConfigWithHook>;
++
++struct CountingWaker(AtomicUsize);
++impl Wake for CountingWaker {
++    fn wake(self: Arc<Self>) {
++        self.0.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++/// Keys in the order of the stream: `a` (locked by a holder), `x` (no value, not locked), `b` (locked by a holder).
++/// In one call of `poll_next`: the stream starts to wait for `a`; it looks at `x`, and at that moment the holder of
++/// `a` unlocks (the hook stands for another thread); the stream puts a future for `b` into `waiting` and polls
++/// `waiting`, which polls the future of `a` first because it was woken first. That one is ready, so `poll_next`
++/// returns the entry of `a` and the future for `b` has not been polled.
++#[test]
++fn stream_returns_while_its_newest_future_has_not_been_polled() {
++    let map = Arc::new(MapWithHook::new(ConfigWithHook));
++    let lock = |key: i64| {
++        MapWithHook::blocking_lock(Arc::clone(&map), key, SyncLimit::no_limit()).infallible_unwrap()
++    };
++    for key in [1, 2, 3] {
++        lock(key).insert(format!("v{key}"));
++    }
++    let keys = map.keys_with_entries_or_locked();
++    let (a, x, b) = (keys[0], keys[1], keys[2]);
++    let reference_to_x = {
++        let mut guard = lock(x);
++        guard.remove();
++        MapWithHook::hold_entry_without_locking_it(Arc::clone(&map), &x).unwrap()
++    };
++    assert_eq!(keys, map.keys_with_entries_or_locked());
++    let holder_a = lock(a);
++    let holder_b = lock(b);
++
++    let mut stream = futures::executor::block_on(MapWithHook::lock_all_entries(Arc::clone(&map)));
++    set_hook_in_on_unlock(move || std::mem::drop(holder_a));
++    let waker = futures::task::noop_waker();
++    let mut context = Context::from_waker(&waker);
++    let Poll::Ready(Some(guard_a)) = stream.poll_next_unpin(&mut context) else {
++        panic!("The stream must return the entry of the first key");
++    };
++    assert_eq!(a, *guard_a.key());
++
++    // Another request for `b` arrives after the stream has gotten to `b`
++    let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
++    let other_waker = Waker::from(Arc::clone(&wakes));
++    let mut other_request = Box::pin(MapWithHook::async_lock(
++        Arc::clone(&map),
++        b,
++        AsyncLimit::no_limit(),
++    ));
++    assert!(
++        other_request
++            .as_mut()
++            .poll(&mut Context::from_waker(&other_waker))
++            .is_pending()
++    );
++    std::mem::drop(holder_b);
++    let other_request_got_the_lock = wakes.0.load(Ordering::SeqCst) == 1
++        && other_request
++            .as_mut()
++            .poll(&mut Context::from_waker(&other_waker))
++            .is_ready();
++    println!(
++        "c3: the request that came after the stream got the lock of b first: {other_request_got_the_lock}"
++    );
++
++    std::mem::drop(other_request);
++    std::mem::drop(guard_a);
++    let mut rest = vec![];
++    while let Poll::Ready(Some(guard)) = stream.poll_next_unpin(&mut context) {
++        rest.push(*guard.key());
++    }
++    assert_eq!(vec![b], rest);
++    std::mem::drop(stream);
++    std::mem::drop(reference_to_x);
++    assert_eq!(2, map.num_entries_or_locked());
++    assert!(
++        !other_request_got_the_lock,
++        "The stream got to `b` before the other request, but the other request got the lock first"
++    );
++}
+diff --git a/src/lockable_map_impl/audit_l6/sweep.rs b/src/lockable_map_impl/audit_l6/sweep.rs
+new file mode 100644
+index 0000000..fbe266c
+--- /dev/null
++++ b/src/lockable_map_impl/audit_l6/sweep.rs
+@@ -0,0 +1,753 @@
++//! Audit lens L6: cancellation sweep through the public API of [LockableHashMap] and [LockableLruCache].
++//!
++//! Each case builds a map, polls a lock future or a `lock_all_entries` stream by hand a given number of times,
++//! cancels it (drops it on this thread, on another thread, or while this thread unwinds from a panic) and then
++//! checks that the map is consistent:
++//! - every key can be locked right away (`try_lock_owned` returns a guard), and `blocking_lock_owned` gets it,
++//! - `num_entries_or_locked()` is the number of keys that have a value,
++//! - nobody has a reference to the map anymore (`Arc::into_inner`), and
++//! - `into_entries_unordered()` returns exactly the expected entries. It panics if anybody still has a reference
++//!   to an entry, so it also shows that no [ReplicaArc] was leaked.
++//!
++//! The unit tests check invariant 2 each time `entries` gets locked or unlocked (see `EntriesGuard`).
++//!
++//! Run with `cargo test --all-features --lib audit_l6::sweep`.
++
++use crate::tests::run_with_timeout;
++use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, LockableLruCache, SyncLimit};
++use futures::stream::{Stream, StreamExt};
++use std::collections::BTreeMap;
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Wake, Waker};
++use std::time::Duration;
++
++pub(super) struct CountingWaker(AtomicUsize);
++
++impl CountingWaker {
++    pub(super) fn count(&self) -> usize {
++        self.0.load(Ordering::SeqCst)
++    }
++}
++
++impl Wake for CountingWaker {
++    fn wake(self: Arc<Self>) {
++        self.0.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++pub(super) fn counting_waker() -> (Arc<CountingWaker>, Waker) {
++    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
++    let waker = Waker::from(Arc::clone(&counter));
++    (counter, waker)
++}
++
++pub(super) fn poll_future<F: Future + ?Sized>(
++    future: &mut Pin<Box<F>>,
++    waker: &Waker,
++) -> Poll<F::Output> {
++    future.as_mut().poll(&mut Context::from_waker(waker))
++}
++
++pub(super) fn poll_stream<S: Stream + Unpin + ?Sized>(
++    stream: &mut S,
++    waker: &Waker,
++) -> Poll<Option<S::Item>> {
++    stream.poll_next_unpin(&mut Context::from_waker(waker))
++}
++
++/// A future that returns `Pending` the given number of times and wakes its task each time.
++pub(super) struct YieldTimes(pub usize);
++
++impl Future for YieldTimes {
++    type Output = ();
++    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
++        if self.0 == 0 {
++            Poll::Ready(())
++        } else {
++            self.0 -= 1;
++            cx.waker().wake_by_ref();
++            Poll::Pending
++        }
++    }
++}
++
++/// How a pending future or stream gets cancelled
++#[derive(Clone, Copy, Debug)]
++pub(super) enum Cancel {
++    Drop,
++    DropOnAnotherThread,
++    DropWhilePanicking,
++}
++
++pub(super) const ALL_CANCELS: [Cancel; 3] = [
++    Cancel::Drop,
++    Cancel::DropOnAnotherThread,
++    Cancel::DropWhilePanicking,
++];
++
++pub(super) fn cancel<T: Send + 'static>(what: T, how: Cancel) {
++    match how {
++        Cancel::Drop => std::mem::drop(what),
++        Cancel::DropOnAnotherThread => {
++            std::thread::spawn(move || std::mem::drop(what))
++                .join()
++                .expect("Dropping it on another thread panicked");
++        }
++        Cancel::DropWhilePanicking => {
++            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
++                let _dropped_while_unwinding = what;
++                std::panic::resume_unwind(Box::new("panic on purpose"));
++            }));
++            let payload = result.expect_err("This must have panicked");
++            assert_eq!(
++                Some(&"panic on purpose"),
++                payload.downcast_ref::<&str>(),
++                "A second panic came out of the drop"
++            );
++        }
++    }
++}
++
++/// What `on_evict` does with the entries it gets
++#[derive(Clone, Copy, Debug)]
++enum EvictMode {
++    /// Remove the values, then yield, then unlock
++    RemoveThenYield,
++    /// Yield, then remove the values and unlock
++    YieldThenRemove,
++    /// Remove the values and unlock, then yield
++    RemoveAndUnlockThenYield,
++    /// Remove the first entry only, yield, and return an error
++    RemoveOneYieldAndFail,
++}
++
++const ALL_EVICT_MODES: [EvictMode; 4] = [
++    EvictMode::RemoveThenYield,
++    EvictMode::YieldThenRemove,
++    EvictMode::RemoveAndUnlockThenYield,
++    EvictMode::RemoveOneYieldAndFail,
++];
++
++macro_rules! sweep_tests {
++    ($module:ident, $Map:ident) => {
++        mod $module {
++            use super::*;
++
++            type Map = $Map<i64, String>;
++
++            fn new_map(values: &[(i64, &str)]) -> Arc<Map> {
++                let map = Arc::new(Map::new());
++                for (key, value) in values {
++                    map.blocking_lock_owned(*key, SyncLimit::no_limit())
++                        .infallible_unwrap()
++                        .insert(String::from(*value));
++                }
++                map
++            }
++
++            /// Checks that the map is consistent and has exactly the entries `expected`. See the module docs.
++            #[track_caller]
++            fn check_map(map: Arc<Map>, expected: &BTreeMap<i64, String>, context: &str) {
++                let expected = expected.clone();
++                let context = String::from(context);
++                let caller = std::panic::Location::caller();
++                run_with_timeout(Duration::from_secs(20), move || {
++                    for key in 0..10 {
++                        let guard = map
++                            .try_lock_owned(key, SyncLimit::no_limit())
++                            .infallible_unwrap();
++                        assert!(
++                            guard.is_some(),
++                            "[{context}] (checked at {caller}) Key {key} is still locked"
++                        );
++                    }
++                    for key in 0..10 {
++                        let guard = map
++                            .blocking_lock_owned(key, SyncLimit::no_limit())
++                            .infallible_unwrap();
++                        assert_eq!(
++                            expected.get(&key),
++                            guard.value(),
++                            "[{context}] (checked at {caller}) Wrong value for key {key}"
++                        );
++                    }
++                    assert_eq!(
++                        expected.len(),
++                        map.num_entries_or_locked(),
++                        "[{context}] (checked at {caller}) num_entries_or_locked. Keys: {:?}",
++                        map.keys_with_entries_or_locked()
++                    );
++                    let Some(map) = Arc::into_inner(map) else {
++                        panic!(
++                            "[{context}] (checked at {caller}) Somebody still has a reference to the map"
++                        );
++                    };
++                    let entries: BTreeMap<i64, String> = map.into_entries_unordered().collect();
++                    assert_eq!(
++                        expected, entries,
++                        "[{context}] (checked at {caller}) into_entries_unordered"
++                    );
++                });
++            }
++
++            /// `async_lock_owned` without a limit.
++            ///
++            /// - `locked`: `None` if nobody has the key locked, `Some(has_value)` if a holder has it locked
++            /// - `key_has_value`: whether the key has a value
++            /// - `release_before_poll`: the holder unlocks the key right before the poll with this index.
++            ///   `num_polls` means after the last poll and before the cancellation, which leaves the future with the
++            ///   lock that was handed to it. A larger number means after the cancellation.
++            /// - `second_waiter`: a second `async_lock_owned` future gets in line behind the first one
++            fn async_lock_case(
++                key_has_value: bool,
++                locked: bool,
++                release_before_poll: usize,
++                num_polls: usize,
++                second_waiter: bool,
++                how: Cancel,
++            ) -> usize {
++                let context = format!(
++                    "async_lock key_has_value={key_has_value} locked={locked} release_before_poll={release_before_poll} num_polls={num_polls} second_waiter={second_waiter} cancel={how:?}"
++                );
++                let mut expected = BTreeMap::from([(7, String::from("other"))]);
++                let map = new_map(&[(7, "other")]);
++                if key_has_value {
++                    map.blocking_lock_owned(1, SyncLimit::no_limit())
++                        .infallible_unwrap()
++                        .insert(String::from("v1"));
++                    expected.insert(1, String::from("v1"));
++                }
++                let mut holder = locked.then(|| {
++                    map.blocking_lock_owned(1, SyncLimit::no_limit())
++                        .infallible_unwrap()
++                });
++
++                let (wakes, waker) = counting_waker();
++                let mut future = Some(Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit())));
++                let (wakes_2, waker_2) = counting_waker();
++                let mut future_2 = None;
++                let mut num_completed = 0;
++                for poll_index in 0..num_polls {
++                    if release_before_poll == poll_index {
++                        std::mem::drop(holder.take());
++                    }
++                    let wakes_before = wakes.count();
++                    match poll_future(future.as_mut().unwrap(), &waker) {
++                        Poll::Ready(guard) => {
++                            let guard = guard.infallible_unwrap();
++                            assert!(
++                                holder.is_none(),
++                                "[{context}] Got the lock while the holder has it"
++                            );
++                            assert_eq!(expected.get(&1), guard.value(), "[{context}]");
++                            assert_eq!(1, *guard.key(), "[{context}]");
++                            // The guard keeps the future's reference to the map
++                            std::mem::drop(guard);
++                            future = None;
++                            num_completed += 1;
++                            break;
++                        }
++                        Poll::Pending => {
++                            assert!(
++                                holder.is_some(),
++                                "[{context}] Pending in poll {poll_index} although nobody has the key locked"
++                            );
++                            // A future that returns Pending must have registered the waker. It gets called
++                            // when the holder unlocks, see below.
++                            assert_eq!(wakes_before, wakes.count(), "[{context}]");
++                        }
++                    }
++                    if poll_index == 0 && second_waiter && future.is_some() {
++                        let mut second =
++                            Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit()));
++                        assert!(
++                            poll_future(&mut second, &waker_2).is_pending(),
++                            "[{context}] The second waiter got the lock"
++                        );
++                        future_2 = Some(second);
++                    }
++                }
++                if release_before_poll == num_polls {
++                    let wakes_before = wakes.count();
++                    std::mem::drop(holder.take());
++                    if num_polls > 0 && future.is_some() {
++                        assert_eq!(
++                            wakes_before + 1,
++                            wakes.count(),
++                            "[{context}] Unlocking the key didn't wake the waiting future exactly once"
++                        );
++                        // The lock was handed to `future`: nobody else gets it now
++                        assert!(
++                            map.try_lock_owned(1, SyncLimit::no_limit())
++                                .infallible_unwrap()
++                                .is_none(),
++                            "[{context}] The lock wasn't handed to the waiting future"
++                        );
++                        assert_eq!(0, wakes_2.count(), "[{context}]");
++                    }
++                }
++
++                // Cancel
++                if let Some(future) = future.take() {
++                    cancel(future, how);
++                }
++
++                if let Some(mut second) = future_2 {
++                    if holder.is_some() {
++                        assert_eq!(0, wakes_2.count(), "[{context}]");
++                        assert!(poll_future(&mut second, &waker_2).is_pending(), "[{context}]");
++                        std::mem::drop(holder.take());
++                    }
++                    assert_eq!(
++                        1,
++                        wakes_2.count(),
++                        "[{context}] The next waiter wasn't woken exactly once"
++                    );
++                    let Poll::Ready(guard) = poll_future(&mut second, &waker_2) else {
++                        panic!("[{context}] The next waiter didn't get the lock");
++                    };
++                    let guard = guard.infallible_unwrap();
++                    assert_eq!(expected.get(&1), guard.value(), "[{context}]");
++                    std::mem::drop(guard);
++                    std::mem::drop(second);
++                }
++                std::mem::drop(holder.take());
++                check_map(map, &expected, &context);
++                num_completed
++            }
++
++            #[test]
++            fn async_lock_without_limit() {
++                let mut num_cases = 0;
++                let mut num_completed = 0;
++                for key_has_value in [false, true] {
++                    for how in ALL_CANCELS {
++                        for num_polls in 0..=3 {
++                            // Nobody has the key locked
++                            num_completed +=
++                                async_lock_case(key_has_value, false, 99, num_polls, false, how);
++                            num_cases += 1;
++                            for release_before_poll in 0..=(num_polls + 1) {
++                                for second_waiter in [false, true] {
++                                    num_completed += async_lock_case(
++                                        key_has_value,
++                                        true,
++                                        release_before_poll,
++                                        num_polls,
++                                        second_waiter,
++                                        how,
++                                    );
++                                    num_cases += 1;
++                                }
++                            }
++                        }
++                    }
++                }
++                println!(
++                    "async_lock_without_limit: {num_cases} cases, the future completed in {num_completed} of them"
++                );
++            }
++
++            /// `async_lock_owned` or `try_lock_owned_async` for key 4 with a limit of two entries, on a map that has
++            /// the three entries 1, 2 and 3. `on_evict` yields `NUM_YIELDS` times.
++            ///
++            /// - `key_4_locked`: a holder has key 4 locked (without value) and unlocks it right before the poll with
++            ///   the index `release_before_poll`
++            fn limit_case(
++                use_try_lock: bool,
++                mode: EvictMode,
++                key_4_locked: bool,
++                release_before_poll: usize,
++                num_polls: usize,
++                how: Cancel,
++            ) -> (usize, usize) {
++                const NUM_YIELDS: usize = 2;
++                let context = format!(
++                    "limit use_try_lock={use_try_lock} mode={mode:?} key_4_locked={key_4_locked} release_before_poll={release_before_poll} num_polls={num_polls} cancel={how:?}"
++                );
++                let map = new_map(&[(1, "v1"), (2, "v2"), (3, "v3")]);
++                let mut holder = key_4_locked.then(|| {
++                    map.blocking_lock_owned(4, SyncLimit::no_limit())
++                        .infallible_unwrap()
++                });
++                let removed = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
++                let num_evict_calls = Arc::new(AtomicUsize::new(0));
++                let limit = AsyncLimit::SoftLimit {
++                    max_entries: 2.try_into().unwrap(),
++                    on_evict: {
++                        let removed = Arc::clone(&removed);
++                        let num_evict_calls = Arc::clone(&num_evict_calls);
++                        move |mut guards: Vec<_>| {
++                            let removed = Arc::clone(&removed);
++                            num_evict_calls.fetch_add(1, Ordering::SeqCst);
++                            async move {
++                                assert!(!guards.is_empty());
++                                match mode {
++                                    EvictMode::RemoveThenYield => {
++                                        for guard in &mut guards {
++                                            removed.lock().unwrap().push(*guard.key());
++                                            assert!(guard.remove().is_some());
++                                        }
++                                        YieldTimes(NUM_YIELDS).await;
++                                        Ok(())
++                                    }
++                                    EvictMode::YieldThenRemove => {
++                                        YieldTimes(NUM_YIELDS).await;
++                                        for guard in &mut guards {
++                                            removed.lock().unwrap().push(*guard.key());
++                                            assert!(guard.remove().is_some());
++                                        }
++                                        Ok(())
++                                    }
++                                    EvictMode::RemoveAndUnlockThenYield => {
++                                        for mut guard in guards {
++                                            removed.lock().unwrap().push(*guard.key());
++                                            assert!(guard.remove().is_some());
++                                        }
++                                        YieldTimes(NUM_YIELDS).await;
++                                        Ok(())
++                                    }
++                                    EvictMode::RemoveOneYieldAndFail => {
++                                        removed.lock().unwrap().push(*guards[0].key());
++                                        assert!(guards[0].remove().is_some());
++                                        YieldTimes(NUM_YIELDS).await;
++                                        Err(String::from("on_evict failed"))
++                                    }
++                                }
++                            }
++                        }
++                    },
++                };
++                // Both futures as a future of `Result<Option<guard>, String>`
++                type Guard = <Map as crate::Lockable<i64, String>>::OwnedGuard;
++                let mut future: Option<
++                    Pin<Box<dyn Future<Output = Result<Option<Guard>, String>> + Send>>,
++                > = Some(if use_try_lock {
++                    Box::pin(map.try_lock_owned_async(4, limit))
++                } else {
++                    let future = map.async_lock_owned(4, limit);
++                    Box::pin(async move { future.await.map(Some) })
++                });
++
++                let (_wakes, waker) = counting_waker();
++                let mut num_completed = 0;
++                for poll_index in 0..num_polls {
++                    if release_before_poll == poll_index {
++                        std::mem::drop(holder.take());
++                    }
++                    match poll_future(future.as_mut().unwrap(), &waker) {
++                        Poll::Ready(result) => {
++                            match result {
++                                Ok(Some(guard)) => {
++                                    assert!(holder.is_none(), "[{context}]");
++                                    assert_eq!(None, guard.value(), "[{context}]");
++                                    assert_eq!(4, *guard.key(), "[{context}]");
++                                    // The limit: key 4 and at most one other entry
++                                    assert!(
++                                        map.num_entries_or_locked() <= 2,
++                                        "[{context}] {} entries with a limit of 2",
++                                        map.num_entries_or_locked()
++                                    );
++                                }
++                                Ok(None) => {
++                                    assert!(use_try_lock, "[{context}]");
++                                    assert!(
++                                        holder.is_some(),
++                                        "[{context}] try_lock_owned_async returned None although nobody has key 4 locked"
++                                    );
++                                }
++                                Err(error) => {
++                                    assert!(
++                                        matches!(mode, EvictMode::RemoveOneYieldAndFail),
++                                        "[{context}]"
++                                    );
++                                    assert_eq!("on_evict failed", error, "[{context}]");
++                                }
++                            }
++                            future = None;
++                            num_completed += 1;
++                            break;
++                        }
++                        Poll::Pending => {}
++                    }
++                }
++                if release_before_poll == num_polls {
++                    std::mem::drop(holder.take());
++                }
++
++                // Cancel
++                let cancelled = future.is_some();
++                if let Some(future) = future.take() {
++                    cancel(future, how);
++                }
++                std::mem::drop(holder.take());
++
++                let removed = removed.lock().unwrap().clone();
++                let mut expected = BTreeMap::from([
++                    (1, String::from("v1")),
++                    (2, String::from("v2")),
++                    (3, String::from("v3")),
++                ]);
++                for key in &removed {
++                    assert!(
++                        expected.remove(key).is_some(),
++                        "[{context}] on_evict got the entry of key {key} twice"
++                    );
++                }
++                assert!(
++                    num_evict_calls.load(Ordering::SeqCst) <= 2,
++                    "[{context}] on_evict was called {} times",
++                    num_evict_calls.load(Ordering::SeqCst)
++                );
++
++                // The limit accounting after the cancellation: the next locking call with the same limit evicts
++                // exactly as many entries as are over the limit, so the cancelled request left nothing behind
++                // that counts as an entry.
++                assert_eq!(
++                    expected.len(),
++                    map.num_entries_or_locked(),
++                    "[{context}] num_entries_or_locked after the cancellation"
++                );
++                let mut evicted_afterwards = vec![];
++                let guard = map
++                    .try_lock_owned(
++                        8,
++                        SyncLimit::SoftLimit {
++                            max_entries: 2.try_into().unwrap(),
++                            on_evict: |guards: Vec<_>| {
++                                for mut guard in guards {
++                                    evicted_afterwards.push(*guard.key());
++                                    assert!(guard.remove().is_some());
++                                }
++                                Ok::<(), !>(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap()
++                    .expect("Nobody has key 8 locked");
++                assert_eq!(
++                    (expected.len() + 1).saturating_sub(2),
++                    evicted_afterwards.len(),
++                    "[{context}] The next locking call with the limit evicted {evicted_afterwards:?}, the map had {expected:?}"
++                );
++                std::mem::drop(guard);
++                for key in &evicted_afterwards {
++                    assert!(expected.remove(key).is_some(), "[{context}]");
++                }
++                check_map(map, &expected, &context);
++                (num_completed, usize::from(cancelled))
++            }
++
++            #[test]
++            fn locking_calls_with_a_limit_and_an_async_on_evict() {
++                let mut num_cases = 0;
++                let mut num_completed = 0;
++                let mut num_cancelled = 0;
++                for use_try_lock in [false, true] {
++                    for mode in ALL_EVICT_MODES {
++                        for how in ALL_CANCELS {
++                            for num_polls in 0..=6 {
++                                let mut run = |key_4_locked, release_before_poll| {
++                                    let (completed, cancelled) = limit_case(
++                                        use_try_lock,
++                                        mode,
++                                        key_4_locked,
++                                        release_before_poll,
++                                        num_polls,
++                                        how,
++                                    );
++                                    num_cases += 1;
++                                    num_completed += completed;
++                                    num_cancelled += cancelled;
++                                };
++                                run(false, 99);
++                                for release_before_poll in 0..=(num_polls + 1) {
++                                    run(true, release_before_poll);
++                                }
++                            }
++                        }
++                    }
++                }
++                println!(
++                    "locking_calls_with_a_limit_and_an_async_on_evict: {num_cases} cases, the future completed in {num_completed} and was cancelled while pending in {num_cancelled} of them"
++                );
++            }
++
++            /// The `lock_all_entries_owned` stream on a map with these keys:
++            /// 1: value, unlocked
++            /// 2: value, locked by a holder that keeps the value
++            /// 3: value, locked by a holder that removes it
++            /// 4: no value, locked by a holder that inserts one
++            /// 5: no value, locked by a holder that doesn't insert one
++            /// 6: value, unlocked
++            ///
++            /// The holders unlock right before the poll with the index `release_before_poll`, in the order
++            /// `release_order`. `num_polls` means after the last poll and before the cancellation, a larger number
++            /// means after the cancellation.
++            /// The guards that the stream returns are kept until the stream is cancelled if `keep_guards`.
++            fn stream_case(
++                release_before_poll: usize,
++                release_order: [i64; 4],
++                num_polls: usize,
++                keep_guards: bool,
++                how: Cancel,
++            ) -> (usize, usize) {
++                let context = format!(
++                    "stream release_before_poll={release_before_poll} release_order={release_order:?} num_polls={num_polls} keep_guards={keep_guards} cancel={how:?}"
++                );
++                let map = new_map(&[(1, "v1"), (2, "v2"), (3, "v3"), (6, "v6")]);
++                let mut holders = BTreeMap::new();
++                for key in [2, 3, 4, 5] {
++                    let mut guard = map
++                        .blocking_lock_owned(key, SyncLimit::no_limit())
++                        .infallible_unwrap();
++                    match key {
++                        3 => assert!(guard.remove().is_some()),
++                        4 => assert!(guard.insert(String::from("v4")).is_none()),
++                        _ => {}
++                    }
++                    holders.insert(key, guard);
++                }
++                let expected = BTreeMap::from([
++                    (1, String::from("v1")),
++                    (2, String::from("v2")),
++                    (4, String::from("v4")),
++                    (6, String::from("v6")),
++                ]);
++                assert_eq!(6, map.num_entries_or_locked());
++
++                let (wakes, waker) = counting_waker();
++                let mut stream = {
++                    let mut future = Box::pin(map.lock_all_entries_owned());
++                    let Poll::Ready(stream) = poll_future(&mut future, &waker) else {
++                        panic!("[{context}] lock_all_entries_owned didn't return the stream right away");
++                    };
++                    Some(Box::pin(stream))
++                };
++                let mut returned_keys = vec![];
++                let mut kept_guards = vec![];
++                let mut finished = false;
++                let release = |holders: &mut BTreeMap<i64, _>| {
++                    for key in release_order {
++                        std::mem::drop(holders.remove(&key));
++                    }
++                };
++                let mut last_poll_was_pending = false;
++                for poll_index in 0..num_polls {
++                    if release_before_poll == poll_index {
++                        let wakes_before = wakes.count();
++                        release(&mut holders);
++                        if last_poll_was_pending {
++                            assert!(
++                                wakes.count() > wakes_before,
++                                "[{context}] The stream returned Pending and wasn't woken when the entries it waits for got unlocked"
++                            );
++                        }
++                    }
++                    match poll_stream(stream.as_mut().unwrap(), &waker) {
++                        Poll::Ready(Some(guard)) => {
++                            last_poll_was_pending = false;
++                            let key = *guard.key();
++                            assert!(
++                                !returned_keys.contains(&key),
++                                "[{context}] The stream returned key {key} twice"
++                            );
++                            assert_eq!(
++                                expected.get(&key),
++                                guard.value(),
++                                "[{context}] The stream returned key {key}"
++                            );
++                            assert!(
++                                !holders.contains_key(&key),
++                                "[{context}] The stream returned key {key} while the holder has it locked"
++                            );
++                            returned_keys.push(key);
++                            if keep_guards {
++                                kept_guards.push(guard);
++                            }
++                        }
++                        Poll::Ready(None) => {
++                            assert!(
++                                holders.is_empty(),
++                                "[{context}] The stream ended while entries are still locked by others"
++                            );
++                            let mut sorted = returned_keys.clone();
++                            sorted.sort();
++                            assert_eq!(
++                                vec![1, 2, 4, 6],
++                                sorted,
++                                "[{context}] The entries that the stream returned"
++                            );
++                            finished = true;
++                            stream = None;
++                            break;
++                        }
++                        Poll::Pending => {
++                            last_poll_was_pending = true;
++                            // The stream only waits for entries that others have locked. Once they are unlocked,
++                            // it can't be Pending anymore (this test doesn't run in a tokio task, so there is no budget).
++                            assert!(
++                                !holders.is_empty(),
++                                "[{context}] The stream is Pending in poll {poll_index} although nobody else has an entry locked"
++                            );
++                            // The entries that nobody had locked were returned before the stream waits
++                            assert!(
++                                returned_keys.contains(&1) && returned_keys.contains(&6),
++                                "[{context}] The stream waits before it returned the unlocked entries"
++                            );
++                        }
++                    }
++                }
++                if release_before_poll == num_polls {
++                    release(&mut holders);
++                }
++
++                // Cancel the stream, then the guards it returned
++                let cancelled = stream.is_some();
++                if let Some(stream) = stream.take() {
++                    cancel(stream, how);
++                }
++                std::mem::drop(kept_guards);
++                release(&mut holders);
++                check_map(map, &expected, &context);
++                (usize::from(finished), usize::from(cancelled))
++            }
++
++            #[test]
++            fn lock_all_entries_stream() {
++                let mut num_cases = 0;
++                let mut num_finished = 0;
++                let mut num_cancelled = 0;
++                for how in ALL_CANCELS {
++                    for keep_guards in [false, true] {
++                        for release_order in [[2, 3, 4, 5], [5, 4, 3, 2], [3, 5, 2, 4]] {
++                            for num_polls in 0..=8 {
++                                for release_before_poll in 0..=(num_polls + 1) {
++                                    let (finished, cancelled) = stream_case(
++                                        release_before_poll,
++                                        release_order,
++                                        num_polls,
++                                        keep_guards,
++                                        how,
++                                    );
++                                    num_cases += 1;
++                                    num_finished += finished;
++                                    num_cancelled += cancelled;
++                                }
++                            }
++                        }
++                    }
++                }
++                println!(
++                    "lock_all_entries_stream: {num_cases} cases, the stream finished in {num_finished} and was cancelled in {num_cancelled} of them"
++                );
++            }
++        }
++    };
++}
++
++sweep_tests!(hash_map, LockableHashMap);
++sweep_tests!(lru_cache, LockableLruCache);
+diff --git a/src/lockable_map_impl/audit_l6/targeted.rs b/src/lockable_map_impl/audit_l6/targeted.rs
+new file mode 100644
+index 0000000..a39da74
+--- /dev/null
++++ b/src/lockable_map_impl/audit_l6/targeted.rs
+@@ -0,0 +1,564 @@
++//! Audit lens L6: targeted tests about the `lock_all_entries` stream, wakers and leaks.
++//! They only use the public API of [LockableHashMap] (and tokio for one of them).
++//!
++//! Run with `cargo test --all-features --lib audit_l6::targeted -- --nocapture`.
++
++use super::sweep::{counting_waker, poll_future, poll_stream};
++use crate::tests::run_with_timeout;
++use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
++use futures::stream::StreamExt;
++use std::sync::Arc;
++use std::task::Poll;
++use std::time::Duration;
++
++type Map = LockableHashMap<i64, String>;
++
++fn try_lock_gets_the_lock(map: &Arc<Map>, key: i64) -> bool {
++    map.try_lock_owned(key, SyncLimit::no_limit())
++        .infallible_unwrap()
++        .is_some()
++}
++
++/// H1 (public API only, no hooks, no threads, deterministic).
++///
++/// A stream that had to wait for a key holds the lock of that key from the moment in which the other side unlocks it
++/// until the stream is polled the next time, for as long as that takes. There is no [Guard] for the key in that time.
++/// If the key has no value, there never will be one: the stream unlocks the entry without returning it.
++/// `try_lock` returns `None` for the key in that time, and lock requests for it wait.
++#[test]
++fn h1_stream_keeps_an_entry_locked_that_it_has_not_returned() {
++    for key_has_value in [false, true] {
++        let map = Arc::new(Map::new());
++        let mut holder = map
++            .blocking_lock_owned(1, SyncLimit::no_limit())
++            .infallible_unwrap();
++        if key_has_value {
++            holder.insert(String::from("v1"));
++        }
++        let (wakes, waker) = counting_waker();
++        let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries_owned()));
++        assert!(poll_stream(&mut stream, &waker).is_pending());
++        // (FuturesUnordered wakes the task once by itself when the only future in it returns Pending)
++        let wakes_before = wakes.count();
++        println!("h1: wakes during the poll that returned Pending: {wakes_before}");
++
++        // The holder unlocks key 1. From here on, no guard for key 1 exists.
++        std::mem::drop(holder);
++        assert_eq!(wakes_before + 1, wakes.count(), "The stream wasn't woken");
++
++        // The consumer of the stream doesn't poll it for a while, e.g. because it still processes another entry.
++        let try_lock = try_lock_gets_the_lock(&map, 1);
++        let try_lock_async = futures::executor::block_on(
++            map.try_lock_owned_async(1, AsyncLimit::no_limit()),
++        )
++        .infallible_unwrap()
++        .is_some();
++        let (other_wakes, other_waker) = counting_waker();
++        let mut other_request = Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit()));
++        let other_request_is_pending = poll_future(&mut other_request, &other_waker).is_pending();
++        println!(
++            "h1 key_has_value={key_has_value}: while the stream isn't polled: try_lock got the lock: {try_lock}, try_lock_async got the lock: {try_lock_async}, an async_lock request is pending: {other_request_is_pending}, num_entries_or_locked: {}",
++            map.num_entries_or_locked()
++        );
++        assert!(!try_lock);
++        assert!(!try_lock_async);
++        assert!(other_request_is_pending);
++        assert_eq!(1, map.num_entries_or_locked());
++        assert_eq!(0, other_wakes.count());
++
++        // Only polling the stream (or dropping it) ends that
++        match poll_stream(&mut stream, &waker) {
++            Poll::Ready(Some(guard)) => {
++                assert!(key_has_value);
++                assert_eq!(Some(&String::from("v1")), guard.value());
++            }
++            Poll::Ready(None) => assert!(!key_has_value),
++            Poll::Pending => panic!("The stream has the lock"),
++        }
++        assert_eq!(1, other_wakes.count(), "The other request wasn't woken");
++        let Poll::Ready(guard) = poll_future(&mut other_request, &other_waker) else {
++            panic!("The other request didn't get the lock");
++        };
++        std::mem::drop(guard);
++        assert!(try_lock_gets_the_lock(&map, 1));
++        assert_eq!(usize::from(key_has_value), map.num_entries_or_locked());
++    }
++}
++
++/// H2 (tokio current-thread runtime, public API only).
++///
++/// Task A goes through the stream. While it processes the first entry that the stream returned, it waits for
++/// something from task C (a oneshot channel here). Task C needs another key for a moment before it can answer.
++/// The stream has not returned that key to A.
++///
++/// `b_holds_the_key_at_first == false`: nobody else is involved. C locks its key, answers, A goes on. No deadlock.
++/// `b_holds_the_key_at_first == true`: a third party B has C's key locked when the stream gets to it, and unlocks it
++/// later. The stream then holds the lock of that key without having returned it and A doesn't poll the stream while
++/// it waits for C, so C never gets the key: A and C deadlock, although A has only received a guard for another key.
++fn scenario_h2(b_holds_the_key_at_first: bool) -> (bool, bool, Vec<String>) {
++    run_with_timeout(Duration::from_secs(60), move || {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_time()
++            .build()
++            .unwrap();
++        runtime.block_on(async move {
++            let map = Arc::new(Map::new());
++            for key in [1, 2] {
++                map.async_lock_owned(key, AsyncLimit::no_limit())
++                    .await
++                    .infallible_unwrap()
++                    .insert(format!("v{key}"));
++            }
++            // The stream goes through the keys in this order
++            let keys = map.keys_with_entries_or_locked();
++            let key_of_c = if b_holds_the_key_at_first {
++                keys[0]
++            } else {
++                keys[1]
++            };
++            let guard_b = if b_holds_the_key_at_first {
++                Some(
++                    map.async_lock_owned(key_of_c, AsyncLimit::no_limit())
++                        .await
++                        .infallible_unwrap(),
++                )
++            } else {
++                None
++            };
++            let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
++            let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
++
++            let task_a = tokio::spawn({
++                let map = Arc::clone(&map);
++                let log = Arc::clone(&log);
++                async move {
++                    let mut stream = Box::pin(map.lock_all_entries_owned().await);
++                    let first = stream.next().await.unwrap();
++                    log.lock()
++                        .unwrap()
++                        .push(format!("A: the stream returned key {}", first.key()));
++                    assert_ne!(key_of_c, *first.key());
++                    // Processing this entry needs something from task C
++                    receiver.await.unwrap();
++                    log.lock().unwrap().push(String::from("A: C answered"));
++                    std::mem::drop(first);
++                    while let Some(guard) = stream.next().await {
++                        log.lock()
++                            .unwrap()
++                            .push(format!("A: the stream returned key {}", guard.key()));
++                    }
++                    log.lock().unwrap().push(String::from("A: done"));
++                }
++            });
++            // Let A run until it waits for C
++            for _ in 0..10 {
++                tokio::task::yield_now().await;
++            }
++            let task_c = tokio::spawn({
++                let map = Arc::clone(&map);
++                let log = Arc::clone(&log);
++                async move {
++                    log.lock()
++                        .unwrap()
++                        .push(format!("C: wants key {key_of_c}"));
++                    let guard = map
++                        .async_lock_owned(key_of_c, AsyncLimit::no_limit())
++                        .await
++                        .infallible_unwrap();
++                    log.lock()
++                        .unwrap()
++                        .push(format!("C: locked key {key_of_c}"));
++                    std::mem::drop(guard);
++                    let _ = sender.send(());
++                    log.lock().unwrap().push(String::from("C: answered A"));
++                }
++            });
++            for _ in 0..10 {
++                tokio::task::yield_now().await;
++            }
++            if let Some(guard_b) = guard_b {
++                std::mem::drop(guard_b);
++                log.lock()
++                    .unwrap()
++                    .push(format!("B: unlocked key {key_of_c}"));
++            }
++
++            let finished = tokio::time::timeout(Duration::from_secs(3), async {
++                task_a.await.unwrap();
++                task_c.await.unwrap();
++            })
++            .await
++            .is_ok();
++            let key_of_c_can_be_locked = try_lock_gets_the_lock(&map, key_of_c);
++            let log = log.lock().unwrap().clone();
++            (finished, key_of_c_can_be_locked, log)
++        })
++    })
++}
++
++#[test]
++fn h2_control_nobody_else_has_the_key_locked() {
++    let (finished, _, log) = scenario_h2(false);
++    println!("h2 control: finished={finished}, log={log:#?}");
++    assert!(finished, "{log:#?}");
++}
++
++#[test]
++fn h2_deadlock_through_a_lock_that_the_stream_holds_without_having_returned_it() {
++    let (finished, key_of_c_can_be_locked, log) = scenario_h2(true);
++    println!(
++        "h2: finished={finished}, try_lock gets the key that C waits for={key_of_c_can_be_locked}, log={log:#?}"
++    );
++    // This assertion documents what happens at HEAD: the two tasks deadlock.
++    assert!(!finished, "A and C finished: {log:#?}");
++    assert!(!key_of_c_can_be_locked);
++}
++
++/// W1: a lock future or a stream that returned `Pending` to one task and is polled next with the waker of another
++/// task wakes the second one, not the first one.
++#[test]
++fn w1_polled_with_another_waker() {
++    // async_lock
++    {
++        let map = Arc::new(Map::new());
++        let holder = map
++            .blocking_lock_owned(1, SyncLimit::no_limit())
++            .infallible_unwrap();
++        let (wakes_a, waker_a) = counting_waker();
++        let (wakes_b, waker_b) = counting_waker();
++        let mut future = Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit()));
++        assert!(poll_future(&mut future, &waker_a).is_pending());
++        assert!(poll_future(&mut future, &waker_b).is_pending());
++        // On another thread, like a task that moved to another worker
++        let mut future = std::thread::spawn(move || {
++            assert!(poll_future(&mut future, &waker_b).is_pending());
++            future
++        })
++        .join()
++        .unwrap();
++        std::mem::drop(holder);
++        assert_eq!((0, 1), (wakes_a.count(), wakes_b.count()));
++        let (_, waker_c) = counting_waker();
++        assert!(poll_future(&mut future, &waker_c).is_ready());
++        assert_eq!(0, map.num_entries_or_locked());
++    }
++    // The stream
++    {
++        let map = Arc::new(Map::new());
++        let holders: Vec<_> = [1, 2, 3]
++            .into_iter()
++            .map(|key| {
++                let mut guard = map
++                    .blocking_lock_owned(key, SyncLimit::no_limit())
++                    .infallible_unwrap();
++                guard.insert(format!("v{key}"));
++                guard
++            })
++            .collect();
++        let (wakes_a, waker_a) = counting_waker();
++        let (wakes_b, waker_b) = counting_waker();
++        let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries_owned()));
++        assert!(poll_stream(&mut stream, &waker_a).is_pending());
++        let wakes_a_before = wakes_a.count();
++        assert!(poll_stream(&mut stream, &waker_b).is_pending());
++        let wakes_b_before = wakes_b.count();
++        println!(
++            "w1 stream: wakes during the polls that returned Pending: a={wakes_a_before}, b={wakes_b_before}"
++        );
++        let mut num_returned = 0;
++        for holder in holders {
++            let wakes_b_before = wakes_b.count();
++            std::mem::drop(holder);
++            assert_eq!(wakes_a_before, wakes_a.count(), "The first task was woken");
++            assert_eq!(
++                wakes_b_before + 1,
++                wakes_b.count(),
++                "The second task wasn't woken exactly once"
++            );
++            // The stream is polled and returns Pending again
++            while let Poll::Ready(Some(guard)) = poll_stream(&mut stream, &waker_b) {
++                num_returned += 1;
++                std::mem::drop(guard);
++            }
++        }
++        assert_eq!(3, num_returned);
++        assert!(matches!(
++            poll_stream(&mut stream, &waker_b),
++            Poll::Ready(None)
++        ));
++    }
++}
++
++/// W2: a stream that was handed the lock of an entry and gets dropped passes the lock on to the next waiter, and
++/// wakes it.
++#[test]
++fn w2_stream_that_was_handed_a_lock_and_gets_dropped_passes_it_on() {
++    for key_has_value in [false, true] {
++        let map = Arc::new(Map::new());
++        let mut holder = map
++            .blocking_lock_owned(1, SyncLimit::no_limit())
++            .infallible_unwrap();
++        if key_has_value {
++            holder.insert(String::from("v1"));
++        }
++        let (wakes, waker) = counting_waker();
++        let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries_owned()));
++        assert!(poll_stream(&mut stream, &waker).is_pending());
++        let (wakes_2, waker_2) = counting_waker();
++        let mut second = Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit()));
++        assert!(poll_future(&mut second, &waker_2).is_pending());
++
++        let wakes_before = wakes.count();
++        std::mem::drop(holder);
++        assert_eq!((wakes_before + 1, 0), (wakes.count(), wakes_2.count()));
++        // The stream has the lock now
++        assert!(!try_lock_gets_the_lock(&map, 1));
++        std::mem::drop(stream);
++        assert_eq!(1, wakes_2.count());
++        let Poll::Ready(guard) = poll_future(&mut second, &waker_2) else {
++            panic!("The next waiter didn't get the lock");
++        };
++        assert_eq!(key_has_value, guard.infallible_unwrap().value().is_some());
++        assert_eq!(usize::from(key_has_value), map.num_entries_or_locked());
++    }
++}
++
++/// L1: what leaking does (`std::mem::forget`). The docs of `into_entries_unordered` describe these cases.
++#[test]
++fn l1_leaked_futures_and_streams() {
++    // A future or stream that was never polled, or that isn't waiting for anything: no effect on the map
++    {
++        let map = Arc::new(Map::new());
++        map.blocking_lock_owned(1, SyncLimit::no_limit())
++            .infallible_unwrap()
++            .insert(String::from("v1"));
++        // (These keep a reference to the map, so the map itself is leaked with them. Use the borrowed variants here.)
++        std::mem::forget(Box::pin(map.async_lock(1, AsyncLimit::no_limit())));
++        std::mem::forget(Box::pin(map.lock_all_entries()));
++        std::mem::forget(futures::executor::block_on(map.lock_all_entries()));
++        assert!(try_lock_gets_the_lock(&map, 1));
++        assert_eq!(1, map.num_entries_or_locked());
++        let map = Arc::into_inner(map).unwrap();
++        assert_eq!(
++            vec![(1, String::from("v1"))],
++            map.into_entries_unordered().collect::<Vec<_>>()
++        );
++    }
++    // A waiting async_lock future / a waiting stream that is leaked: the key gets locked forever once the holder
++    // unlocks it, also if it has no value, and it counts as an entry forever.
++    for leak_a_stream in [false, true] {
++        for key_has_value in [false, true] {
++            let map = Arc::new(Map::new());
++            let mut holder = map
++                .blocking_lock(1, SyncLimit::no_limit())
++                .infallible_unwrap();
++            if key_has_value {
++                holder.insert(String::from("v1"));
++            }
++            let (_, waker) = counting_waker();
++            if leak_a_stream {
++                let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries()));
++                assert!(poll_stream(&mut stream, &waker).is_pending());
++                std::mem::forget(stream);
++            } else {
++                let mut future = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
++                assert!(poll_future(&mut future, &waker).is_pending());
++                std::mem::forget(future);
++            }
++            std::mem::drop(holder);
++            assert!(!try_lock_gets_the_lock(&map, 1));
++            assert_eq!(1, map.num_entries_or_locked());
++            // A limit counts that key forever: with a limit of 2, only one other entry fits
++            for key in [2, 3] {
++                let mut guard = map
++                    .try_lock(
++                        key,
++                        SyncLimit::SoftLimit {
++                            max_entries: 2.try_into().unwrap(),
++                            on_evict: |guards| {
++                                for mut guard in guards {
++                                    guard.remove();
++                                }
++                                Ok::<(), !>(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap()
++                    .unwrap();
++                guard.insert(format!("v{key}"));
++            }
++            let mut keys = map.keys_with_entries_or_locked();
++            keys.sort();
++            assert_eq!(vec![1, 3], keys, "leak_a_stream={leak_a_stream}");
++            let map = Arc::into_inner(map).unwrap();
++            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                map.into_entries_unordered().collect::<Vec<_>>()
++            }));
++            let message = crate::tests::panic_message(&*result.unwrap_err());
++            assert!(
++                message.contains("into_entries_unordered can't return an entry of the map"),
++                "{message}"
++            );
++        }
++    }
++}
++
++/// B1 (tokio current-thread runtime): tokio's lock future of a mutex that nobody has locked takes the lock on its
++/// first poll. If the task has used up its cooperative budget at that moment, the future returns `Pending` anyway
++/// (tokio 1.54 and newer) and holds the lock while it is pending. So an `async_lock` future can be pending and have
++/// its key locked, and dropping it there has to give the lock back.
++#[test]
++fn b1_async_lock_future_that_is_pending_because_of_the_tokio_budget() {
++    let observed = run_with_timeout(Duration::from_secs(30), || {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            tokio::spawn(async {
++                let map = Arc::new(Map::new());
++                map.async_lock_owned(1, AsyncLimit::no_limit())
++                    .await
++                    .infallible_unwrap()
++                    .insert(String::from("v1"));
++                // Use up the budget of this task
++                let mut num_polls = 0;
++                while tokio::task::coop::has_budget_remaining() {
++                    let _ = futures::poll!(std::pin::pin!(tokio::task::coop::consume_budget()));
++                    num_polls += 1;
++                    assert!(num_polls < 10_000);
++                }
++
++                // Key 1 has a value and nobody has it locked
++                let mut future = Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit()));
++                let first_poll_is_pending = futures::poll!(future.as_mut()).is_pending();
++                let try_lock_while_pending = try_lock_gets_the_lock(&map, 1);
++                let try_lock_async_while_pending = futures::poll!(std::pin::pin!(
++                    map.try_lock_owned_async(1, AsyncLimit::no_limit())
++                ))
++                .map(|guard| guard.infallible_unwrap().is_some());
++                // Key 2 has no entry: the lock future of tokio isn't involved
++                let mut future_2 = Box::pin(map.async_lock_owned(2, AsyncLimit::no_limit()));
++                let key_without_entry_is_ready = futures::poll!(future_2.as_mut()).is_ready();
++                std::mem::drop(future_2);
++                // The stream: key 1 gets returned right away (it uses a try-lock for entries that aren't locked)
++                std::mem::drop(future);
++                let try_lock_after_cancel = try_lock_gets_the_lock(&map, 1);
++                let mut stream = Box::pin(map.lock_all_entries_owned().await);
++                let stream_returns_key_1 = matches!(
++                    futures::poll!(stream.next()),
++                    Poll::Ready(Some(guard)) if *guard.key() == 1
++                );
++                std::mem::drop(stream);
++                (
++                    first_poll_is_pending,
++                    try_lock_while_pending,
++                    try_lock_async_while_pending,
++                    key_without_entry_is_ready,
++                    try_lock_after_cancel,
++                    stream_returns_key_1,
++                    map.num_entries_or_locked(),
++                )
++            })
++            .await
++            .unwrap()
++        })
++    });
++    println!(
++        "b1: (first_poll_is_pending, try_lock_while_pending, try_lock_async_while_pending, key_without_entry_is_ready, try_lock_after_cancel, stream_returns_key_1, num_entries) = {observed:?}"
++    );
++    assert_eq!(
++        (true, false, Poll::Ready(false), true, true, true, 1),
++        observed
++    );
++}
++
++/// W3: when a request that was handed the lock gets cancelled, the lock goes to the next waiter and that waiter's
++/// waker gets called right there. The waker here polls its task inline, and the task uses the map: it would deadlock
++/// if `entries` were locked at that moment (invariant 3), or if the cancelled request still had to do its cleanup
++/// in a way that conflicts with it.
++///
++/// Three places: (0) an `async_lock` future gets dropped, (1) a stream gets dropped, (2) a stream that is polled
++/// unlocks an entry without value that it had waited for.
++#[test]
++fn w3_waker_that_polls_inline_when_a_cancelled_request_passes_the_lock_on() {
++    use crate::tests::{InlineTask, OnWake};
++    for place in 0..3 {
++        let (task_finished, num_entries) = run_with_timeout(Duration::from_secs(20), move || {
++            let map = Arc::new(Map::new());
++            map.blocking_lock_owned(7, SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(String::from("other"));
++            let holder = map
++                .blocking_lock_owned(1, SyncLimit::no_limit())
++                .infallible_unwrap();
++            let (_, waker) = counting_waker();
++            let mut first_future = None;
++            let mut first_stream = None;
++            if place == 0 {
++                let mut future = Box::pin(map.async_lock_owned(1, AsyncLimit::no_limit()));
++                assert!(poll_future(&mut future, &waker).is_pending());
++                first_future = Some(future);
++            } else {
++                let mut stream =
++                    Box::pin(futures::executor::block_on(map.lock_all_entries_owned()));
++                // Returns the entry of key 7 and waits for key 1, in one order or the other
++                loop {
++                    match poll_stream(&mut stream, &waker) {
++                        Poll::Ready(Some(guard)) => assert_eq!(7, *guard.key()),
++                        Poll::Ready(None) => panic!("Key 1 is locked"),
++                        Poll::Pending => break,
++                    }
++                }
++                first_stream = Some(stream);
++            }
++            // The second waiter: a task whose waker polls it inline
++            let task = InlineTask::new(OnWake::Poll, {
++                let map = Arc::clone(&map);
++                async move {
++                    let guard = map
++                        .async_lock_owned(1, AsyncLimit::no_limit())
++                        .await
++                        .infallible_unwrap();
++                    // Use the map while the one who woke us is still in the middle of what it does
++                    assert!(map.num_entries_or_locked() >= 2);
++                    std::mem::drop(guard);
++                    // Key 1 has no value. Its entry can still be in the map, without value and unlocked, because
++                    // the one who woke us hasn't dropped its reference yet. The stream skips it.
++                    assert_eq!(vec![7], {
++                        let mut stream = map.lock_all_entries_owned().await;
++                        let mut keys = vec![];
++                        while let Some(guard) = stream.next().await {
++                            keys.push(*guard.key());
++                        }
++                        keys
++                    });
++                    let guard = map
++                        .try_lock_owned(1, SyncLimit::no_limit())
++                        .infallible_unwrap();
++                    std::mem::drop(guard);
++                }
++            });
++            task.poll();
++            assert!(!task.is_gone());
++            // The lock goes to the first request
++            std::mem::drop(holder);
++            assert!(!task.is_gone());
++            assert!(!try_lock_gets_the_lock(&map, 1));
++            // ... which gives up
++            match place {
++                0 => std::mem::drop(first_future.take()),
++                1 => std::mem::drop(first_stream.take()),
++                _ => assert!(matches!(
++                    poll_stream(first_stream.as_mut().unwrap(), &waker),
++                    Poll::Ready(None)
++                )),
++            }
++            let task_finished = task.is_gone();
++            std::mem::drop(first_stream);
++            (task_finished, map.num_entries_or_locked())
++        });
++        println!("w3 place={place}: task_finished={task_finished}, num_entries={num_entries}");
++        assert!(task_finished, "place {place}");
++        assert_eq!(1, num_entries, "place {place}");
++    }
++}

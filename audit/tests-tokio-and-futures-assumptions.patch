@@ -1,0 +1,1428 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 53a2ac6..276a902 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,7 +28,10 @@ tokio = {version = "^1.45", features = ["sync", "time"]}
+ derive_more = {version = "^2.0", features = ["display", "error"]}
+ 
+ [dev-dependencies]
+-tokio = {version = "^1.45", features = ["sync", "time", "macros", "rt-multi-thread"]}
++# L5 audit: the "tracing" feature and the tracing crate are only here for the F3 test in src/audit_l5_tests.rs.
++# tokio only calls the tracing subscriber when it is built with RUSTFLAGS="--cfg tokio_unstable".
++tokio = {version = "^1.45", features = ["sync", "time", "macros", "rt-multi-thread", "tracing"]}
++tracing = "0.1"
+ criterion = {version = "^0.8", features = ["async_tokio"]}
+ 
+ [lib]
+diff --git a/src/audit_l5_tests.rs b/src/audit_l5_tests.rs
+new file mode 100644
+index 0000000..f694eee
+--- /dev/null
++++ b/src/audit_l5_tests.rs
+@@ -0,0 +1,231 @@
++//! Tests written for the L5 audit (assumptions about tokio and futures). They are not part of the crate.
++
++use crate::tests::{InlineTask, OnWake, panic_message, run_with_timeout};
++use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
++use futures::stream::Stream;
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::sync::Arc;
++use std::task::Context;
++use std::time::Duration;
++
++type Map = LockableHashMap<i64, String>;
++
++/// Two keys with values, both locked. A stream waits for both, and a task with the waker `on_wake` waits for the
++/// second key behind the stream. Then the second key gets unlocked (tokio hands it to the stream's wait-future),
++/// the stream gets dropped without having been polled again (its wait-future passes the lock on to the task and
++/// calls the task's waker), and the first key gets unlocked.
++/// Returns the map, the first key, the task, and the message of the panic that came out of dropping the stream.
++fn f1_scenario(on_wake: OnWake) -> (Arc<Map>, i64, Arc<InlineTask>, Option<String>) {
++    let map = Arc::new(Map::new());
++    for key in [1, 2] {
++        map.blocking_lock(key, SyncLimit::no_limit())
++            .infallible_unwrap()
++            .insert(format!("Value {key}"));
++    }
++    // The stream goes through the keys in this order. FuturesUnordered drops the wait-future of the last one first.
++    let keys = map.keys_with_entries_or_locked();
++    let (first_key, last_key) = (keys[0], keys[1]);
++    let holder_of_first_key = map
++        .blocking_lock_owned(first_key, SyncLimit::no_limit())
++        .infallible_unwrap();
++    let holder_of_last_key = map
++        .blocking_lock_owned(last_key, SyncLimit::no_limit())
++        .infallible_unwrap();
++
++    let waker = futures::task::noop_waker();
++    let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries_owned()));
++    assert!(stream.as_mut().poll_next(&mut Context::from_waker(&waker)).is_pending());
++
++    let task = InlineTask::new(on_wake, {
++        let map = Arc::clone(&map);
++        async move {
++            let guard = map.async_lock_owned(last_key, AsyncLimit::no_limit()).await;
++            std::mem::drop(guard.infallible_unwrap());
++        }
++    });
++    task.poll();
++    assert!(!task.is_gone(), "The task must be waiting for the key now");
++
++    std::mem::drop(holder_of_last_key);
++    let panic = catch_unwind(AssertUnwindSafe(|| std::mem::drop(stream)))
++        .err()
++        .map(|payload| panic_message(&*payload));
++    std::mem::drop(holder_of_first_key);
++    (map, first_key, task, panic)
++}
++
++#[test]
++fn audit_l5_f1_key_stays_locked_after_a_panic_while_the_stream_gets_dropped() {
++    let (map, first_key, _task, panic) = f1_scenario(OnWake::Panic);
++    assert_eq!(Some(String::from("The waker panics on purpose")), panic);
++    // The map isn't poisoned, it still works for other keys
++    assert!(map.try_lock(100, SyncLimit::no_limit()).infallible_unwrap().is_some());
++    // The stream is gone and the holder of `first_key` has unlocked it, so `first_key` should be free
++    assert!(
++        map.try_lock(first_key, SyncLimit::no_limit()).infallible_unwrap().is_some(),
++        "Key {first_key} is still locked although the stream that waited for it was dropped and its holder has unlocked it"
++    );
++}
++
++#[test]
++fn audit_l5_f1_blocking_lock_hangs_after_a_panic_while_the_stream_gets_dropped() {
++    let (map, first_key, _task, panic) = f1_scenario(OnWake::Panic);
++    assert_eq!(Some(String::from("The waker panics on purpose")), panic);
++    // Panics with "The scenario didn't finish within 5s, it is probably deadlocked" if the key can't be locked
++    run_with_timeout(Duration::from_secs(5), move || {
++        std::mem::drop(map.blocking_lock(first_key, SyncLimit::no_limit()).infallible_unwrap());
++    });
++}
++
++/// The control: the same scenario with a waker that doesn't panic. Dropping the stream cleans everything up.
++#[test]
++fn audit_l5_f1_control_stream_drop_without_panic_cleans_up() {
++    let (map, first_key, task, panic) = f1_scenario(OnWake::Poll);
++    assert_eq!(None, panic);
++    assert!(task.is_gone(), "The task got the lock and finished");
++    assert!(map.try_lock(first_key, SyncLimit::no_limit()).infallible_unwrap().is_some());
++    let mut keys = map.keys_with_entries_or_locked();
++    keys.sort();
++    assert_eq!(vec![1, 2], keys);
++}
++
++/// F3: In a build with RUSTFLAGS="--cfg tokio_unstable" and tokio's "tracing" feature, tokio's Mutex::new, try_lock,
++/// try_lock_owned and the drop of a guard report to the tracing subscriber of the application. The crate calls
++/// them while it holds `entries`, so the subscriber runs under `entries`.
++mod f3 {
++    use super::*;
++    use crate::lockable_map_impl::audit_this_thread_holds_entries;
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use tracing::span;
++
++    #[derive(Default)]
++    struct ProbeSubscriber {
++        events: AtomicUsize,
++        events_under_entries: AtomicUsize,
++        new_spans: AtomicUsize,
++        new_spans_under_entries: AtomicUsize,
++        panic_on_event_under_entries: AtomicBool,
++    }
++
++    impl tracing::Subscriber for ProbeSubscriber {
++        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
++            true
++        }
++        fn new_span(&self, _attributes: &span::Attributes<'_>) -> span::Id {
++            self.new_spans.fetch_add(1, Ordering::SeqCst);
++            if audit_this_thread_holds_entries() {
++                self.new_spans_under_entries.fetch_add(1, Ordering::SeqCst);
++            }
++            span::Id::from_u64(1)
++        }
++        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
++        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
++        fn event(&self, _event: &tracing::Event<'_>) {
++            self.events.fetch_add(1, Ordering::SeqCst);
++            if audit_this_thread_holds_entries() {
++                self.events_under_entries.fetch_add(1, Ordering::SeqCst);
++                if self.panic_on_event_under_entries.load(Ordering::SeqCst) {
++                    panic!("The tracing subscriber panics on purpose");
++                }
++            }
++        }
++        fn enter(&self, _span: &span::Id) {}
++        fn exit(&self, _span: &span::Id) {}
++    }
++
++    #[test]
++    fn audit_l5_f3_tokio_tracing_subscriber_runs_under_entries() {
++        let subscriber = Arc::new(ProbeSubscriber::default());
++        let map = Map::new();
++        tracing::subscriber::with_default(Arc::clone(&subscriber), || {
++            // A new key: the map creates the tokio mutex and locks it while it holds `entries`.
++            // Nobody else has a reference to the entry, so the guard unlocks it while it holds `entries` too.
++            let guard = map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap();
++            std::mem::drop(guard.expect("Nobody has key 1 locked"));
++        });
++        let events_under_entries = subscriber.events_under_entries.load(Ordering::SeqCst);
++        eprintln!(
++            "F3: one try_lock of a new key and one unlock: tracing events from tokio: {}, of which while the thread held `entries`: {}; new spans: {}, of which while the thread held `entries`: {}",
++            subscriber.events.load(Ordering::SeqCst),
++            events_under_entries,
++            subscriber.new_spans.load(Ordering::SeqCst),
++            subscriber.new_spans_under_entries.load(Ordering::SeqCst),
++        );
++        if events_under_entries == 0 {
++            eprintln!("F3: tokio didn't call the tracing subscriber (this build doesn't have --cfg tokio_unstable)");
++            return;
++        }
++
++        // A subscriber that panics in such a call poisons `entries`, and the map is unusable from then on
++        subscriber.panic_on_event_under_entries.store(true, Ordering::SeqCst);
++        let result = tracing::subscriber::with_default(Arc::clone(&subscriber), || {
++            catch_unwind(AssertUnwindSafe(|| {
++                let _ = map.try_lock(2, SyncLimit::no_limit());
++            }))
++        });
++        let payload = result.expect_err("try_lock didn't panic");
++        eprintln!("F3: try_lock with a subscriber that panics: {}", panic_message(&*payload));
++        let result = catch_unwind(AssertUnwindSafe(|| {
++            let _ = map.try_lock(3, SyncLimit::no_limit());
++        }));
++        let payload = result.expect_err("The map isn't poisoned");
++        eprintln!("F3: the next call on the map, without any subscriber: {}", panic_message(&*payload));
++        assert!(panic_message(&*payload).contains("poisoned"));
++    }
++}
++
++/// F4: what a user of the map sees of tokio's cooperative budget. A task that has used up its budget calls
++/// `async_lock` for a key that has a value and that nobody has locked, and polls the future once.
++/// With tokio >= 1.54 the future has locked the key at that point although it is still pending (no Guard exists);
++/// with tokio < 1.54 it hasn't even gotten in line.
++mod f4 {
++    use super::*;
++
++    async fn use_up_the_budget_of_this_task() {
++        for _ in 0..100_000 {
++            if !tokio::task::coop::has_budget_remaining() {
++                break;
++            }
++            tokio::task::coop::consume_budget().await;
++        }
++        assert!(!tokio::task::coop::has_budget_remaining());
++    }
++
++    #[tokio::test]
++    async fn audit_l5_f4_pending_async_lock_future_of_a_task_without_budget() {
++        let map = Map::new();
++        map.async_lock(1, AsyncLimit::no_limit())
++            .await
++            .infallible_unwrap()
++            .insert(String::from("Value 1"));
++
++        // Control: with budget, the future is ready on its first poll
++        tokio::task::yield_now().await;
++        {
++            let mut lock_request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
++            assert!(futures::poll!(lock_request.as_mut()).is_ready());
++        }
++
++        use_up_the_budget_of_this_task().await;
++        let mut lock_request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
++        let first_poll_is_pending = futures::poll!(lock_request.as_mut()).is_pending();
++        // try_lock doesn't use the budget
++        let key_is_locked = map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap().is_none();
++        eprintln!(
++            "F4: async_lock of an unlocked key in a task without budget: first poll is pending: {first_poll_is_pending}; the key is locked while that future is pending (try_lock returns None): {key_is_locked}"
++        );
++        assert!(first_poll_is_pending);
++
++        // Dropping the pending future gives the key back in any case
++        std::mem::drop(lock_request);
++        assert!(map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap().is_some());
++        assert_eq!(vec![1], map.keys_with_entries_or_locked());
++
++        // A key without an entry: the map creates the entry and locks it without tokio's lock future,
++        // so the budget plays no role
++        let mut lock_request = Box::pin(map.async_lock(2, AsyncLimit::no_limit()));
++        let new_key_is_ready = futures::poll!(lock_request.as_mut()).is_ready();
++        eprintln!("F4: async_lock of a key without an entry in a task without budget: first poll is ready: {new_key_is_ready}");
++        assert!(new_key_is_ready);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 2de767b..b3b8934 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -134,6 +134,9 @@ mod utils;
+ #[cfg(test)]
+ mod tests;
+ 
++#[cfg(test)]
++mod audit_l5_tests;
++
+ mod lockable_hash_map;
+ // Without the `lru` feature, LockableLruCache doesn't exist and intra-doc links to it can't be
+ // resolved. The docs of items that exist in both cases write such a link with the path as the
+diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
+index 0442bc9..e628679 100644
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -1076,6 +1076,10 @@ where
+         #[cfg(any(test, feature = "slow_assertions"))]
+         Self::assert_invariant(&entries);
+ 
++        // L5 audit instrumentation
++        #[cfg(test)]
++        AUDIT_NUM_ENTRIES_GUARDS_OF_THIS_THREAD.with(|num| num.set(num.get() + 1));
++
+         Self {
+             entries,
+             _k: PhantomData,
+@@ -1136,6 +1140,10 @@ where
+         // that has no value and that nobody else references. If it panics there, the entry is still in the map, which
+         // invariant 2 only allows while `entries` is locked. The check would panic again, and a panic while unwinding
+         // aborts the process.
++        // L5 audit instrumentation. It comes first so that it also runs if the check below panics.
++        #[cfg(test)]
++        AUDIT_NUM_ENTRIES_GUARDS_OF_THIS_THREAD.with(|num| num.set(num.get() - 1));
++
+         if !std::thread::panicking() {
+             Self::assert_invariant(&self.entries);
+         }
+@@ -1145,6 +1153,14 @@ where
+ #[cfg(test)]
+ thread_local! {
+     static HOOK_BEFORE_UNLOCK_LOCKS_ENTRIES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
++    // L5 audit instrumentation: the number of [EntriesGuard]s that the current thread has, i.e. 1 while it holds `entries`
++    static AUDIT_NUM_ENTRIES_GUARDS_OF_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// L5 audit instrumentation: whether the current thread holds the lock on `entries` of a map at the moment
++#[cfg(test)]
++pub(crate) fn audit_this_thread_holds_entries() -> bool {
++    AUDIT_NUM_ENTRIES_GUARDS_OF_THIS_THREAD.with(|num| num.get() > 0)
+ }
+ 
+ /// The next time [LockableMapImpl::_unlock] is about to lock `entries` on the current thread, it calls `hook` first.
+@@ -1458,4 +1474,284 @@ mod tests {
+         assert!(message.contains("Invariant 2 violated"), "{message}");
+         assert!(map.entries.is_poisoned());
+     }
++
++    /// Tests written for the L5 audit (assumptions about tokio and futures). They are not part of the crate.
++    ///
++    /// F2: The TODO in invariant 3 says that a scan can unlock an entry under `entries` while a lock request waits
++    /// for it, so that the waker of that request runs under `entries`. These tests look at what that means when
++    /// the lock request is a task of a real tokio runtime.
++    mod audit_l5 {
++        use super::*;
++        use crate::tests::{InlineTask, OnWake, run_with_timeout};
++        use crate::utils::primary_arc::set_audit_hook_while_is_locked_holds_the_mutex;
++        use crate::{AsyncLimit, InfallibleUnwrap, LockableHashMap, SyncLimit};
++        use std::sync::Arc;
++        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++        use std::task::{Wake, Waker};
++        use std::time::Duration;
++
++        type Map = LockableMapImpl<i64, String, LockableHashMapConfig>;
++        type Handle = EntryHandle<i64, String, LockableHashMapConfig, Arc<Map>>;
++
++        #[derive(Default)]
++        struct ProbeStats {
++            /// How often a waker that tokio's mutex got from a probed lock request was called
++            wakes: AtomicUsize,
++            /// ... of which by a thread that held `entries` at that moment
++            wakes_under_entries: AtomicUsize,
++            /// How often such a waker was dropped by a thread that held `entries` at that moment
++            waker_drops_under_entries: AtomicUsize,
++        }
++
++        impl ProbeStats {
++            fn get(&self) -> (usize, usize, usize) {
++                (
++                    self.wakes.load(Ordering::SeqCst),
++                    self.wakes_under_entries.load(Ordering::SeqCst),
++                    self.waker_drops_under_entries.load(Ordering::SeqCst),
++                )
++            }
++        }
++
++        /// The waker that a [Probe] gives to the future it polls. It notes whether it gets called under `entries`
++        /// and then calls the real waker of the task, on the same thread and under the same locks.
++        struct ProbeWaker {
++            real: Waker,
++            stats: Arc<ProbeStats>,
++        }
++
++        impl Wake for ProbeWaker {
++            fn wake(self: Arc<Self>) {
++                self.stats.wakes.fetch_add(1, Ordering::SeqCst);
++                if audit_this_thread_holds_entries() {
++                    self.stats.wakes_under_entries.fetch_add(1, Ordering::SeqCst);
++                }
++                self.real.wake_by_ref();
++            }
++        }
++
++        impl Drop for ProbeWaker {
++            fn drop(&mut self) {
++                // The real waker gets dropped right after this
++                if audit_this_thread_holds_entries() {
++                    self.stats.waker_drops_under_entries.fetch_add(1, Ordering::SeqCst);
++                }
++            }
++        }
++
++        /// Polls `inner` with a [ProbeWaker] around the waker of the task
++        struct Probe<F> {
++            inner: Pin<Box<F>>,
++            stats: Arc<ProbeStats>,
++            /// Set once `inner` has returned `Pending`
++            is_waiting: Arc<AtomicBool>,
++        }
++
++        impl<F> Probe<F> {
++            fn new(inner: F, stats: &Arc<ProbeStats>) -> Self {
++                Self {
++                    inner: Box::pin(inner),
++                    stats: Arc::clone(stats),
++                    is_waiting: Arc::new(AtomicBool::new(false)),
++                }
++            }
++        }
++
++        impl<F: Future> Future for Probe<F> {
++            type Output = F::Output;
++
++            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++                let waker = Waker::from(Arc::new(ProbeWaker {
++                    real: cx.waker().clone(),
++                    stats: Arc::clone(&self.stats),
++                }));
++                let result = self.inner.as_mut().poll(&mut Context::from_waker(&waker));
++                if result.is_pending() {
++                    self.is_waiting.store(true, Ordering::SeqCst);
++                }
++                result
++            }
++        }
++
++        /// A map with values for the keys 1 and 2, and an [EntryHandle] for key 1: what a lock request for key 1 has
++        /// after it has looked the entry up and unlocked `entries`, before it polls tokio's lock future.
++        fn map_and_handle_of_a_lock_request() -> (Arc<Map>, Handle) {
++            let map = Arc::new(Map::new(LockableHashMapConfig));
++            for key in [1, 2] {
++                Map::blocking_lock(Arc::clone(&map), key, SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .insert(format!("Value {key}"));
++            }
++            let mutex = PrimaryArc::clone(map._entries().peek(&1).unwrap());
++            let handle = EntryHandle::new(Arc::clone(&map), 1, mutex);
++            (map, handle)
++        }
++
++        /// A locking call with a limit. The map has two entries and gets a third one, so the scan looks for two
++        /// entries to evict. `on_evict` keeps them and gives up, so this returns `Err(())`.
++        fn scan(map: &Arc<Map>) -> Result<bool, ()> {
++            Map::try_lock(
++                Arc::clone(map),
++                3,
++                SyncLimit::SoftLimit {
++                    max_entries: 1.try_into().unwrap(),
++                    on_evict: |_entries| Err::<(), ()>(()),
++                },
++            )
++            .map(|guard| guard.is_some())
++        }
++
++        /// Deterministic: a task of a multi-thread tokio runtime has looked an entry up. While the eviction scan of
++        /// another thread has that entry locked for a moment in [PrimaryArc::is_locked], under `entries`, the task
++        /// starts to wait for the entry. The scan then unlocks the entry, which hands the lock to the task and calls
++        /// the task's waker under `entries`.
++        #[test]
++        fn audit_l5_f2_tokio_waker_runs_under_entries_and_does_no_harm() {
++            let (stats, value_seen_by_task, scan_result, keys) = run_with_timeout(Duration::from_secs(30), || {
++                let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap();
++                let (map, handle) = map_and_handle_of_a_lock_request();
++                let stats = Arc::new(ProbeStats::default());
++                let start_waiting = Arc::new(tokio::sync::Notify::new());
++                let probe = Probe::new(Map::_wait_for_entry(handle), &stats);
++                let is_waiting = Arc::clone(&probe.is_waiting);
++                let task = runtime.spawn({
++                    let start_waiting = Arc::clone(&start_waiting);
++                    async move {
++                        start_waiting.notified().await;
++                        let guard = probe.await;
++                        guard.value().cloned()
++                    }
++                });
++                set_audit_hook_while_is_locked_holds_the_mutex({
++                    let stats = Arc::clone(&stats);
++                    move || {
++                        // We're in the scan, which holds `entries` and has the entry of key 1 locked for a moment
++                        assert!(audit_this_thread_holds_entries());
++                        assert_eq!((0, 0, 0), stats.get());
++                        // The task starts to wait for the entry now, on a worker thread of the runtime
++                        start_waiting.notify_one();
++                        while !is_waiting.load(Ordering::SeqCst) {
++                            std::thread::yield_now();
++                        }
++                    }
++                });
++                let scan_result = scan(&map);
++                let value_seen_by_task = runtime.block_on(task).unwrap();
++                let mut keys = map.keys_with_entries_or_locked();
++                keys.sort();
++                (stats, value_seen_by_task, scan_result, keys)
++            });
++            eprintln!("F2 deterministic: (wakes, wakes under `entries`, waker drops under `entries`) = {:?}", stats.get());
++            // The waker of the tokio task ran on the scanning thread while that thread held `entries` ...
++            assert_eq!((1, 1), (stats.get().0, stats.get().1));
++            // ... and everything went on as usual
++            assert_eq!(Some(String::from("Value 1")), value_seen_by_task);
++            assert_eq!(Err(()), scan_result);
++            assert_eq!(vec![1, 2], keys);
++        }
++
++        /// The same scenario, but the lock request belongs to an executor that polls a task inside `wake()` (the
++        /// [InlineTask] of the crate's own tests). This is the consequence that the TODO in invariant 3 describes:
++        /// the task locks `entries` again on the thread that holds it.
++        #[test]
++        fn audit_l5_f2_inline_polling_waker_under_entries_deadlocks() {
++            let (task_is_gone, scan_result) = run_with_timeout(Duration::from_secs(5), || {
++                let (map, handle) = map_and_handle_of_a_lock_request();
++                let task = InlineTask::new(OnWake::Poll, async move {
++                    std::mem::drop(Map::_wait_for_entry(handle).await);
++                });
++                set_audit_hook_while_is_locked_holds_the_mutex({
++                    let task = Arc::clone(&task);
++                    move || {
++                        task.poll();
++                        assert!(!task.is_gone(), "The task must be waiting for the key now");
++                    }
++                });
++                let scan_result = scan(&map);
++                (task.is_gone(), scan_result)
++            });
++            assert!(task_is_gone);
++            assert_eq!(Err(()), scan_result);
++        }
++
++        /// By timing alone, without hooks: tasks of a multi-thread tokio runtime lock and unlock four keys while two
++        /// other threads make locking calls with a limit, which scan for entries to evict. Counts how often the
++        /// waker of a task gets called by a thread that holds `entries`.
++        #[test]
++        fn audit_l5_f2_stress_tokio_tasks_and_eviction_scans() {
++            const DURATION: Duration = Duration::from_secs(5);
++            let (stats, num_locks, num_scans, keys) = run_with_timeout(DURATION + Duration::from_secs(60), || {
++                let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap();
++                let map = Arc::new(LockableHashMap::<i64, String>::new());
++                // The keys 0 and 1 have a value. The keys 2 and 3 only have an entry while a task is interested in them.
++                for key in [0, 1] {
++                    map.blocking_lock(key, SyncLimit::no_limit())
++                        .infallible_unwrap()
++                        .insert(format!("Value {key}"));
++                }
++                let stats = Arc::new(ProbeStats::default());
++                let stop = Arc::new(AtomicBool::new(false));
++                let num_locks = Arc::new(AtomicUsize::new(0));
++                let num_scans = Arc::new(AtomicUsize::new(0));
++                let tasks: Vec<_> = (0..6i64)
++                    .map(|task_index| {
++                        let (map, stats, stop, num_locks) =
++                            (Arc::clone(&map), Arc::clone(&stats), Arc::clone(&stop), Arc::clone(&num_locks));
++                        runtime.spawn(async move {
++                            let mut round = task_index;
++                            while !stop.load(Ordering::Relaxed) {
++                                round += 1;
++                                let key = (round * 7 + task_index) % 4;
++                                let lock_request = map.async_lock_owned(key, AsyncLimit::no_limit());
++                                let guard = Probe::new(lock_request, &stats).await.infallible_unwrap();
++                                num_locks.fetch_add(1, Ordering::Relaxed);
++                                if round % 3 == 0 {
++                                    tokio::task::yield_now().await;
++                                }
++                                std::mem::drop(guard);
++                                if round % 64 == 0 {
++                                    tokio::task::yield_now().await;
++                                }
++                            }
++                        })
++                    })
++                    .collect();
++                let scanning_threads: Vec<_> = (0..2i64)
++                    .map(|thread_index| {
++                        let (map, stop, num_scans) = (Arc::clone(&map), Arc::clone(&stop), Arc::clone(&num_scans));
++                        std::thread::spawn(move || {
++                            while !stop.load(Ordering::Relaxed) {
++                                let _ = map.try_lock(
++                                    100 + thread_index,
++                                    SyncLimit::SoftLimit {
++                                        max_entries: 1.try_into().unwrap(),
++                                        // Keep the entries and give up on locking the new key
++                                        on_evict: |_entries| Err::<(), ()>(()),
++                                    },
++                                );
++                                num_scans.fetch_add(1, Ordering::Relaxed);
++                            }
++                        })
++                    })
++                    .collect();
++                std::thread::sleep(DURATION);
++                stop.store(true, Ordering::Relaxed);
++                for thread in scanning_threads {
++                    thread.join().expect("A scanning thread panicked");
++                }
++                for task in tasks {
++                    runtime.block_on(task).expect("A task panicked");
++                }
++                let mut keys = map.keys_with_entries_or_locked();
++                keys.sort();
++                (stats, num_locks.load(Ordering::Relaxed), num_scans.load(Ordering::Relaxed), keys)
++            });
++            eprintln!(
++                "F2 stress: {num_locks} locks by tokio tasks, {num_scans} locking calls with a limit; (wakes of waiting tasks, of which by a thread that held `entries`, wakers dropped by a thread that held `entries`) = {:?}",
++                stats.get()
++            );
++            // Nothing got stuck, and the map is as it was
++            assert_eq!(vec![0, 1], keys);
++        }
++    }
+ }
+diff --git a/src/utils/primary_arc.rs b/src/utils/primary_arc.rs
+index aef0982..adb4310 100644
+--- a/src/utils/primary_arc.rs
++++ b/src/utils/primary_arc.rs
+@@ -88,6 +88,18 @@ impl<T> PrimaryArc<Mutex<T>> {
+     /// holds it.
+     #[inline]
+     pub fn is_locked(&self) -> bool {
++        // L5 audit instrumentation: the same as `self.inner.try_lock().is_err()`, with a hook that runs while
++        // this has the mutex locked for a moment.
++        #[cfg(test)]
++        let is_locked = match self.inner.try_lock() {
++            Ok(guard) => {
++                run_audit_hook_while_is_locked_holds_the_mutex();
++                std::mem::drop(guard);
++                false
++            }
++            Err(_) => true,
++        };
++        #[cfg(not(test))]
+         let is_locked = self.inner.try_lock().is_err();
+         #[cfg(test)]
+         if !is_locked {
+@@ -101,6 +113,23 @@ impl<T> PrimaryArc<Mutex<T>> {
+ thread_local! {
+     static NUM_REPLICAS_MADE_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+     static HOOK_AFTER_IS_LOCKED_FOUND_A_MUTEX_UNLOCKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
++    static AUDIT_HOOK_WHILE_IS_LOCKED_HOLDS_THE_MUTEX: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
++}
++
++/// L5 audit instrumentation: the next time [PrimaryArc::is_locked] finds a mutex unlocked on the current thread, it
++/// calls `hook` while it still has the mutex locked, right before it unlocks it again.
++#[cfg(test)]
++pub fn set_audit_hook_while_is_locked_holds_the_mutex(hook: impl FnOnce() + 'static) {
++    AUDIT_HOOK_WHILE_IS_LOCKED_HOLDS_THE_MUTEX
++        .with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
++}
++
++#[cfg(test)]
++fn run_audit_hook_while_is_locked_holds_the_mutex() {
++    let hook = AUDIT_HOOK_WHILE_IS_LOCKED_HOLDS_THE_MUTEX.with(|cell| cell.borrow_mut().take());
++    if let Some(hook) = hook {
++        hook();
++    }
+ }
+ 
+ /// The next time [PrimaryArc::is_locked] finds a mutex unlocked on the current thread, it calls `hook` right before it
+diff --git a/tests/audit_l5_tokio_facts.rs b/tests/audit_l5_tokio_facts.rs
+new file mode 100644
+index 0000000..2cbeabc
+--- /dev/null
++++ b/tests/audit_l5_tokio_facts.rs
+@@ -0,0 +1,782 @@
++// L5 audit: tests that pin down the behaviour of tokio::sync::Mutex, tokio's task wakers and
++// futures::stream::FuturesUnordered that the lockable crate relies on or defends against.
++// Lines starting with "FACT" are printed for the report (run with --nocapture).
++
++use futures::stream::{FuturesUnordered, StreamExt};
++use std::future::Future;
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::pin::Pin;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex as StdMutex, Weak};
++use std::task::{Context, Poll, Wake, Waker};
++use std::time::Duration;
++use tokio::sync::{Mutex, OwnedMutexGuard};
++
++type LockFuture = Pin<Box<dyn Future<Output = OwnedMutexGuard<u32>> + Send>>;
++
++fn lock_future(mutex: &Arc<Mutex<u32>>) -> LockFuture {
++    Box::pin(Arc::clone(mutex).lock_owned())
++}
++
++/// A waker that runs a closure when it gets woken
++struct FnWaker<F>(F);
++
++impl<F: Fn() + Send + Sync + 'static> Wake for FnWaker<F> {
++    fn wake(self: Arc<Self>) {
++        (self.0)()
++    }
++}
++
++fn fn_waker(f: impl Fn() + Send + Sync + 'static) -> Waker {
++    Waker::from(Arc::new(FnWaker(f)))
++}
++
++fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
++    let count = Arc::new(AtomicUsize::new(0));
++    let waker = fn_waker({
++        let count = Arc::clone(&count);
++        move || {
++            count.fetch_add(1, Ordering::SeqCst);
++        }
++    });
++    (waker, count)
++}
++
++fn poll_once<T>(future: &mut Pin<Box<dyn Future<Output = T> + Send>>, waker: &Waker) -> Poll<T> {
++    future.as_mut().poll(&mut Context::from_waker(waker))
++}
++
++fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
++    if let Some(message) = payload.downcast_ref::<&str>() {
++        String::from(*message)
++    } else if let Some(message) = payload.downcast_ref::<String>() {
++        message.clone()
++    } else {
++        String::from("(a panic without a message)")
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (1) + (2): unlocking with queued waiters, try_lock while the lock is assigned to a waiter
++// ---------------------------------------------------------------------------------------------
++
++#[test]
++fn fact1_unlock_hands_the_lock_to_the_first_waiter_and_calls_its_waker_inline() {
++    let mutex = Arc::new(Mutex::new(0u32));
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++    let log = Arc::new(StdMutex::new(Vec::<String>::new()));
++    let unlocking_thread = std::thread::current().id();
++
++    // The first waiter has a waker that looks around when it gets called
++    let waker_1 = fn_waker({
++        let mutex = Arc::downgrade(&mutex);
++        let log = Arc::clone(&log);
++        move || {
++            let mutex = mutex.upgrade().unwrap();
++            let mut log = log.lock().unwrap();
++            log.push(format!(
++                "waker 1 runs on the unlocking thread: {}",
++                std::thread::current().id() == unlocking_thread
++            ));
++            // The lock was handed over already, nobody else can take it
++            log.push(format!(
++                "try_lock inside waker 1 fails: {}",
++                mutex.try_lock().is_err()
++            ));
++            // tokio's internal lock on the wait list isn't held anymore. Getting in line takes that lock,
++            // and so does getting out of line, so this would deadlock otherwise.
++            let mut another = lock_future(&mutex);
++            let poll = poll_once(&mut another, &futures::task::noop_waker());
++            log.push(format!(
++                "a new lock future polled inside waker 1 is pending: {}",
++                poll.is_pending()
++            ));
++            std::mem::drop(another);
++            log.push(String::from("dropped that lock future inside waker 1"));
++        }
++    });
++    let mut waiter_1 = lock_future(&mutex);
++    assert!(poll_once(&mut waiter_1, &waker_1).is_pending());
++
++    // A second waiter behind it
++    let (waker_2, woken_2) = counting_waker();
++    let mut waiter_2 = lock_future(&mutex);
++    assert!(poll_once(&mut waiter_2, &waker_2).is_pending());
++
++    assert!(log.lock().unwrap().is_empty());
++    std::mem::drop(holder);
++    // The waker ran inside drop(holder)
++    assert_eq!(
++        vec![
++            "waker 1 runs on the unlocking thread: true",
++            "try_lock inside waker 1 fails: true",
++            "a new lock future polled inside waker 1 is pending: true",
++            "dropped that lock future inside waker 1",
++        ],
++        *log.lock().unwrap()
++    );
++    // Only the first waiter was woken
++    assert_eq!(0, woken_2.load(Ordering::SeqCst));
++
++    // (2) The lock is assigned to waiter 1, which hasn't been polled since. try_lock fails ...
++    assert!(mutex.try_lock().is_err());
++    assert!(Arc::clone(&mutex).try_lock_owned().is_err());
++    // ... and the second waiter can't get it either (FIFO)
++    assert!(poll_once(&mut waiter_2, &waker_2).is_pending());
++
++    // Waiter 1 gets it when it is polled
++    let guard = match poll_once(&mut waiter_1, &waker_1) {
++        Poll::Ready(guard) => guard,
++        Poll::Pending => panic!("Waiter 1 was handed the lock"),
++    };
++    assert_eq!(0, woken_2.load(Ordering::SeqCst));
++    std::mem::drop(guard);
++    assert_eq!(1, woken_2.load(Ordering::SeqCst));
++    assert!(poll_once(&mut waiter_2, &waker_2).is_ready());
++    println!("FACT1 ok: direct handoff to the first waiter, waker called inline on the unlocking thread after tokio's internal lock was released");
++    println!("FACT2 ok: try_lock/try_lock_owned fail while the lock is assigned to a waiter that hasn't been polled again");
++}
++
++#[test]
++fn fact2_try_lock_gets_a_free_mutex_every_time() {
++    // try_lock doesn't fail spuriously: one million attempts on a mutex that nobody holds
++    let mutex = Arc::new(Mutex::new(0u32));
++    for _ in 0..1_000_000 {
++        assert!(mutex.try_lock().is_ok());
++        assert!(Arc::clone(&mutex).try_lock_owned().is_ok());
++    }
++    // and it doesn't change the reference count for longer than the call
++    assert_eq!(1, Arc::strong_count(&mutex));
++    let guard = Arc::clone(&mutex).try_lock_owned().unwrap();
++    assert_eq!(2, Arc::strong_count(&mutex));
++    assert!(Arc::clone(&mutex).try_lock_owned().is_err());
++    assert_eq!(2, Arc::strong_count(&mutex));
++    std::mem::drop(guard);
++    assert_eq!(1, Arc::strong_count(&mutex));
++    println!("FACT2 ok: try_lock never failed on a free mutex; an OwnedMutexGuard holds exactly one strong reference");
++}
++
++// ---------------------------------------------------------------------------------------------
++// (3): dropping a pending lock_owned() future
++// ---------------------------------------------------------------------------------------------
++
++#[test]
++fn fact3_dropping_a_lock_future_that_was_never_polled() {
++    let mutex = Arc::new(Mutex::new(0u32));
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++    let waiter = lock_future(&mutex);
++    // tokio's future has the Arc from the start (the crate's ReplicaArc::lock_owned only clones at the first poll)
++    assert_eq!(3, Arc::strong_count(&mutex));
++    std::mem::drop(holder);
++    // It wasn't in line, so the mutex is free
++    assert!(mutex.try_lock().is_ok());
++    std::mem::drop(waiter);
++    assert_eq!(1, Arc::strong_count(&mutex));
++    println!("FACT3 ok: a lock future that was never polled isn't in line");
++}
++
++#[test]
++fn fact3_dropping_a_queued_lock_future() {
++    let mutex = Arc::new(Mutex::new(0u32));
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++    let (waker, woken) = counting_waker();
++    let mut waiter = lock_future(&mutex);
++    assert!(poll_once(&mut waiter, &waker).is_pending());
++    assert_eq!(3, Arc::strong_count(&mutex));
++
++    std::mem::drop(waiter);
++    assert_eq!(2, Arc::strong_count(&mutex));
++    assert_eq!(0, woken.load(Ordering::SeqCst));
++    std::mem::drop(holder);
++    // Nobody was woken, and the mutex is free
++    assert_eq!(0, woken.load(Ordering::SeqCst));
++    assert!(mutex.try_lock().is_ok());
++    println!("FACT3 ok: dropping a queued lock future takes it out of line right away");
++}
++
++#[test]
++fn fact3_dropping_a_lock_future_that_was_handed_the_lock() {
++    let mutex = Arc::new(Mutex::new(0u32));
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++
++    let (waker_1, woken_1) = counting_waker();
++    let mut waiter_1 = lock_future(&mutex);
++    assert!(poll_once(&mut waiter_1, &waker_1).is_pending());
++
++    // The second waiter's waker looks at the reference count when it gets called
++    let strong_count_seen_by_waker_2 = Arc::new(AtomicUsize::new(0));
++    let waker_2 = fn_waker({
++        let mutex: Weak<Mutex<u32>> = Arc::downgrade(&mutex);
++        let seen = Arc::clone(&strong_count_seen_by_waker_2);
++        move || {
++            seen.store(mutex.strong_count(), Ordering::SeqCst);
++        }
++    });
++    let mut waiter_2 = lock_future(&mutex);
++    assert!(poll_once(&mut waiter_2, &waker_2).is_pending());
++
++    std::mem::drop(holder);
++    assert_eq!(1, woken_1.load(Ordering::SeqCst));
++    // mutex + waiter_1 + waiter_2
++    assert_eq!(3, Arc::strong_count(&mutex));
++
++    // Waiter 1 was handed the lock and gets dropped without having been polled again.
++    // It passes the lock on to waiter 2 and calls its waker, inside this drop ...
++    std::mem::drop(waiter_1);
++    let seen = strong_count_seen_by_waker_2.load(Ordering::SeqCst);
++    // ... and at that point it still has its Arc: the lock is given up before the reference
++    assert_eq!(3, seen);
++    assert_eq!(2, Arc::strong_count(&mutex));
++    assert!(mutex.try_lock().is_err());
++    assert!(poll_once(&mut waiter_2, &waker_2).is_ready());
++    println!("FACT3 ok: a dropped lock future that was handed the lock passes it to the next waiter and calls that waker inline, before it drops its Arc (strong count seen by that waker: {seen}, afterwards 2)");
++}
++
++// ---------------------------------------------------------------------------------------------
++// (4): cooperative budget
++// ---------------------------------------------------------------------------------------------
++
++async fn use_up_the_budget_of_this_task() {
++    for _ in 0..100_000 {
++        if !tokio::task::coop::has_budget_remaining() {
++            break;
++        }
++        tokio::task::coop::consume_budget().await;
++    }
++    assert!(!tokio::task::coop::has_budget_remaining());
++}
++
++#[tokio::test]
++async fn fact4_lock_future_polled_when_the_task_has_no_budget_left() {
++    // (a) a free mutex
++    let mutex = Arc::new(Mutex::new(0u32));
++    tokio::task::yield_now().await;
++    use_up_the_budget_of_this_task().await;
++    let mut waiter = lock_future(&mutex);
++    let first_poll = futures::poll!(waiter.as_mut());
++    let first_poll_is_pending = first_poll.is_pending();
++    std::mem::drop(first_poll);
++    let locked_while_pending = mutex.try_lock().is_err();
++    println!(
++        "FACT4a: free mutex, task without budget: first poll of lock_owned() is pending: {first_poll_is_pending}; mutex is locked while that future is pending: {locked_while_pending}"
++    );
++    assert!(first_poll_is_pending);
++    // Dropping the pending future gives the lock back in any case
++    std::mem::drop(waiter);
++    assert!(mutex.try_lock().is_ok());
++    assert_eq!(1, Arc::strong_count(&mutex));
++
++    // (b) a waiter that was handed the lock and gets polled when the task has no budget left
++    tokio::task::yield_now().await;
++    assert!(tokio::task::coop::has_budget_remaining());
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++    let mut waiter = lock_future(&mutex);
++    assert!(futures::poll!(waiter.as_mut()).is_pending());
++    std::mem::drop(holder);
++    use_up_the_budget_of_this_task().await;
++    let poll = futures::poll!(waiter.as_mut());
++    let is_pending = poll.is_pending();
++    std::mem::drop(poll);
++    let locked = mutex.try_lock().is_err();
++    println!(
++        "FACT4b: waiter that was handed the lock, task without budget: poll is pending: {is_pending}; mutex is locked meanwhile: {locked}"
++    );
++    assert!(is_pending);
++    assert!(locked);
++    // With a new budget it gets the lock
++    tokio::task::yield_now().await;
++    assert!(futures::poll!(waiter.as_mut()).is_ready());
++
++    // (c) try_lock doesn't use the budget and doesn't care about it
++    use_up_the_budget_of_this_task().await;
++    assert!(mutex.try_lock().is_ok());
++    assert!(Arc::clone(&mutex).try_lock_owned().is_ok());
++    println!("FACT4c ok: try_lock works without budget");
++}
++
++#[test]
++fn fact4_no_budget_outside_of_a_tokio_runtime() {
++    // Polled by hand, outside of any runtime: there is no budget, lock_owned() on a free mutex is ready at once,
++    // however often we do it
++    let mutex = Arc::new(Mutex::new(0u32));
++    let waker = futures::task::noop_waker();
++    for _ in 0..1000 {
++        let mut waiter = lock_future(&mutex);
++        assert!(poll_once(&mut waiter, &waker).is_ready());
++    }
++    println!("FACT4d ok: outside of a tokio runtime, 1000 lock_owned() futures on a free mutex were all ready on the first poll");
++}
++
++// ---------------------------------------------------------------------------------------------
++// (5): blocking_lock_owned
++// ---------------------------------------------------------------------------------------------
++
++#[test]
++fn fact5_blocking_lock_owned_panics_inside_a_runtime_before_it_gets_in_line() {
++    let runtime = tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap();
++    let mutex = Arc::new(Mutex::new(0u32));
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++    let result = runtime.block_on(async {
++        catch_unwind(AssertUnwindSafe(|| {
++            let _guard = Arc::clone(&mutex).blocking_lock_owned();
++        }))
++    });
++    let payload = result.expect_err("blocking_lock_owned didn't panic inside block_on");
++    println!(
++        "FACT5a: blocking_lock_owned inside Runtime::block_on panics with: {}",
++        panic_message(&*payload)
++    );
++    // The Arc that was given to it is gone
++    assert_eq!(2, Arc::strong_count(&mutex));
++    std::mem::drop(holder);
++    // It didn't leave a waiter behind: the mutex is free
++    assert!(mutex.try_lock().is_ok());
++
++    // On a free mutex it panics too: the check comes before the first poll
++    let result = runtime.block_on(async {
++        catch_unwind(AssertUnwindSafe(|| {
++            let _guard = Arc::clone(&mutex).blocking_lock_owned();
++        }))
++    });
++    assert!(result.is_err());
++    assert!(mutex.try_lock().is_ok());
++    assert_eq!(1, Arc::strong_count(&mutex));
++    println!("FACT5a ok: it panics before the lock future is polled, also on a free mutex, and leaves nothing behind");
++}
++
++#[test]
++fn fact5_blocking_lock_owned_outside_a_runtime_waits_in_line() {
++    let mutex = Arc::new(Mutex::new(0u32));
++    let holder = Arc::clone(&mutex).try_lock_owned().unwrap();
++    let got_it = Arc::new(AtomicBool::new(false));
++    let release = Arc::new(AtomicBool::new(false));
++    let thread = std::thread::spawn({
++        let mutex = Arc::clone(&mutex);
++        let got_it = Arc::clone(&got_it);
++        let release = Arc::clone(&release);
++        move || {
++            let guard = mutex.blocking_lock_owned();
++            got_it.store(true, Ordering::SeqCst);
++            while !release.load(Ordering::SeqCst) {
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            std::mem::drop(guard);
++        }
++    });
++    // Wait until the thread is in line: mutex + holder + the thread's clone, and it sleeps
++    std::thread::sleep(Duration::from_millis(200));
++    assert!(!got_it.load(Ordering::SeqCst));
++    std::mem::drop(holder);
++    // The lock was handed to the blocked thread inside that drop, try_lock can't get it
++    assert!(mutex.try_lock().is_err());
++    while !got_it.load(Ordering::SeqCst) {
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    release.store(true, Ordering::SeqCst);
++    thread.join().unwrap();
++    assert!(mutex.try_lock().is_ok());
++    println!("FACT5b ok: outside a runtime, blocking_lock_owned waits in line like a task and is handed the lock");
++}
++
++// ---------------------------------------------------------------------------------------------
++// (6): try_lock through a shared reference, then dropping the guard
++// ---------------------------------------------------------------------------------------------
++
++#[test]
++fn fact6_try_lock_and_unlock_hands_the_lock_to_a_waiter_that_got_in_line_in_between() {
++    let mutex = Arc::new(Mutex::new(0u32));
++    // What PrimaryArc::is_locked does: lock through a plain reference ...
++    let momentary = mutex.try_lock().unwrap();
++    // ... somebody who has an Arc gets in line in that moment ...
++    let (waker, woken) = counting_waker();
++    let mut waiter = lock_future(&mutex);
++    assert!(poll_once(&mut waiter, &waker).is_pending());
++    // ... and unlock
++    std::mem::drop(momentary);
++    assert_eq!(1, woken.load(Ordering::SeqCst));
++    assert!(mutex.try_lock().is_err());
++    assert!(poll_once(&mut waiter, &waker).is_ready());
++    println!("FACT6 ok: the unlock of a momentary try_lock hands the lock to a waiter that got in line in between and calls its waker inline");
++}
++
++// ---------------------------------------------------------------------------------------------
++// (7): FuturesUnordered
++// ---------------------------------------------------------------------------------------------
++
++/// A future that is pending until `ready` is set. It counts its polls and keeps its last waker.
++struct TestFuture {
++    name: &'static str,
++    ready: Arc<AtomicBool>,
++    polls: Arc<AtomicUsize>,
++    waker: Arc<StdMutex<Option<Waker>>>,
++    dropped: Arc<StdMutex<Vec<&'static str>>>,
++    panic_on_drop: bool,
++    wake_myself_while_pending: bool,
++}
++
++impl Future for TestFuture {
++    type Output = &'static str;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        self.polls.fetch_add(1, Ordering::SeqCst);
++        if self.ready.load(Ordering::SeqCst) {
++            Poll::Ready(self.name)
++        } else {
++            *self.waker.lock().unwrap() = Some(cx.waker().clone());
++            if self.wake_myself_while_pending {
++                cx.waker().wake_by_ref();
++            }
++            Poll::Pending
++        }
++    }
++}
++
++impl Drop for TestFuture {
++    fn drop(&mut self) {
++        self.dropped.lock().unwrap().push(self.name);
++        if self.panic_on_drop {
++            panic!("Dropping {} panics on purpose", self.name);
++        }
++    }
++}
++
++struct TestFutureHandle {
++    ready: Arc<AtomicBool>,
++    polls: Arc<AtomicUsize>,
++    waker: Arc<StdMutex<Option<Waker>>>,
++}
++
++fn test_future(
++    name: &'static str,
++    dropped: &Arc<StdMutex<Vec<&'static str>>>,
++) -> (TestFuture, TestFutureHandle) {
++    let handle = TestFutureHandle {
++        ready: Arc::new(AtomicBool::new(false)),
++        polls: Arc::new(AtomicUsize::new(0)),
++        waker: Arc::new(StdMutex::new(None)),
++    };
++    let future = TestFuture {
++        name,
++        ready: Arc::clone(&handle.ready),
++        polls: Arc::clone(&handle.polls),
++        waker: Arc::clone(&handle.waker),
++        dropped: Arc::clone(dropped),
++        panic_on_drop: false,
++        wake_myself_while_pending: false,
++    };
++    (future, handle)
++}
++
++#[test]
++fn fact7_futures_unordered_polling() {
++    let dropped = Arc::new(StdMutex::new(Vec::new()));
++    let (parent_waker, parent_woken) = counting_waker();
++    let mut context = Context::from_waker(&parent_waker);
++    let mut futures = FuturesUnordered::new();
++
++    // Empty: Ready(None), also several times, and it can still be used afterwards
++    assert!(matches!(futures.poll_next_unpin(&mut context), Poll::Ready(None)));
++    assert!(matches!(futures.poll_next_unpin(&mut context), Poll::Ready(None)));
++    assert_eq!(0, parent_woken.load(Ordering::SeqCst));
++
++    // push doesn't poll
++    let (future_a, a) = test_future("a", &dropped);
++    futures.push(future_a);
++    assert_eq!(0, a.polls.load(Ordering::SeqCst));
++    assert_eq!(0, parent_woken.load(Ordering::SeqCst));
++
++    // The first poll_next polls the new future. It is the only one, so all futures were polled in this call,
++    // and FuturesUnordered wakes the parent itself before it returns Pending.
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++    assert_eq!(1, a.polls.load(Ordering::SeqCst));
++    let parent_woken_after_first_poll = parent_woken.load(Ordering::SeqCst);
++    println!("FACT7a: wakes of the parent after poll_next polled its only future, which is pending: {parent_woken_after_first_poll}");
++
++    // Without a wake of the future, poll_next doesn't poll it again and doesn't wake the parent
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++    assert_eq!(1, a.polls.load(Ordering::SeqCst));
++    assert_eq!(parent_woken_after_first_poll, parent_woken.load(Ordering::SeqCst));
++
++    // A second future gets polled by the next poll_next, the first one doesn't
++    let (future_b, b) = test_future("b", &dropped);
++    futures.push(future_b);
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++    assert_eq!(1, a.polls.load(Ordering::SeqCst));
++    assert_eq!(1, b.polls.load(Ordering::SeqCst));
++    // One of two futures was polled, so no self-wake this time
++    assert_eq!(parent_woken_after_first_poll, parent_woken.load(Ordering::SeqCst));
++
++    // The waker of an inner future only puts it into the queue and wakes the parent. It doesn't poll or drop anything.
++    a.ready.store(true, Ordering::SeqCst);
++    let waker_of_a = a.waker.lock().unwrap().take().unwrap();
++    waker_of_a.wake();
++    assert_eq!(1, a.polls.load(Ordering::SeqCst));
++    assert_eq!(parent_woken_after_first_poll + 1, parent_woken.load(Ordering::SeqCst));
++    assert!(dropped.lock().unwrap().is_empty());
++
++    // A third future is pushed while "a" is ready and in the queue in front of it:
++    // poll_next returns "a" and doesn't poll the new future in that call
++    let (future_c, c) = test_future("c", &dropped);
++    futures.push(future_c);
++    assert!(matches!(futures.poll_next_unpin(&mut context), Poll::Ready(Some("a"))));
++    assert_eq!(0, c.polls.load(Ordering::SeqCst));
++    println!("FACT7b: a future pushed while an earlier one is ready isn't polled by the poll_next that returns the earlier one (polls of the new future: {})", c.polls.load(Ordering::SeqCst));
++    // The finished future was dropped inside poll_next
++    assert_eq!(vec!["a"], *dropped.lock().unwrap());
++    // The next call polls it
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++    assert_eq!(1, c.polls.load(Ordering::SeqCst));
++
++    // Dropping the FuturesUnordered drops the remaining futures, the one that was pushed last first
++    std::mem::drop(futures);
++    assert_eq!(vec!["a", "c", "b"], *dropped.lock().unwrap());
++    // A waker that outlives it does nothing
++    let waker_of_b = b.waker.lock().unwrap().take().unwrap();
++    let before = parent_woken.load(Ordering::SeqCst);
++    waker_of_b.wake();
++    assert_eq!(before, parent_woken.load(Ordering::SeqCst));
++    println!("FACT7 ok: empty -> Ready(None); push doesn't poll; inner wakers only enqueue and wake the parent; futures are dropped in poll_next when they finish and in drop, last pushed first");
++}
++
++#[test]
++fn fact7_futures_unordered_yields_after_two_futures_woke_themselves() {
++    let dropped = Arc::new(StdMutex::new(Vec::new()));
++    let (parent_waker, parent_woken) = counting_waker();
++    let mut context = Context::from_waker(&parent_waker);
++    let mut futures = FuturesUnordered::new();
++    let mut handles = vec![];
++    for name in ["a", "b", "c", "d"] {
++        let (mut future, handle) = test_future(name, &dropped);
++        // Like a tokio lock future that has no budget left outside of a scheduler context: it wakes itself and returns Pending
++        future.wake_myself_while_pending = true;
++        futures.push(future);
++        handles.push(handle);
++    }
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++    let polls: Vec<usize> = handles
++        .iter()
++        .map(|handle| handle.polls.load(Ordering::SeqCst))
++        .collect();
++    println!(
++        "FACT7c: four futures that wake themselves and return Pending: polls in the first poll_next: {polls:?}, wakes of the parent: {}",
++        parent_woken.load(Ordering::SeqCst)
++    );
++    // It stops after two of them and leaves the others unpolled for this call
++    assert_eq!(vec![1, 1, 0, 0], polls);
++}
++
++#[test]
++fn fact7_futures_unordered_leaks_the_other_futures_if_dropping_one_panics() {
++    let dropped = Arc::new(StdMutex::new(Vec::new()));
++    let waker = futures::task::noop_waker();
++    let mut context = Context::from_waker(&waker);
++    let mut futures = FuturesUnordered::new();
++    let (future_a, _a) = test_future("a", &dropped);
++    let (future_b, _b) = test_future("b", &dropped);
++    let (mut future_c, _c) = test_future("c", &dropped);
++    future_c.panic_on_drop = true;
++    futures.push(future_a);
++    futures.push(future_b);
++    futures.push(future_c);
++    assert!(futures.poll_next_unpin(&mut context).is_pending());
++
++    let result = catch_unwind(AssertUnwindSafe(|| std::mem::drop(futures)));
++    let payload = result.expect_err("Dropping the FuturesUnordered didn't panic");
++    println!(
++        "FACT7d: dropping a FuturesUnordered with futures [a, b, c] where dropping c panics: panic: {:?}; futures that were dropped: {:?}",
++        panic_message(&*payload),
++        dropped.lock().unwrap()
++    );
++    // "a" and "b" were never dropped
++    assert_eq!(vec!["c"], *dropped.lock().unwrap());
++}
++
++// ---------------------------------------------------------------------------------------------
++// (8): tokio's task wakers
++// ---------------------------------------------------------------------------------------------
++
++/// A future that hands its waker out and is pending until `ready` is set. It records the threads that poll it.
++struct Parked {
++    ready: Arc<AtomicBool>,
++    waker: Arc<StdMutex<Option<Waker>>>,
++    polled_on: Arc<StdMutex<Vec<std::thread::ThreadId>>>,
++}
++
++impl Future for Parked {
++    type Output = ();
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
++        self.polled_on
++            .lock()
++            .unwrap()
++            .push(std::thread::current().id());
++        if self.ready.load(Ordering::SeqCst) {
++            Poll::Ready(())
++        } else {
++            *self.waker.lock().unwrap() = Some(cx.waker().clone());
++            Poll::Pending
++        }
++    }
++}
++
++/// Wakes a tokio task from a thread that holds a std mutex which the task locks as soon as it runs again.
++/// If the waker polled the task inline, that would deadlock (or, with this std mutex, panic or hang).
++fn wake_a_tokio_task_while_holding_a_mutex_that_it_needs(runtime: &tokio::runtime::Runtime, name: &str) {
++    let ready = Arc::new(AtomicBool::new(false));
++    let waker = Arc::new(StdMutex::new(None));
++    let polled_on = Arc::new(StdMutex::new(Vec::new()));
++    let needed_by_the_task = Arc::new(StdMutex::new(0u32));
++
++    let task = runtime.spawn({
++        let parked = Parked {
++            ready: Arc::clone(&ready),
++            waker: Arc::clone(&waker),
++            polled_on: Arc::clone(&polled_on),
++        };
++        let needed_by_the_task = Arc::clone(&needed_by_the_task);
++        async move {
++            parked.await;
++            *needed_by_the_task.lock().unwrap() += 1;
++        }
++    });
++    // Wait until the task has parked
++    let task_waker = loop {
++        if let Some(waker) = waker.lock().unwrap().take() {
++            break waker;
++        }
++        std::thread::sleep(Duration::from_millis(1));
++    };
++    let polls_before = polled_on.lock().unwrap().len();
++
++    let this_thread = std::thread::current().id();
++    {
++        let _held = needed_by_the_task.lock().unwrap();
++        ready.store(true, Ordering::SeqCst);
++        // by reference, by value, and dropping a clone
++        let clone = task_waker.clone();
++        task_waker.wake_by_ref();
++        task_waker.wake();
++        std::mem::drop(clone);
++        // Give the runtime time to run the task. It can't get past the mutex that we hold.
++        std::thread::sleep(Duration::from_millis(50));
++        assert_eq!(0, *_held);
++    }
++    runtime.block_on(task).unwrap();
++    let polled_on = polled_on.lock().unwrap();
++    let polled_on_waking_thread = polled_on[polls_before..]
++        .iter()
++        .filter(|thread| **thread == this_thread)
++        .count();
++    println!(
++        "FACT8 ({name}): polls of the task after the wake: {}, of which on the waking thread: {polled_on_waking_thread}",
++        polled_on.len() - polls_before
++    );
++    assert_eq!(1, *needed_by_the_task.lock().unwrap());
++    assert_eq!(0, polled_on_waking_thread);
++}
++
++#[test]
++fn fact8_tokio_task_wakers_dont_poll_inline() {
++    let multi_thread = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(2)
++        .build()
++        .unwrap();
++    wake_a_tokio_task_while_holding_a_mutex_that_it_needs(&multi_thread, "multi_thread runtime, woken from outside");
++
++    // A current_thread runtime only runs tasks inside block_on, so drive it from another thread
++    let current_thread = Arc::new(
++        tokio::runtime::Builder::new_current_thread()
++            .enable_time()
++            .build()
++            .unwrap(),
++    );
++    let stop = Arc::new(tokio::sync::Notify::new());
++    let driver = std::thread::spawn({
++        let runtime = Arc::clone(&current_thread);
++        let stop = Arc::clone(&stop);
++        move || runtime.block_on(async move { stop.notified().await })
++    });
++    {
++        let ready = Arc::new(AtomicBool::new(false));
++        let waker = Arc::new(StdMutex::new(None));
++        let polled_on = Arc::new(StdMutex::new(Vec::new()));
++        let needed_by_the_task = Arc::new(StdMutex::new(0u32));
++        let task = current_thread.spawn({
++            let parked = Parked {
++                ready: Arc::clone(&ready),
++                waker: Arc::clone(&waker),
++                polled_on: Arc::clone(&polled_on),
++            };
++            let needed_by_the_task = Arc::clone(&needed_by_the_task);
++            async move {
++                parked.await;
++                *needed_by_the_task.lock().unwrap() += 1;
++            }
++        });
++        let task_waker = loop {
++            if let Some(waker) = waker.lock().unwrap().take() {
++                break waker;
++            }
++            std::thread::sleep(Duration::from_millis(1));
++        };
++        let this_thread = std::thread::current().id();
++        {
++            let held = needed_by_the_task.lock().unwrap();
++            ready.store(true, Ordering::SeqCst);
++            task_waker.wake_by_ref();
++            task_waker.wake();
++            std::thread::sleep(Duration::from_millis(50));
++            assert_eq!(0, *held);
++        }
++        while !task.is_finished() {
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        let polled_on = polled_on.lock().unwrap();
++        assert!(polled_on.iter().all(|thread| *thread != this_thread));
++        assert_eq!(1, *needed_by_the_task.lock().unwrap());
++        println!("FACT8 (current_thread runtime, woken from outside): polls of the task: {}, of which on the waking thread: 0", polled_on.len());
++    }
++    stop.notify_one();
++    driver.join().unwrap();
++
++    // Woken from inside the runtime, by another task on the same thread, while that task holds the mutex
++    let current_thread = tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap();
++    current_thread.block_on(async {
++        let ready = Arc::new(AtomicBool::new(false));
++        let waker = Arc::new(StdMutex::new(None));
++        let polled_on = Arc::new(StdMutex::new(Vec::new()));
++        let needed_by_the_task = Arc::new(StdMutex::new(0u32));
++        let task = tokio::spawn({
++            let parked = Parked {
++                ready: Arc::clone(&ready),
++                waker: Arc::clone(&waker),
++                polled_on: Arc::clone(&polled_on),
++            };
++            let needed_by_the_task = Arc::clone(&needed_by_the_task);
++            async move {
++                parked.await;
++                *needed_by_the_task.lock().unwrap() += 1;
++            }
++        });
++        tokio::task::yield_now().await;
++        let task_waker = waker.lock().unwrap().take().expect("The task has parked");
++        {
++            let held = needed_by_the_task.lock().unwrap();
++            ready.store(true, Ordering::SeqCst);
++            let polls_before = polled_on.lock().unwrap().len();
++            task_waker.wake_by_ref();
++            task_waker.wake();
++            // Same thread: if the wakers had polled the task inline, it would have been polled by now
++            // (and it would have deadlocked on the mutex)
++            assert_eq!(polls_before, polled_on.lock().unwrap().len());
++            assert_eq!(0, *held);
++        }
++        task.await.unwrap();
++        assert_eq!(1, *needed_by_the_task.lock().unwrap());
++        println!("FACT8 (current_thread runtime, woken from a task on the same thread): the task wasn't polled inside wake()");
++    });
++}

@@ -1,0 +1,1035 @@
+diff --git a/examples/l7_fi.rs b/examples/l7_fi.rs
+new file mode 100644
+index 0000000..6ab4e09
+--- /dev/null
++++ b/examples/l7_fi.rs
+@@ -0,0 +1,590 @@
++//! L7 audit: fault-injection child program.
++//! Usage: l7_fi <hash|lru> <s0|s1|s2> <op> <fault> <n> [nested]
++//! Runs one operation with the n-th call of the chosen user function panicking, then checks the map.
++//! Prints lines: "op=...", "post=...", "end". Exit code 3 = hang detected by the internal timeout.
++//! With "nested", the operation runs inside a Drop impl while another panic unwinds (and catches its own panic).
++#![allow(clippy::all)]
++#![allow(unused)]
++
++use futures::stream::StreamExt;
++use lockable::{AsyncLimit, InfallibleUnwrap, LockableHashMap, LockableLruCache, SyncLimit};
++use std::future::Future;
++use std::hash::{Hash, Hasher};
++use std::num::NonZeroUsize;
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::pin::Pin;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
++use std::task::{Context, Poll, Waker};
++use std::time::Duration;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(u8)]
++enum Fault {
++    None = 0,
++    Hash,
++    Eq,
++    Clone,
++    KDrop,
++    VDrop,
++    EvictSync,
++    EvictAsync,
++    EvictMid,
++    Waker,
++    WakerClone,
++    Closure,
++}
++
++static FAULT: AtomicU8 = AtomicU8::new(0);
++static N: AtomicUsize = AtomicUsize::new(0);
++static COUNT: AtomicUsize = AtomicUsize::new(0);
++static FIRED: AtomicBool = AtomicBool::new(false);
++static ARMED_FAULT: AtomicU8 = AtomicU8::new(0);
++static NESTED: AtomicBool = AtomicBool::new(false);
++
++fn hit(f: Fault) {
++    if FAULT.load(SeqCst) == f as u8 {
++        let c = COUNT.fetch_add(1, SeqCst) + 1;
++        if c == N.load(SeqCst) {
++            FIRED.store(true, SeqCst);
++            panic!("INJECTED {:?} #{}", f, c);
++        }
++    }
++}
++fn arm() {
++    COUNT.store(0, SeqCst);
++    FAULT.store(ARMED_FAULT.load(SeqCst), SeqCst);
++}
++fn disarm() {
++    FAULT.store(0, SeqCst);
++}
++
++struct Key(i64);
++impl Hash for Key {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        hit(Fault::Hash);
++        self.0.hash(state);
++    }
++}
++impl PartialEq for Key {
++    fn eq(&self, other: &Self) -> bool {
++        hit(Fault::Eq);
++        self.0 == other.0
++    }
++}
++impl Eq for Key {}
++impl Clone for Key {
++    fn clone(&self) -> Self {
++        hit(Fault::Clone);
++        Key(self.0)
++    }
++}
++impl Drop for Key {
++    fn drop(&mut self) {
++        hit(Fault::KDrop);
++    }
++}
++
++struct Val(String);
++impl Drop for Val {
++    fn drop(&mut self) {
++        hit(Fault::VDrop);
++    }
++}
++
++/// A waker that can panic when it is called, and when it is cloned
++mod pw {
++    use super::*;
++    use std::task::{RawWaker, RawWakerVTable};
++    fn clone(_: *const ()) -> RawWaker {
++        hit(Fault::WakerClone);
++        RawWaker::new(std::ptr::null(), &VTABLE)
++    }
++    fn wake(_: *const ()) {
++        hit(Fault::Waker);
++    }
++    fn drop(_: *const ()) {}
++    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, drop);
++    pub fn waker() -> Waker {
++        // SAFETY: the vtable functions don't use the data pointer
++        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
++    }
++}
++
++fn msg(p: &(dyn std::any::Any + Send)) -> String {
++    let s = if let Some(m) = p.downcast_ref::<&str>() {
++        m.to_string()
++    } else if let Some(m) = p.downcast_ref::<String>() {
++        m.clone()
++    } else {
++        "<non-string>".to_string()
++    };
++    s.replace('\n', " ").chars().take(110).collect()
++}
++
++fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>, w: &Waker) -> Poll<F::Output> {
++    let mut cx = Context::from_waker(w);
++    f.poll(&mut cx)
++}
++
++struct OnDrop<F: FnMut()>(F);
++impl<F: FnMut()> Drop for OnDrop<F> {
++    fn drop(&mut self) {
++        (self.0)()
++    }
++}
++
++/// Runs `f` and catches its panic. With NESTED, `f` runs in a Drop impl while another panic unwinds.
++fn run_op(f: impl FnOnce()) -> std::thread::Result<()> {
++    if NESTED.load(SeqCst) {
++        let mut f = Some(f);
++        let mut inner: Option<std::thread::Result<()>> = None;
++        let outer = catch_unwind(AssertUnwindSafe(|| {
++            let _d = OnDrop(|| {
++                assert!(std::thread::panicking());
++                let f = f.take().unwrap();
++                inner = Some(catch_unwind(AssertUnwindSafe(f)));
++            });
++            std::panic::resume_unwind(Box::new("OUTER"));
++        }));
++        assert!(outer.is_err());
++        inner.unwrap()
++    } else {
++        catch_unwind(AssertUnwindSafe(f))
++    }
++}
++
++macro_rules! scenario {
++    ($fn_name:ident, $fn_owned:ident, $Map:ty, $is_lru:expr) => {
++        pub fn $fn_owned(op: &str) {
++            let map = <$Map>::new();
++            for k in 1..=3 {
++                map.blocking_lock(Key(k), SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .insert(Val(format!("v{k}")));
++            }
++            let mut map = Some(map);
++            arm();
++            let r = run_op(|| match op {
++                "into" => {
++                    let m = map.take().unwrap();
++                    let v: Vec<(Key, Val)> = m.into_entries_unordered().collect();
++                    std::mem::drop(v);
++                }
++                "intopartial" => {
++                    let m = map.take().unwrap();
++                    let mut it = m.into_entries_unordered();
++                    let first = it.next();
++                    std::mem::drop(first);
++                    std::mem::drop(it);
++                }
++                "dropmap" => {
++                    std::mem::drop(map.take());
++                }
++                _ => panic!("unknown op"),
++            });
++            disarm();
++            report_op(r);
++            println!("post=OWNED_OP_NO_POSTCHECK");
++            println!("end");
++        }
++
++        pub fn $fn_name(state: &str, op: &str) {
++            let map = <$Map>::new();
++            for k in 1..=3 {
++                map.blocking_lock(Key(k), SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .insert(Val(format!("v{k}")));
++            }
++            let pw = pw::waker();
++            let noop = Waker::noop().clone();
++            let mut g2 = None;
++            let mut g5 = None;
++            let mut w: Option<Pin<Box<dyn Future<Output = _> + '_>>> = None;
++            let mut w5: Option<Pin<Box<dyn Future<Output = _> + '_>>> = None;
++            if state == "s1" || state == "s2" {
++                g2 = Some(map.blocking_lock(Key(2), SyncLimit::no_limit()).infallible_unwrap());
++                g5 = Some(map.blocking_lock(Key(5), SyncLimit::no_limit()).infallible_unwrap());
++                let mut f: Pin<Box<dyn Future<Output = _> + '_>> =
++                    Box::pin(map.async_lock(Key(2), AsyncLimit::no_limit()));
++                assert!(poll_once(f.as_mut(), &pw).is_pending());
++                w = Some(f);
++            }
++            if state == "s2" {
++                let mut f: Pin<Box<dyn Future<Output = _> + '_>> =
++                    Box::pin(map.async_lock(Key(5), AsyncLimit::no_limit()));
++                assert!(poll_once(f.as_mut(), &pw).is_pending());
++                w5 = Some(f);
++                // The two waiting requests now own the locks, without having been polled again
++                g2 = None;
++                g5 = None;
++            }
++            macro_rules! sl {
++                () => {
++                    SyncLimit::SoftLimit {
++                        max_entries: NonZeroUsize::new(2).unwrap(),
++                        on_evict: |guards| -> Result<(), !> {
++                            hit(Fault::EvictSync);
++                            for mut g in guards {
++                                let v = g.remove();
++                                std::mem::drop(v);
++                                hit(Fault::EvictMid);
++                            }
++                            Ok(())
++                        },
++                    }
++                };
++            }
++            macro_rules! al {
++                () => {
++                    AsyncLimit::SoftLimit {
++                        max_entries: NonZeroUsize::new(2).unwrap(),
++                        on_evict: |guards: Vec<_>| async move {
++                            hit(Fault::EvictAsync);
++                            for mut g in guards {
++                                let v = g.remove();
++                                std::mem::drop(v);
++                                hit(Fault::EvictMid);
++                            }
++                            Ok::<(), !>(())
++                        },
++                    }
++                };
++            }
++            // one poll with the waker that can panic
++            macro_rules! bo {
++                ($fut:expr) => {{
++                    let mut f = Box::pin($fut);
++                    match poll_once(f.as_mut(), &pw) {
++                        Poll::Ready(v) => Some(v),
++                        Poll::Pending => None,
++                    }
++                }};
++            }
++            arm();
++            let r = run_op(|| match op {
++                "bl1" => std::mem::drop(map.blocking_lock(Key(1), SyncLimit::no_limit())),
++                "bl4" => std::mem::drop(map.blocking_lock(Key(4), SyncLimit::no_limit())),
++                "bl1L" => std::mem::drop(map.blocking_lock(Key(1), sl!())),
++                "bl4L" => std::mem::drop(map.blocking_lock(Key(4), sl!())),
++                "tl1" => std::mem::drop(map.try_lock(Key(1), SyncLimit::no_limit())),
++                "tl2" => std::mem::drop(map.try_lock(Key(2), SyncLimit::no_limit())),
++                "tl4" => std::mem::drop(map.try_lock(Key(4), SyncLimit::no_limit())),
++                "tl5" => std::mem::drop(map.try_lock(Key(5), SyncLimit::no_limit())),
++                "tl1L" => std::mem::drop(map.try_lock(Key(1), sl!())),
++                "tl2L" => std::mem::drop(map.try_lock(Key(2), sl!())),
++                "tl4L" => std::mem::drop(map.try_lock(Key(4), sl!())),
++                "al1" => std::mem::drop(bo!(map.async_lock(Key(1), AsyncLimit::no_limit()))),
++                "al4" => std::mem::drop(bo!(map.async_lock(Key(4), AsyncLimit::no_limit()))),
++                "al1L" => std::mem::drop(bo!(map.async_lock(Key(1), al!()))),
++                "al4L" => std::mem::drop(bo!(map.async_lock(Key(4), al!()))),
++                "tla1" => std::mem::drop(bo!(map.try_lock_async(Key(1), AsyncLimit::no_limit()))),
++                "tla2" => std::mem::drop(bo!(map.try_lock_async(Key(2), AsyncLimit::no_limit()))),
++                "tla4" => std::mem::drop(bo!(map.try_lock_async(Key(4), AsyncLimit::no_limit()))),
++                "tla1L" => std::mem::drop(bo!(map.try_lock_async(Key(1), al!()))),
++                "tla4L" => std::mem::drop(bo!(map.try_lock_async(Key(4), al!()))),
++                // a lock request that waits (in s1/s2) and gets dropped
++                "al2drop" => std::mem::drop(bo!(map.async_lock(Key(2), AsyncLimit::no_limit()))),
++                "al5drop" => std::mem::drop(bo!(map.async_lock(Key(5), AsyncLimit::no_limit()))),
++                "al2Ldrop" => std::mem::drop(bo!(map.async_lock(Key(2), al!()))),
++                "lae" | "laeD" => {
++                    let s = bo!(map.lock_all_entries()).unwrap();
++                    let mut s = Box::pin(s);
++                    let mut got = Vec::new();
++                    loop {
++                        match s.poll_next_unpin(&mut Context::from_waker(&pw)) {
++                            Poll::Ready(Some(g)) => {
++                                if op == "laeD" {
++                                    std::mem::drop(g)
++                                } else {
++                                    got.push(g)
++                                }
++                            }
++                            Poll::Ready(None) => break,
++                            Poll::Pending => break,
++                        }
++                    }
++                    // In s1/s2 the stream waits for entries when it gets dropped here
++                    std::mem::drop(s);
++                    std::mem::drop(got);
++                }
++                "laeW" => {
++                    // a stream that waits for keys 2 and 5, which then get unlocked while the stream waits
++                    let s = bo!(map.lock_all_entries()).unwrap();
++                    let mut s = Box::pin(s);
++                    let mut got = Vec::new();
++                    while let Poll::Ready(Some(g)) = s.poll_next_unpin(&mut Context::from_waker(&pw)) {
++                        got.push(g);
++                    }
++                    std::mem::drop(g2.take());
++                    std::mem::drop(g5.take());
++                    std::mem::drop(w.take());
++                    std::mem::drop(w5.take());
++                    while let Poll::Ready(Some(g)) = s.poll_next_unpin(&mut Context::from_waker(&pw)) {
++                        got.push(g);
++                    }
++                    std::mem::drop(got);
++                    std::mem::drop(s);
++                }
++                "leu" => {
++                    if $is_lru {
++                        leu_helper!(map);
++                    }
++                }
++                "keys" => std::mem::drop(map.keys_with_entries_or_locked()),
++                "rem1" => {
++                    let mut g = map.blocking_lock(Key(1), SyncLimit::no_limit()).infallible_unwrap();
++                    let v = g.remove();
++                    std::mem::drop(v);
++                    std::mem::drop(g);
++                }
++                "ins4" => {
++                    let mut g = map.blocking_lock(Key(4), SyncLimit::no_limit()).infallible_unwrap();
++                    let v = g.insert(Val("v4".into()));
++                    std::mem::drop(v);
++                    std::mem::drop(g);
++                }
++                "ins1" => {
++                    let mut g = map.blocking_lock(Key(1), SyncLimit::no_limit()).infallible_unwrap();
++                    let v = g.insert(Val("v1b".into()));
++                    std::mem::drop(v);
++                    std::mem::drop(g);
++                }
++                "voiw4" => {
++                    let mut g = map.blocking_lock(Key(4), SyncLimit::no_limit()).infallible_unwrap();
++                    g.value_or_insert_with(|| {
++                        hit(Fault::Closure);
++                        Val("v4".into())
++                    });
++                    std::mem::drop(g);
++                }
++                "vecG" => {
++                    // several guards in a Vec, two of them for keys without value, dropped together
++                    let mut v = Vec::new();
++                    for k in [1, 4, 3, 6] {
++                        if let Some(g) = map.try_lock(Key(k), SyncLimit::no_limit()).infallible_unwrap() {
++                            v.push(g);
++                        }
++                    }
++                    std::mem::drop(v);
++                }
++                "dropG2" => std::mem::drop(g2.take()),
++                "dropG5" => std::mem::drop(g5.take()),
++                "dropW" => std::mem::drop(w.take()),
++                "dropW5" => std::mem::drop(w5.take()),
++                "pollW" => {
++                    if let Some(mut f) = w.take() {
++                        let r = poll_once(f.as_mut(), &pw);
++                        std::mem::drop(r);
++                    }
++                }
++                "pollW5" => {
++                    if let Some(mut f) = w5.take() {
++                        let r = poll_once(f.as_mut(), &pw);
++                        std::mem::drop(r);
++                    }
++                }
++                _ => panic!("unknown op {op}"),
++            });
++            disarm();
++            report_op(r);
++
++            // ---- post check ----
++            let poisoned = catch_unwind(AssertUnwindSafe(|| map.num_entries_or_locked()));
++            if let Err(p) = poisoned {
++                println!("post=POISONED({})", msg(&*p));
++                // dropping held objects on a healthy thread must panic cleanly (not abort / hang)
++                for (name, r) in [
++                    ("W", catch_unwind(AssertUnwindSafe(|| std::mem::drop(w.take())))),
++                    ("W5", catch_unwind(AssertUnwindSafe(|| std::mem::drop(w5.take())))),
++                    ("G2", catch_unwind(AssertUnwindSafe(|| std::mem::drop(g2.take())))),
++                    ("G5", catch_unwind(AssertUnwindSafe(|| std::mem::drop(g5.take())))),
++                ] {
++                    if let Err(p) = r {
++                        let m = msg(&*p);
++                        if !m.contains("poisoned") {
++                            println!("anomaly=drop_{name}_on_poisoned:{m}");
++                        }
++                    }
++                }
++                println!("end");
++                return;
++            }
++            let mut anomalies: Vec<String> = Vec::new();
++            for (name, r) in [
++                ("W", catch_unwind(AssertUnwindSafe(|| std::mem::drop(w.take())))),
++                ("W5", catch_unwind(AssertUnwindSafe(|| std::mem::drop(w5.take())))),
++                ("G2", catch_unwind(AssertUnwindSafe(|| std::mem::drop(g2.take())))),
++                ("G5", catch_unwind(AssertUnwindSafe(|| std::mem::drop(g5.take())))),
++            ] {
++                if let Err(p) = r {
++                    anomalies.push(format!("drop_{name}_panicked:{}", msg(&*p)));
++                }
++            }
++            // Everything is unlocked now, so the map must have exactly the entries that have a value
++            let count_before = catch_unwind(AssertUnwindSafe(|| map.num_entries_or_locked())).ok();
++            let nkeys = catch_unwind(AssertUnwindSafe(|| map.keys_with_entries_or_locked().len())).ok();
++            let mut finals = Vec::new();
++            let mut nvalues = 0;
++            for k in 1..=6 {
++                match catch_unwind(AssertUnwindSafe(|| {
++                    map.try_lock(Key(k), SyncLimit::no_limit())
++                        .infallible_unwrap()
++                        .map(|g| g.value().map(|v| v.0.clone()))
++                })) {
++                    Ok(Some(Some(v))) => {
++                        nvalues += 1;
++                        finals.push(format!("{k}:{v}"));
++                    }
++                    Ok(Some(None)) => {}
++                    Ok(None) => anomalies.push(format!("STUCK_LOCKED_{k}")),
++                    Err(p) => anomalies.push(format!("try_lock_{k}_panicked:{}", msg(&*p))),
++                }
++            }
++            if count_before != Some(nvalues) {
++                anomalies.push(format!(
++                    "COUNT_MISMATCH_BEFORE_PROBE num_entries_or_locked={count_before:?} values={nvalues}"
++                ));
++            }
++            if nkeys != Some(nvalues) {
++                anomalies.push(format!("KEYS_MISMATCH keys={nkeys:?} values={nvalues}"));
++            }
++            match catch_unwind(AssertUnwindSafe(|| map.num_entries_or_locked())) {
++                Ok(n) if n == nvalues => {}
++                Ok(n) => anomalies.push(format!("COUNT_MISMATCH num_entries_or_locked={n} values={nvalues}")),
++                Err(p) => anomalies.push(format!("count_panicked:{}", msg(&*p))),
++            }
++            // lock_all_entries must return every value without waiting
++            match catch_unwind(AssertUnwindSafe(|| {
++                let s = futures::executor::block_on(map.lock_all_entries());
++                let mut s = Box::pin(s);
++                let mut n = 0;
++                loop {
++                    match s.poll_next_unpin(&mut Context::from_waker(&noop)) {
++                        Poll::Ready(Some(_g)) => n += 1,
++                        Poll::Ready(None) => return Ok(n),
++                        Poll::Pending => return Err(n),
++                    }
++                }
++            })) {
++                Ok(Ok(n)) if n == nvalues => {}
++                Ok(Ok(n)) => anomalies.push(format!("LAE_COUNT {n}")),
++                Ok(Err(n)) => anomalies.push(format!("LAE_PENDING after {n}")),
++                Err(p) => anomalies.push(format!("lae_panicked:{}", msg(&*p))),
++            }
++            // an eviction scan through everything must work and empty the map
++            match catch_unwind(AssertUnwindSafe(|| {
++                let g = map
++                    .blocking_lock(
++                        Key(9),
++                        SyncLimit::SoftLimit {
++                            max_entries: NonZeroUsize::new(1).unwrap(),
++                            on_evict: |guards| -> Result<(), !> {
++                                for mut g in guards {
++                                    g.remove();
++                                }
++                                Ok(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap();
++                std::mem::drop(g);
++                map.num_entries_or_locked()
++            })) {
++                Ok(0) => {}
++                Ok(n) => anomalies.push(format!("EVICT_ALL_LEFT {n}")),
++                Err(p) => anomalies.push(format!("evict_all_panicked:{}", msg(&*p))),
++            }
++            println!("final={}", finals.join(","));
++            if anomalies.is_empty() {
++                println!("post=CLEAN");
++            } else {
++                println!("post=ANOMALY {}", anomalies.join(" | "));
++            }
++            println!("end");
++        }
++    };
++}
++
++fn report_op(r: std::thread::Result<()>) {
++    let fired = FIRED.load(SeqCst);
++    let count = COUNT.load(SeqCst);
++    match r {
++        Ok(()) => println!("op=OK fired={fired} calls={count}"),
++        Err(p) => println!("op=PANIC fired={fired} calls={count} msg={}", msg(&*p)),
++    }
++}
++
++mod hash_impl {
++    use super::*;
++    macro_rules! leu_helper {
++        ($map:ident) => {{}};
++    }
++    scenario!(run, run_owned, LockableHashMap<Key, Val>, false);
++}
++mod lru_impl {
++    use super::*;
++    macro_rules! leu_helper {
++        ($map:ident) => {{
++            let v: Vec<_> = $map.lock_entries_unlocked_for_at_least(Duration::ZERO).collect();
++            std::mem::drop(v);
++        }};
++    }
++    scenario!(run, run_owned, LockableLruCache<Key, Val>, true);
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    let (mapty, state, op, fault, n) = (
++        args[1].clone(),
++        args[2].clone(),
++        args[3].clone(),
++        args[4].clone(),
++        args[5].parse::<usize>().unwrap(),
++    );
++    NESTED.store(args.get(6).map(String::as_str) == Some("nested"), SeqCst);
++    let f = match fault.as_str() {
++        "none" => Fault::None,
++        "hash" => Fault::Hash,
++        "eq" => Fault::Eq,
++        "clone" => Fault::Clone,
++        "kdrop" => Fault::KDrop,
++        "vdrop" => Fault::VDrop,
++        "evict" => Fault::EvictSync,
++        "aevict" => Fault::EvictAsync,
++        "evictmid" => Fault::EvictMid,
++        "waker" => Fault::Waker,
++        "wakerclone" => Fault::WakerClone,
++        "closure" => Fault::Closure,
++        _ => panic!("fault"),
++    };
++    ARMED_FAULT.store(f as u8, SeqCst);
++    N.store(n, SeqCst);
++    std::panic::set_hook(Box::new(|info| {
++        let loc = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
++        eprintln!("[panic hook] {} at {}", msg(info.payload()), loc);
++    }));
++    let (tx, rx) = std::sync::mpsc::channel();
++    std::thread::spawn(move || {
++        let owned = matches!(op.as_str(), "into" | "intopartial" | "dropmap");
++        match (mapty.as_str(), owned) {
++            ("hash", false) => hash_impl::run(&state, &op),
++            ("lru", false) => lru_impl::run(&state, &op),
++            ("hash", true) => hash_impl::run_owned(&op),
++            ("lru", true) => lru_impl::run_owned(&op),
++            _ => panic!(),
++        }
++        let _ = tx.send(());
++    });
++    match rx.recv_timeout(Duration::from_secs(4)) {
++        Ok(()) => std::process::exit(0),
++        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
++            println!("HANG");
++            std::process::exit(3)
++        }
++        Err(_) => {
++            println!("WORKER_THREAD_DIED");
++            std::process::exit(4)
++        }
++    }
++}
+diff --git a/tests/l7_audit.rs b/tests/l7_audit.rs
+new file mode 100644
+index 0000000..a32eab5
+--- /dev/null
++++ b/tests/l7_audit.rs
+@@ -0,0 +1,433 @@
++//! L7 audit (panic / unwind / poison). Each test asserts the behaviour one would want, so a failing test
++//! demonstrates a finding. Run one test per process:
++//!   cargo test --all-features --test l7_audit -- --test-threads=1 <name>
++//!   cargo test --test l7_audit -- --test-threads=1 <name>
++
++use futures::stream::StreamExt;
++use lockable::{InfallibleUnwrap, LockableHashMap, LockableLruCache, SyncLimit};
++use std::hash::{Hash, Hasher};
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering::SeqCst};
++use std::task::{Context, Poll, Waker};
++use std::time::Duration;
++
++const HASH: u8 = 1;
++const EQ: u8 = 2;
++const CLONE: u8 = 3;
++const DROP: u8 = 4;
++
++/// Makes the n-th call of one function of [Key] panic, once
++#[derive(Default)]
++struct Inject {
++    fault: AtomicU8,
++    countdown: AtomicIsize,
++}
++
++impl Inject {
++    fn arm(&self, fault: u8, n: isize) {
++        self.countdown.store(n, SeqCst);
++        self.fault.store(fault, SeqCst);
++    }
++    fn disarm(&self) {
++        self.fault.store(0, SeqCst);
++    }
++    fn hit(&self, fault: u8) {
++        if self.fault.load(SeqCst) == fault && self.countdown.fetch_sub(1, SeqCst) == 1 {
++            panic!("INJECTED fault {fault}");
++        }
++    }
++}
++
++struct Key {
++    id: i64,
++    inject: Arc<Inject>,
++}
++
++impl Key {
++    fn new(id: i64, inject: &Arc<Inject>) -> Self {
++        Self {
++            id,
++            inject: Arc::clone(inject),
++        }
++    }
++}
++impl Hash for Key {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        self.inject.hit(HASH);
++        self.id.hash(state);
++    }
++}
++impl PartialEq for Key {
++    fn eq(&self, other: &Self) -> bool {
++        self.inject.hit(EQ);
++        self.id == other.id
++    }
++}
++impl Eq for Key {}
++impl Clone for Key {
++    fn clone(&self) -> Self {
++        self.inject.hit(CLONE);
++        Self {
++            id: self.id,
++            inject: Arc::clone(&self.inject),
++        }
++    }
++}
++impl Drop for Key {
++    fn drop(&mut self) {
++        self.inject.hit(DROP);
++    }
++}
++
++fn message(payload: &(dyn std::any::Any + Send)) -> String {
++    if let Some(m) = payload.downcast_ref::<&str>() {
++        m.to_string()
++    } else if let Some(m) = payload.downcast_ref::<String>() {
++        m.clone()
++    } else {
++        String::from("<no message>")
++    }
++}
++
++/// Runs `scenario` on a thread of its own and fails if it doesn't finish in time
++fn with_timeout(scenario: impl FnOnce() + Send + 'static) {
++    let (sender, receiver) = std::sync::mpsc::channel();
++    std::thread::spawn(move || {
++        let result = catch_unwind(AssertUnwindSafe(scenario));
++        let _ = sender.send(result);
++    });
++    match receiver.recv_timeout(Duration::from_secs(10)) {
++        Ok(Ok(())) => {}
++        Ok(Err(payload)) => panic!("{}", message(&*payload)),
++        Err(_) => panic!("HANG: the scenario didn't finish within 10 seconds"),
++    }
++}
++
++struct OnDrop<F: FnMut()>(F);
++impl<F: FnMut()> Drop for OnDrop<F> {
++    fn drop(&mut self) {
++        (self.0)()
++    }
++}
++
++/// Runs `f` inside a `Drop` impl while another panic is unwinding, and catches the panic of `f` there.
++/// That is what a destructor with a `catch_unwind` in it does, or an executor that is driven from a destructor
++/// and catches the panics of its tasks.
++fn while_unwinding(f: impl FnOnce()) -> std::thread::Result<()> {
++    let mut f = Some(f);
++    let mut result = None;
++    let outer = catch_unwind(AssertUnwindSafe(|| {
++        let _on_drop = OnDrop(|| {
++            assert!(std::thread::panicking());
++            result = Some(catch_unwind(AssertUnwindSafe(f.take().unwrap())));
++        });
++        std::panic::resume_unwind(Box::new("unrelated panic"));
++    }));
++    assert!(outer.is_err());
++    result.unwrap()
++}
++
++/// What a call on the map does after the scenario: `Err` with the panic message if it panics
++fn observe<R>(f: impl FnOnce() -> R) -> Result<R, String> {
++    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| message(&*payload))
++}
++
++fn is_poisoned_message(result: &Result<usize, String>) -> bool {
++    matches!(result, Err(m) if m.contains("is poisoned"))
++}
++
++macro_rules! guard_drop_tests {
++    ($module:ident, $Map:ident) => {
++        mod $module {
++            use super::*;
++
++            /// Control: the same fault on a thread that is not unwinding poisons the map (fail-stop).
++            #[test]
++            fn control_hash_panics_while_a_guard_removes_its_entry() {
++                with_timeout(|| {
++                    let inject = Arc::new(Inject::default());
++                    let map = $Map::<Key, String>::new();
++                    let guard = map
++                        .blocking_lock(Key::new(1, &inject), SyncLimit::no_limit())
++                        .infallible_unwrap();
++                    inject.arm(HASH, 1);
++                    let result = catch_unwind(AssertUnwindSafe(|| std::mem::drop(guard)));
++                    inject.disarm();
++                    assert!(result.is_err());
++                    let count = observe(|| map.num_entries_or_locked());
++                    assert!(is_poisoned_message(&count), "expected a poisoned map, got {count:?}");
++                    std::mem::forget(map);
++                });
++            }
++
++            /// The same fault while the thread is unwinding from another panic: `entries` was locked by a thread that
++            /// was panicking already, so std doesn't poison it.
++            #[test]
++            fn hash_panics_while_a_guard_removes_its_entry_during_unwinding() {
++                with_timeout(|| {
++                    let inject = Arc::new(Inject::default());
++                    let map = $Map::<Key, String>::new();
++                    let guard = map
++                        .blocking_lock(Key::new(1, &inject), SyncLimit::no_limit())
++                        .infallible_unwrap();
++                    inject.arm(HASH, 1);
++                    let result = while_unwinding(|| std::mem::drop(guard));
++                    inject.disarm();
++                    assert!(result.is_err(), "Key::hash didn't panic");
++
++                    // Nothing is locked and no key has a value. The map must be poisoned, or it must be empty.
++                    let count = observe(|| map.num_entries_or_locked());
++                    println!("num_entries_or_locked after the panic: {count:?}");
++                    let second = observe(|| map.num_entries_or_locked());
++                    println!("num_entries_or_locked, second call: {second:?}");
++                    std::mem::forget(map);
++                    assert!(
++                        is_poisoned_message(&count) || count == Ok(0),
++                        "the map is neither poisoned nor consistent: num_entries_or_locked() = {count:?}"
++                    );
++                });
++            }
++        }
++    };
++}
++
++guard_drop_tests!(hash_map, LockableHashMap);
++guard_drop_tests!(lru_cache, LockableLruCache);
++
++/// LruCache::get_or_insert_with_key links a new node into its list and then inserts it into its hash map, which
++/// hashes the key a second time. If that panics while the thread is unwinding already, the map isn't poisoned
++/// and the list has a node that the hash map doesn't know.
++#[test]
++fn lru_second_hash_panics_in_a_locking_call_during_unwinding() {
++    with_timeout(|| {
++        let inject = Arc::new(Inject::default());
++        let map = LockableLruCache::<Key, String>::new();
++        for id in 1..=3 {
++            map.blocking_lock(Key::new(id, &inject), SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(format!("Value {id}"));
++        }
++        inject.arm(HASH, 2);
++        let result = while_unwinding(|| {
++            let _ = map.blocking_lock(Key::new(4, &inject), SyncLimit::no_limit());
++        });
++        inject.disarm();
++        assert!(result.is_err(), "Key::hash didn't panic");
++
++        let count = observe(|| map.num_entries_or_locked());
++        println!("num_entries_or_locked after the panic: {count:?}");
++        if is_poisoned_message(&count) {
++            std::mem::forget(map);
++            return;
++        }
++        // Use the three entries, as any caller would
++        for id in 1..=3 {
++            let guard = observe(|| {
++                map.blocking_lock(Key::new(id, &inject), SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .value()
++                    .cloned()
++            });
++            println!("value of key {id}: {guard:?}");
++        }
++        let keys = observe(|| {
++            let mut keys: Vec<i64> = map
++                .keys_with_entries_or_locked()
++                .iter()
++                .map(|key| key.id)
++                .collect();
++            keys.sort();
++            keys
++        });
++        println!("keys_with_entries_or_locked: {keys:?}");
++        let entries = observe(|| {
++            let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries()));
++            let mut ids = Vec::new();
++            while let Poll::Ready(Some(guard)) =
++                stream.poll_next_unpin(&mut Context::from_waker(Waker::noop()))
++            {
++                ids.push(guard.key().id);
++            }
++            ids.sort();
++            ids
++        });
++        println!("lock_all_entries: {entries:?}");
++        std::mem::forget(map);
++        assert_eq!(Ok(vec![1, 2, 3]), keys, "keys_with_entries_or_locked is wrong");
++        assert_eq!(Ok(vec![1, 2, 3]), entries, "lock_all_entries is wrong");
++    });
++}
++
++/// The eviction scan of a LockableHashMap takes an item out of its insertion order queue, looks the key up
++/// (Key::hash) and puts the item back. If the lookup panics while the thread is unwinding already, the item is
++/// gone, the map isn't poisoned, and a limit can never evict that entry again.
++#[test]
++fn hash_map_eviction_scan_panics_during_unwinding() {
++    with_timeout(|| {
++        let inject = Arc::new(Inject::default());
++        let map = LockableHashMap::<Key, String>::new();
++        for id in 1..=3 {
++            map.blocking_lock(Key::new(id, &inject), SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(format!("Value {id}"));
++        }
++        // Hash call 1 looks up key 1, hash call 2 is the first lookup of the eviction scan
++        inject.arm(HASH, 2);
++        let result = while_unwinding(|| {
++            let limit = SyncLimit::SoftLimit {
++                max_entries: 2.try_into().unwrap(),
++                on_evict: |entries: Vec<_>| -> Result<(), !> {
++                    for mut entry in entries {
++                        entry.remove();
++                    }
++                    Ok(())
++                },
++            };
++            let _ = map.blocking_lock(Key::new(1, &inject), limit);
++        });
++        inject.disarm();
++        assert!(result.is_err(), "Key::hash didn't panic");
++
++        let count = observe(|| map.num_entries_or_locked());
++        println!("num_entries_or_locked after the panic: {count:?}");
++        if is_poisoned_message(&count) {
++            std::mem::forget(map);
++            return;
++        }
++        // Nothing is locked. A locking call for a new key with a limit of one entry must evict all three entries.
++        let count = observe(|| {
++            let limit = SyncLimit::SoftLimit {
++                max_entries: 1.try_into().unwrap(),
++                on_evict: |entries: Vec<_>| -> Result<(), !> {
++                    for mut entry in entries {
++                        entry.remove();
++                    }
++                    Ok(())
++                },
++            };
++            std::mem::drop(map.blocking_lock(Key::new(9, &inject), limit));
++            map.num_entries_or_locked()
++        });
++        println!("entries left after evicting everything: {count:?}");
++        std::mem::forget(map);
++        assert_eq!(Ok(0), count, "an entry can't be evicted anymore");
++    });
++}
++
++/// K5 with another trigger, on a thread that is not unwinding: `Drop` of a key panics while a stream of
++/// lock_all_entries that waits for two entries gets dropped.
++#[test]
++fn key_drop_panics_while_a_waiting_stream_gets_dropped() {
++    with_timeout(|| {
++        let inject = Arc::new(Inject::default());
++        let map = LockableHashMap::<Key, String>::new();
++        for id in 1..=2 {
++            map.blocking_lock(Key::new(id, &inject), SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(format!("Value {id}"));
++        }
++        let guard1 = map
++            .blocking_lock(Key::new(1, &inject), SyncLimit::no_limit())
++            .infallible_unwrap();
++        let guard2 = map
++            .blocking_lock(Key::new(2, &inject), SyncLimit::no_limit())
++            .infallible_unwrap();
++        let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries()));
++        let poll = stream.poll_next_unpin(&mut Context::from_waker(Waker::noop()));
++        assert!(poll.is_pending());
++        std::mem::drop(poll);
++
++        inject.arm(DROP, 1);
++        let result = catch_unwind(AssertUnwindSafe(|| std::mem::drop(stream)));
++        inject.disarm();
++        assert!(result.is_err(), "Key::drop didn't panic");
++
++        std::mem::drop(guard1);
++        std::mem::drop(guard2);
++        let count = observe(|| map.num_entries_or_locked());
++        println!("num_entries_or_locked after the panic: {count:?}");
++        let locked: Vec<i64> = (1..=2)
++            .filter(|id| {
++                map.try_lock(Key::new(*id, &inject), SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .is_none()
++            })
++            .collect();
++        println!("keys that are still locked although nobody holds a guard or waits: {locked:?}");
++        std::mem::forget(map);
++        assert!(locked.is_empty(), "keys {locked:?} stay locked forever");
++    });
++}
++
++/// On a healthy thread, with a poisoned map: dropping several guards at once panics once and doesn't abort.
++/// Dropping an owned stream that waits for two entries panics in the first wait-future, and FuturesUnordered
++/// leaks the second one, with its reference to the `Arc` of the map.
++#[test]
++fn dropping_guards_and_a_waiting_stream_on_a_poisoned_map() {
++    with_timeout(|| {
++        let inject = Arc::new(Inject::default());
++        let map = Arc::new(LockableHashMap::<Key, String>::new());
++        for id in 1..=2 {
++            map.blocking_lock(Key::new(id, &inject), SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(format!("Value {id}"));
++        }
++        let guards: Vec<_> = (1..=2)
++            .map(|id| {
++                map.blocking_lock_owned(Key::new(id, &inject), SyncLimit::no_limit())
++                    .infallible_unwrap()
++            })
++            .collect();
++        let mut stream = Box::pin(futures::executor::block_on(map.lock_all_entries_owned()));
++        let poll = stream.poll_next_unpin(&mut Context::from_waker(Waker::noop()));
++        assert!(poll.is_pending());
++        std::mem::drop(poll);
++        let references_before = Arc::strong_count(&map);
++
++        // Poison the map
++        inject.arm(HASH, 1);
++        let result = catch_unwind(AssertUnwindSafe(|| {
++            let _ = map.try_lock(Key::new(7, &inject), SyncLimit::no_limit());
++        }));
++        inject.disarm();
++        assert!(result.is_err());
++        assert!(is_poisoned_message(&observe(|| map.num_entries_or_locked())));
++
++        let result = observe(|| std::mem::drop(stream));
++        println!("dropping the waiting stream: {result:?}");
++        let result = observe(|| std::mem::drop(guards));
++        println!("dropping the two guards: {result:?}");
++        let references_after = Arc::strong_count(&map);
++        println!("references to the map: {references_before} before, {references_after} after everything was dropped");
++        assert_eq!(1, references_after, "something still references the map, so it never gets freed");
++    });
++}
++
++/// Only with `slow_assertions`. This test ABORTS the test process if the finding is present.
++///
++/// Two guards are dropped together while another panic unwinds. `Key::hash` panics when the first guard removes
++/// its entry, which leaves that entry in the map without a value and without references, and doesn't poison the
++/// map because `entries` was locked by a thread that was panicking already. The second guard gets dropped while
++/// that panic unwinds: `_entries_for_drop` locks `entries`, `EntriesGuard::new` checks invariant 2, and that
++/// panic is a panic in a destructor during cleanup.
++#[cfg(feature = "slow_assertions")]
++#[test]
++fn slow_assertion_aborts_when_a_second_guard_is_dropped_during_unwinding() {
++    let inject = Arc::new(Inject::default());
++    let map = LockableHashMap::<Key, String>::new();
++    let without_value = map
++        .blocking_lock(Key::new(1, &inject), SyncLimit::no_limit())
++        .infallible_unwrap();
++    let mut with_value = map
++        .blocking_lock(Key::new(2, &inject), SyncLimit::no_limit())
++        .infallible_unwrap();
++    with_value.insert(String::from("Value"));
++    // A Vec drops its elements in order, so the guard of the key without value goes first
++    let guards = vec![without_value, with_value];
++    inject.arm(HASH, 1);
++    let result = while_unwinding(|| std::mem::drop(guards));
++    inject.disarm();
++    println!("the process is still alive, the panic came out: {}", result.is_err());
++    std::mem::forget(map);
++}

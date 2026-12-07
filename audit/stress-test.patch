@@ -1,0 +1,1268 @@
+diff --git a/src/audit_l9_stress.rs b/src/audit_l9_stress.rs
+new file mode 100644
+index 0000000..28e8417
+--- /dev/null
++++ b/src/audit_l9_stress.rs
+@@ -0,0 +1,980 @@
++//! AUDIT L9: long, seeded, configurable multi-threaded stress of the real code with oracles.
++//!
++//! Configuration through environment variables (all optional):
++//!   L9_SECS      total run time per test (default 5)
++//!   L9_ROUND_MS  length of one round (fresh map, fresh seed, quiescence checks at its end; default 500)
++//!   L9_SEED      base seed (default 1). Round r uses seed L9_SEED + r.
++//!   L9_THREADS   plain OS threads (default 3)
++//!   L9_MT_TASKS  tasks on a multi-thread tokio runtime (default 4)
++//!   L9_MT_WORKERS worker threads of that runtime (default 2)
++//!   L9_CT_TASKS  tasks on a current-thread runtime, which use spawn_blocking for blocking calls (default 2)
++//!   L9_KEYS      number of keys (default 3)
++//!   L9_LIMIT     max_entries of the soft limits, 0 = random from {1, 2, 8} per call (default 0)
++//!   L9_WATCHDOG  seconds without progress after which the watchdog dumps the state and gdb backtraces (default 60)
++//!
++//! Oracles: (a) mutual exclusion through an owner flag per key, (b) values through a shadow per key,
++//! (c) no leaked entries at the end of every round, (d) any panic fails the test, (e) a watchdog.
++
++use super::lk;
++use lk::{AsyncLimit, SyncLimit};
++use futures::stream::{Stream, StreamExt};
++use std::future::Future;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::task::{Context, Poll, Waker};
++use std::time::{Duration, Instant};
++
++fn env(name: &str, default: u64) -> u64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(default)
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct EvictFailed;
++
++pub struct Cfg {
++    pub secs: u64,
++    pub round_ms: u64,
++    pub seed: u64,
++    pub threads: usize,
++    pub mt_tasks: usize,
++    pub mt_workers: usize,
++    pub ct_tasks: usize,
++    pub keys: usize,
++    pub limit: usize,
++    pub evict_panic: bool,
++    pub watchdog: u64,
++}
++
++impl Cfg {
++    pub fn from_env() -> Self {
++        Self {
++            secs: env("L9_SECS", 5),
++            round_ms: env("L9_ROUND_MS", 500),
++            seed: env("L9_SEED", 1),
++            threads: env("L9_THREADS", 3) as usize,
++            mt_tasks: env("L9_MT_TASKS", 4) as usize,
++            mt_workers: env("L9_MT_WORKERS", 2).max(1) as usize,
++            ct_tasks: env("L9_CT_TASKS", 2) as usize,
++            keys: env("L9_KEYS", 3).max(1) as usize,
++            limit: env("L9_LIMIT", 0) as usize,
++            evict_panic: env("L9_EVICT_PANIC", 0) != 0,
++            watchdog: env("L9_WATCHDOG", 60),
++        }
++    }
++    fn describe(&self) -> String {
++        format!(
++            "threads={} mt_tasks={} (workers={}) ct_tasks={} keys={} limit={} round_ms={} seed={} evict_panic={}",
++            self.threads,
++            self.mt_tasks,
++            self.mt_workers,
++            self.ct_tasks,
++            self.keys,
++            self.limit,
++            self.round_ms,
++            self.seed,
++            self.evict_panic
++        )
++    }
++}
++
++pub struct Oracle {
++    pub has_guard: Vec<AtomicBool>,
++    pub shadow: Vec<std::sync::Mutex<Option<u64>>>,
++    pub stop: AtomicBool,
++    pub progress: AtomicU64,
++    pub states: Vec<AtomicUsize>,
++    pub ops: Vec<AtomicU64>,
++    pub limit: usize,
++    pub keys: usize,
++    pub seed: u64,
++    pub next_rng: AtomicU64,
++    pub guards: AtomicU64,
++    pub evicted_removed: AtomicU64,
++    pub evicted_kept: AtomicU64,
++    pub evict_failed: AtomicU64,
++    pub cancelled: AtomicU64,
++    pub cancelled_streams: AtomicU64,
++    pub failed_try: AtomicU64,
++    pub remote_drops: AtomicU64,
++    pub evict_panics: AtomicU64,
++}
++
++pub const OP_NAMES: &[&str] = &[
++    "idle",
++    "blocking_lock",
++    "blocking_lock+limit",
++    "try_lock",
++    "try_lock+limit",
++    "hand-polled async_lock",
++    "hand-polled async_lock+limit",
++    "lock_all_entries stream",
++    "num_entries",
++    "scan lock_entries_unlocked_for_at_least",
++    "blocking_lock, drop guard on other thread",
++    "borrowed blocking_lock",
++    "task async_lock",
++    "task async_lock+timeout",
++    "task async_lock+limit+timeout",
++    "task async_lock+limit",
++    "task try_lock_async+limit",
++    "task stream",
++    "task spawn_blocking blocking_lock+limit",
++    "task yield",
++    "task full stream, no timeout",
++    "on_evict",
++    "done",
++];
++
++pub fn op_index(name: &str) -> usize {
++    OP_NAMES.iter().position(|n| *n == name).unwrap()
++}
++
++impl Oracle {
++    pub fn new(keys: usize, limit: usize, workers: usize, seed: u64) -> Arc<Self> {
++        Arc::new(Self {
++            has_guard: (0..keys).map(|_| AtomicBool::new(false)).collect(),
++            shadow: (0..keys).map(|_| std::sync::Mutex::new(None)).collect(),
++            stop: AtomicBool::new(false),
++            progress: AtomicU64::new(0),
++            states: (0..workers).map(|_| AtomicUsize::new(0)).collect(),
++            ops: (0..OP_NAMES.len()).map(|_| AtomicU64::new(0)).collect(),
++            limit,
++            keys,
++            seed,
++            next_rng: AtomicU64::new(1),
++            guards: AtomicU64::new(0),
++            evicted_removed: AtomicU64::new(0),
++            evicted_kept: AtomicU64::new(0),
++            evict_failed: AtomicU64::new(0),
++            cancelled: AtomicU64::new(0),
++            cancelled_streams: AtomicU64::new(0),
++            failed_try: AtomicU64::new(0),
++            remote_drops: AtomicU64::new(0),
++            evict_panics: AtomicU64::new(0),
++        })
++    }
++    pub fn rng(&self) -> Rng {
++        let n = self.next_rng.fetch_add(1, Ordering::SeqCst);
++        let mut rng = Rng(
++            (self.seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1,
++        );
++        rng.next();
++        rng
++    }
++    pub fn stopped(&self) -> bool {
++        self.stop.load(Ordering::SeqCst)
++    }
++    pub fn set_state(&self, worker: usize, op: usize) {
++        self.states[worker].store(op, Ordering::SeqCst);
++        self.ops[op].fetch_add(1, Ordering::Relaxed);
++        self.progress.fetch_add(1, Ordering::SeqCst);
++    }
++    pub fn limit(&self, rng: &mut Rng) -> std::num::NonZeroUsize {
++        let l = if self.limit == 0 {
++            [1, 2, 8][rng.below(3)]
++        } else {
++            self.limit
++        };
++        l.try_into().unwrap()
++    }
++    pub fn dump(&self) -> String {
++        let mut s = String::new();
++        for (i, st) in self.states.iter().enumerate() {
++            s += &format!(
++                "  worker {i}: {}\n",
++                OP_NAMES[st.load(Ordering::SeqCst)]
++            );
++        }
++        for (k, f) in self.has_guard.iter().enumerate() {
++            s += &format!("  key {k}: guard flag={}\n", f.load(Ordering::SeqCst));
++        }
++        s
++    }
++}
++
++
++pub fn evict_panic_enabled() -> bool {
++    env("L9_EVICT_PANIC", 0) != 0
++}
++
++pub fn install_panic_filter() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let prev = std::panic::take_hook();
++        std::panic::set_hook(Box::new(move |info| {
++            if info.payload().downcast_ref::<&str>() == Some(&"L9 evict panic") {
++                return;
++            }
++            prev(info)
++        }));
++    });
++}
++
++pub fn is_evict_panic(p: &(dyn std::any::Any + Send)) -> bool {
++    p.downcast_ref::<&str>() == Some(&"L9 evict panic")
++}
++
++pub struct Rng(pub u64);
++
++impl Rng {
++    pub fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++    pub fn below(&mut self, n: usize) -> usize {
++        (self.next() % n as u64) as usize
++    }
++}
++
++/// Checks a guard against the oracles and changes the value. Sets the owner flag of the key.
++/// `evict`: 0 = normal, 1 = evict and remove, 2 = evict and keep
++macro_rules! acquire_and_modify {
++    ($guard:expr, $oracle:expr, $rng:expr, $evict:expr) => {{
++        let guard = $guard;
++        let oracle: &Oracle = $oracle;
++        let rng: &mut Rng = $rng;
++        let evict: u8 = $evict;
++        let key = *guard.key();
++        assert!(
++            !oracle.has_guard[key].swap(true, Ordering::SeqCst),
++            "(a) violated: two guards for key {key} at the same time"
++        );
++        let mut shadow = oracle.shadow[key]
++            .try_lock()
++            .expect("(a) violated: somebody else is using the value of this key");
++        assert_eq!(
++            *shadow,
++            guard.value().copied(),
++            "(b) violated: guard for key {key} doesn't show the last written value"
++        );
++        if evict != 0 {
++            assert!(shadow.is_some(), "on_evict got an entry without value");
++        }
++        let choice = match evict {
++            1 => 1,
++            2 => 5,
++            _ => rng.below(6),
++        };
++        match choice {
++            0 => {
++                let value = rng.next();
++                assert_eq!(*shadow, guard.insert(value));
++                *shadow = Some(value);
++            }
++            1 => {
++                assert_eq!(*shadow, guard.remove());
++                *shadow = None;
++            }
++            2 => {
++                let value = rng.next();
++                let value = *guard.value_or_insert_with(|| value);
++                if shadow.is_none() {
++                    *shadow = Some(value);
++                }
++                assert_eq!(*shadow, Some(value));
++            }
++            3 => {
++                if let Some(value) = guard.value_mut() {
++                    *value = value.wrapping_add(1);
++                    *shadow = Some(*value);
++                }
++            }
++            _ => {}
++        }
++        if rng.below(4) == 0 {
++            std::thread::yield_now();
++        }
++        assert_eq!(*shadow, guard.value().copied());
++        oracle.guards.fetch_add(1, Ordering::Relaxed);
++    }};
++}
++
++macro_rules! release {
++    ($guard:expr, $oracle:expr) => {{
++        let guard = $guard;
++        let oracle: &Oracle = $oracle;
++        let key = *guard.key();
++        assert!(oracle.has_guard[key].swap(false, Ordering::SeqCst));
++        std::mem::drop(guard);
++    }};
++}
++
++macro_rules! use_guard {
++    ($guard:expr, $oracle:expr, $rng:expr, $evict:expr) => {{
++        let mut g = $guard;
++        acquire_and_modify!(&mut g, $oracle, $rng, $evict);
++        release!(g, $oracle);
++    }};
++}
++
++/// What on_evict does with its guards: remove all, keep all, or fail
++macro_rules! on_evict_sync {
++    ($guards:expr, $oracle:expr) => {{
++        let guards = $guards;
++        let oracle: &Oracle = $oracle;
++        let mut rng = oracle.rng();
++        let mode = rng.below(if evict_panic_enabled() { 6 } else { 4 });
++        let n = guards.len();
++        for (i, guard) in guards.into_iter().enumerate() {
++            if mode >= 4 && i == n / 2 {
++                oracle.evict_panics.fetch_add(1, Ordering::Relaxed);
++                panic!("L9 evict panic");
++            }
++            match mode {
++                0 | 1 => {
++                    use_guard!(guard, oracle, &mut rng, 1);
++                    oracle.evicted_removed.fetch_add(1, Ordering::Relaxed);
++                }
++                2 => {
++                    use_guard!(guard, oracle, &mut rng, 2);
++                    oracle.evicted_kept.fetch_add(1, Ordering::Relaxed);
++                }
++                _ => {
++                    use_guard!(guard, oracle, &mut rng, 2);
++                }
++            }
++        }
++        if mode == 3 {
++            oracle.evict_failed.fetch_add(1, Ordering::Relaxed);
++            Err(EvictFailed)
++        } else {
++            Ok(())
++        }
++    }};
++}
++
++macro_rules! sync_limit {
++    ($oracle:expr, $rng:expr) => {{
++        let oracle: Arc<Oracle> = Arc::clone($oracle);
++        SyncLimit::SoftLimit {
++            max_entries: oracle.limit($rng),
++            on_evict: move |guards: Vec<OwnedGuard>| -> Result<(), EvictFailed> { on_evict_sync!(guards, &oracle) },
++        }
++    }};
++}
++
++macro_rules! async_limit {
++    ($oracle:expr, $rng:expr) => {{
++        let oracle: Arc<Oracle> = Arc::clone($oracle);
++        AsyncLimit::SoftLimit {
++            max_entries: oracle.limit($rng),
++            on_evict: move |guards: Vec<OwnedGuard>| {
++                let oracle = Arc::clone(&oracle);
++                async move {
++                    let mut rng = oracle.rng();
++                    if rng.below(3) == 0 {
++                        // A place where the locking call can get cancelled while it evicts
++                        tokio::task::yield_now().await;
++                    }
++                    let r: Result<(), EvictFailed> = on_evict_sync!(guards, &oracle);
++                    r
++                }
++            },
++        }
++    }};
++}
++
++pub fn spin(rng: &mut Rng) {
++    for _ in 0..rng.below(200) {
++        std::hint::spin_loop();
++    }
++    if rng.below(8) == 0 {
++        std::thread::yield_now();
++    }
++}
++
++/// Runs a watchdog that, when `oracle.progress` doesn't change for `secs`, prints the worker states and gdb
++/// backtraces of all threads and aborts the process.
++pub fn start_watchdog(oracle: Arc<Oracle>, secs: u64, done: Arc<AtomicBool>, what: String) {
++    std::thread::spawn(move || {
++        let mut last = oracle.progress.load(Ordering::SeqCst);
++        let mut last_change = Instant::now();
++        loop {
++            std::thread::sleep(Duration::from_millis(200));
++            if done.load(Ordering::SeqCst) {
++                return;
++            }
++            let now = oracle.progress.load(Ordering::SeqCst);
++            if now != last {
++                last = now;
++                last_change = Instant::now();
++            } else if last_change.elapsed() > Duration::from_secs(secs) {
++                eprintln!(
++                    "WATCHDOG: no progress for {secs} s in {what}\nstates:\n{}",
++                    oracle.dump()
++                );
++                let pid = std::process::id().to_string();
++                let out = std::process::Command::new("gdb")
++                    .args(["-p", &pid, "-batch", "-ex", "thread apply all bt"])
++                    .output();
++                match out {
++                    Ok(out) => eprintln!("{}", String::from_utf8_lossy(&out.stdout)),
++                    Err(e) => eprintln!("gdb failed: {e}"),
++                }
++                std::process::abort();
++            }
++        }
++    });
++}
++
++/// A dropper thread: guards sent to it get dropped there
++pub type Dropper = std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>;
++
++macro_rules! instantiate_l9 {
++    ($test_name:ident, $map_type:ident, $scan:expr) => {
++        #[test]
++        fn $test_name() {
++            type Map = lk::$map_type<usize, u64>;
++            type OwnedGuard = <Map as lk::Lockable<usize, u64>>::OwnedGuard;
++
++            fn handle<G>(r: Result<G, EvictFailed>, f: impl FnOnce(G)) {
++                match r {
++                    Ok(g) => f(g),
++                    Err(EvictFailed) => {}
++                }
++            }
++
++            fn thread_worker(map: Arc<Map>, oracle: Arc<Oracle>, me: usize, dropper: Dropper) {
++                let mut rng = oracle.rng();
++                // With L9_REACTIVE_WAKER=1, the waker of the hand-polled futures calls into the map. If it runs on a
++                // thread that holds `entries`, that thread deadlocks.
++                struct ReactiveWaker(std::sync::Weak<Map>);
++                impl std::task::Wake for ReactiveWaker {
++                    fn wake(self: Arc<Self>) {
++                        self.wake_by_ref()
++                    }
++                    fn wake_by_ref(self: &Arc<Self>) {
++                        if let Some(map) = self.0.upgrade() {
++                            let _ = map.num_entries_or_locked();
++                        }
++                    }
++                }
++                let waker = if env("L9_REACTIVE_WAKER", 0) != 0 {
++                    Waker::from(Arc::new(ReactiveWaker(Arc::downgrade(&map))))
++                } else {
++                    Waker::noop().clone()
++                };
++                let mut context = Context::from_waker(&waker);
++                let keys = oracle.keys;
++                while !oracle.stopped() {
++                    let key = rng.below(keys);
++                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match rng.below(12) {
++                        0 => {
++                            oracle.set_state(me, op_index("blocking_lock"));
++                            let Ok(guard) = map.blocking_lock_owned(key, SyncLimit::no_limit());
++                            use_guard!(guard, &oracle, &mut rng, 0);
++                        }
++                        1 => {
++                            oracle.set_state(me, op_index("blocking_lock+limit"));
++                            let l = sync_limit!(&oracle, &mut rng);
++                            handle(map.blocking_lock_owned(key, l), |g| use_guard!(g, &oracle, &mut rng, 0));
++                        }
++                        2 => {
++                            oracle.set_state(me, op_index("try_lock"));
++                            match map.try_lock_owned(key, SyncLimit::no_limit()) {
++                                Ok(Some(guard)) => use_guard!(guard, &oracle, &mut rng, 0),
++                                Ok(None) => {
++                                    oracle.failed_try.fetch_add(1, Ordering::Relaxed);
++                                }
++                            }
++                        }
++                        3 => {
++                            oracle.set_state(me, op_index("try_lock+limit"));
++                            let l = sync_limit!(&oracle, &mut rng);
++                            match map.try_lock_owned(key, l) {
++                                Ok(Some(guard)) => use_guard!(guard, &oracle, &mut rng, 0),
++                                Ok(None) => {
++                                    oracle.failed_try.fetch_add(1, Ordering::Relaxed);
++                                }
++                                Err(EvictFailed) => {}
++                            }
++                        }
++                        4 | 5 => {
++                            // A lock request polled by hand, then dropped while pending or after it got the lock
++                            let with_limit = rng.below(2) == 0;
++                            let mut polls_left = rng.below(4);
++                            macro_rules! drive {
++                                ($request:expr) => {{
++                                    let mut request = Box::pin($request);
++                                    loop {
++                                        match request.as_mut().poll(&mut context) {
++                                            Poll::Ready(r) => {
++                                                #[allow(unreachable_patterns)]
++                                                match r {
++                                                    Ok(guard) => use_guard!(guard, &oracle, &mut rng, 0),
++                                                    Err(_) => {}
++                                                }
++                                                break;
++                                            }
++                                            Poll::Pending => {
++                                                spin(&mut rng);
++                                                if polls_left == 0 {
++                                                    oracle.cancelled.fetch_add(1, Ordering::Relaxed);
++                                                    break;
++                                                }
++                                                polls_left -= 1;
++                                            }
++                                        }
++                                    }
++                                    std::mem::drop(request);
++                                }};
++                            }
++                            if with_limit {
++                                oracle.set_state(me, op_index("hand-polled async_lock+limit"));
++                                let l = async_limit!(&oracle, &mut rng);
++                                drive!(map.async_lock_owned(key, l));
++                            } else {
++                                oracle.set_state(me, op_index("hand-polled async_lock"));
++                                drive!(map.async_lock_owned(key, AsyncLimit::no_limit()));
++                            }
++                        }
++                        6 => {
++                            oracle.set_state(me, op_index("lock_all_entries stream"));
++                            let mut stream = Box::pin(map.lock_all_entries_owned());
++                            let Poll::Ready(stream) = stream.as_mut().poll(&mut context) else {
++                                panic!("lock_all_entries_owned doesn't wait for anything");
++                            };
++                            let mut stream = Box::pin(stream);
++                            let mut polls_left = rng.below(2 * keys + 2);
++                            loop {
++                                match stream.as_mut().poll_next(&mut context) {
++                                    Poll::Ready(Some(guard)) => use_guard!(guard, &oracle, &mut rng, 0),
++                                    Poll::Ready(None) => break,
++                                    Poll::Pending => spin(&mut rng),
++                                }
++                                if polls_left == 0 {
++                                    oracle.cancelled_streams.fetch_add(1, Ordering::Relaxed);
++                                    break;
++                                }
++                                polls_left -= 1;
++                            }
++                            std::mem::drop(stream);
++                        }
++                        7 => {
++                            oracle.set_state(me, op_index("num_entries"));
++                            assert!(map.num_entries_or_locked() <= keys);
++                            assert!(map.keys_with_entries_or_locked().len() <= keys);
++                        }
++                        8 => {
++                            oracle.set_state(me, op_index("scan lock_entries_unlocked_for_at_least"));
++                            #[allow(clippy::redundant_closure_call)]
++                            ($scan)(&map, &oracle, &mut rng);
++                        }
++                        9 | 10 => {
++                            oracle.set_state(me, op_index("blocking_lock, drop guard on other thread"));
++                            let l = sync_limit!(&oracle, &mut rng);
++                            handle(map.blocking_lock_owned(key, l), |mut g| {
++                                acquire_and_modify!(&mut g, &oracle, &mut rng, 0);
++                                let oracle2 = Arc::clone(&oracle);
++                                oracle.remote_drops.fetch_add(1, Ordering::Relaxed);
++                                dropper.send(Box::new(move || release!(g, &oracle2))).unwrap();
++                            });
++                        }
++                        _ => {
++                            oracle.set_state(me, op_index("borrowed blocking_lock"));
++                            let Ok(guard) = map.blocking_lock(key, SyncLimit::no_limit());
++                            use_guard!(guard, &oracle, &mut rng, 0);
++                        }
++                    }));
++                    if let Err(p) = r {
++                        if !is_evict_panic(&*p) {
++                            std::panic::resume_unwind(p);
++                        }
++                    }
++                }
++                oracle.set_state(me, op_index("done"));
++            }
++
++            async fn task_worker(map: Arc<Map>, oracle: Arc<Oracle>, me: usize, current_thread: bool) {
++                let mut rng = oracle.rng();
++                let keys = oracle.keys;
++                while !oracle.stopped() {
++                    let key = rng.below(keys);
++                    let r = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async { match rng.below(10) {
++                        0 => {
++                            oracle.set_state(me, op_index("task async_lock"));
++                            let Ok(guard) = map.async_lock_owned(key, AsyncLimit::no_limit()).await;
++                            use_guard!(guard, &oracle, &mut rng, 0);
++                        }
++                        1 => {
++                            oracle.set_state(me, op_index("task async_lock+timeout"));
++                            let timeout = Duration::from_micros(rng.below(300) as u64);
++                            let request = map.async_lock_owned(key, AsyncLimit::no_limit());
++                            match tokio::time::timeout(timeout, request).await {
++                                Ok(Ok(guard)) => use_guard!(guard, &oracle, &mut rng, 0),
++                                Err(_) => {
++                                    oracle.cancelled.fetch_add(1, Ordering::Relaxed);
++                                }
++                            }
++                        }
++                        2 => {
++                            oracle.set_state(me, op_index("task async_lock+limit+timeout"));
++                            let timeout = Duration::from_micros(rng.below(300) as u64);
++                            let request = map.async_lock_owned(key, async_limit!(&oracle, &mut rng));
++                            match tokio::time::timeout(timeout, request).await {
++                                Ok(r) => handle(r, |g| use_guard!(g, &oracle, &mut rng, 0)),
++                                Err(_) => {
++                                    oracle.cancelled.fetch_add(1, Ordering::Relaxed);
++                                }
++                            }
++                        }
++                        3 => {
++                            oracle.set_state(me, op_index("task async_lock+limit"));
++                            let l = async_limit!(&oracle, &mut rng);
++                            let r = map.async_lock_owned(key, l).await;
++                            handle(r, |g| use_guard!(g, &oracle, &mut rng, 0));
++                        }
++                        4 => {
++                            oracle.set_state(me, op_index("task try_lock_async+limit"));
++                            let l = async_limit!(&oracle, &mut rng);
++                            match map.try_lock_owned_async(key, l).await {
++                                Ok(Some(guard)) => use_guard!(guard, &oracle, &mut rng, 0),
++                                Ok(None) => {
++                                    oracle.failed_try.fetch_add(1, Ordering::Relaxed);
++                                }
++                                Err(EvictFailed) => {}
++                            }
++                        }
++                        5 => {
++                            oracle.set_state(me, op_index("task stream"));
++                            let mut stream = Box::pin(map.lock_all_entries_owned().await);
++                            let mut items_left = rng.below(keys + 1);
++                            loop {
++                                if items_left == 0 {
++                                    oracle.cancelled_streams.fetch_add(1, Ordering::Relaxed);
++                                    break;
++                                }
++                                items_left -= 1;
++                                let timeout = Duration::from_micros(rng.below(500) as u64);
++                                match tokio::time::timeout(timeout, stream.next()).await {
++                                    Ok(Some(guard)) => use_guard!(guard, &oracle, &mut rng, 0),
++                                    Ok(None) => break,
++                                    Err(_) => {
++                                        oracle.cancelled_streams.fetch_add(1, Ordering::Relaxed);
++                                        break;
++                                    }
++                                }
++                            }
++                            std::mem::drop(stream);
++                        }
++                        6 if current_thread => {
++                            oracle.set_state(me, op_index("task spawn_blocking blocking_lock+limit"));
++                            let map = Arc::clone(&map);
++                            let oracle2 = Arc::clone(&oracle);
++                            let seed = rng.next();
++                            tokio::task::spawn_blocking(move || {
++                                let mut rng = Rng(seed | 1);
++                                let l = sync_limit!(&oracle2, &mut rng);
++                                handle(map.blocking_lock_owned(key, l), |g| use_guard!(g, &oracle2, &mut rng, 0));
++                            })
++                            .await
++                            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
++                        }
++                        7 => {
++                            // A lost wakeup of the stream would hang this task and the end of the round
++                            oracle.set_state(me, op_index("task full stream, no timeout"));
++                            let mut stream = Box::pin(map.lock_all_entries_owned().await);
++                            while let Some(guard) = stream.next().await {
++                                use_guard!(guard, &oracle, &mut rng, 0);
++                            }
++                        }
++                        _ => {
++                            oracle.set_state(me, op_index("task yield"));
++                            tokio::task::yield_now().await
++                        }
++                    }})).await;
++                    if let Err(p) = r {
++                        if !is_evict_panic(&*p) {
++                            std::panic::resume_unwind(p);
++                        }
++                    }
++                }
++                oracle.set_state(me, op_index("done"));
++            }
++
++            let cfg = Cfg::from_env();
++            install_panic_filter();
++            println!("{}: {}", stringify!($test_name), cfg.describe());
++            let start = Instant::now();
++            let mt_runtime = tokio::runtime::Builder::new_multi_thread()
++                .worker_threads(cfg.mt_workers)
++                .enable_time()
++                .build()
++                .unwrap();
++            let mut round = 0u64;
++            let mut totals = [0u64; 9];
++            let mut op_totals = vec![0u64; OP_NAMES.len()];
++            while start.elapsed() < Duration::from_secs(cfg.secs) {
++                let seed = cfg.seed + round;
++                let workers = cfg.threads + cfg.mt_tasks + cfg.ct_tasks;
++                let oracle = Oracle::new(cfg.keys, cfg.limit, workers, seed);
++                let map = Arc::new(Map::new());
++                let done = Arc::new(AtomicBool::new(false));
++                start_watchdog(
++                    Arc::clone(&oracle),
++                    cfg.watchdog,
++                    Arc::clone(&done),
++                    format!("{} round {round} seed {seed}", stringify!($test_name)),
++                );
++                let (dropper, drop_rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
++                let dropper_thread = std::thread::spawn(move || {
++                    for f in drop_rx {
++                        f();
++                    }
++                });
++                let mut w = 0;
++                let mt: Vec<_> = (0..cfg.mt_tasks)
++                    .map(|_| {
++                        w += 1;
++                        mt_runtime.spawn(task_worker(Arc::clone(&map), Arc::clone(&oracle), w - 1, false))
++                    })
++                    .collect();
++                let ct_thread = {
++                    let map = Arc::clone(&map);
++                    let oracle = Arc::clone(&oracle);
++                    let first = w;
++                    let n = cfg.ct_tasks;
++                    w += n;
++                    std::thread::spawn(move || {
++                        let rt = tokio::runtime::Builder::new_current_thread()
++                            .enable_time()
++                            .build()
++                            .unwrap();
++                        rt.block_on(async {
++                            let handles: Vec<_> = (0..n)
++                                .map(|i| {
++                                    tokio::spawn(task_worker(Arc::clone(&map), Arc::clone(&oracle), first + i, true))
++                                })
++                                .collect();
++                            for h in handles {
++                                h.await.expect("A current-thread task panicked");
++                            }
++                        });
++                    })
++                };
++                let threads: Vec<_> = (0..cfg.threads)
++                    .map(|_| {
++                        w += 1;
++                        let map = Arc::clone(&map);
++                        let oracle = Arc::clone(&oracle);
++                        let dropper = dropper.clone();
++                        let me = w - 1;
++                        std::thread::spawn(move || thread_worker(map, oracle, me, dropper))
++                    })
++                    .collect();
++                std::mem::drop(dropper);
++                std::thread::sleep(Duration::from_millis(cfg.round_ms));
++                oracle.stop.store(true, Ordering::SeqCst);
++                for t in threads {
++                    t.join().unwrap_or_else(|_| panic!("A thread panicked, seed {seed}"));
++                }
++                ct_thread.join().unwrap_or_else(|_| panic!("The current-thread runtime panicked, seed {seed}"));
++                mt_runtime.block_on(async {
++                    for t in mt {
++                        t.await.unwrap_or_else(|_| panic!("A task panicked, seed {seed}"));
++                    }
++                });
++                dropper_thread.join().unwrap();
++                done.store(true, Ordering::SeqCst);
++
++                // (c) quiescence
++                let shadow: Vec<Option<u64>> = oracle.shadow.iter().map(|v| *v.lock().unwrap()).collect();
++                let num_values = shadow.iter().filter(|v| v.is_some()).count();
++                assert_eq!(
++                    num_values,
++                    map.num_entries_or_locked(),
++                    "(c) violated: leaked entries, seed {seed}"
++                );
++                for f in &oracle.has_guard {
++                    assert!(!f.load(Ordering::SeqCst));
++                }
++                let map = Arc::try_unwrap(map).unwrap_or_else(|_| panic!("map still referenced, seed {seed}"));
++                let mut entries: Vec<(usize, u64)> = map.into_entries_unordered().collect();
++                entries.sort();
++                let expected: Vec<(usize, u64)> = shadow
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(k, v)| v.map(|v| (k, v)))
++                    .collect();
++                assert_eq!(expected, entries, "(b) violated at the end, seed {seed}");
++                for (i, c) in [
++                    &oracle.guards,
++                    &oracle.evicted_removed,
++                    &oracle.evicted_kept,
++                    &oracle.evict_failed,
++                    &oracle.cancelled,
++                    &oracle.cancelled_streams,
++                    &oracle.failed_try,
++                    &oracle.remote_drops,
++                    &oracle.evict_panics,
++                ]
++                .iter()
++                .enumerate()
++                {
++                    totals[i] += c.load(Ordering::SeqCst);
++                }
++                for (i, c) in oracle.ops.iter().enumerate() {
++                    op_totals[i] += c.load(Ordering::SeqCst);
++                }
++                round += 1;
++            }
++            println!(
++                "L9RESULT {} [{}] secs={} rounds={round} guards={} evicted_removed={} evicted_kept={} evict_failed={} cancelled_requests={} cancelled_streams={} failed_try={} remote_drops={} evict_panics={}",
++                stringify!($test_name),
++                cfg.describe(),
++                start.elapsed().as_secs(),
++                totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], totals[6], totals[7], totals[8]
++            );
++            let ops: Vec<String> = OP_NAMES
++                .iter()
++                .zip(&op_totals)
++                .filter(|(_, c)| **c > 0)
++                .map(|(n, c)| format!("{n}={c}"))
++                .collect();
++            println!("L9OPS {}: {}", stringify!($test_name), ops.join(", "));
++        }
++    };
++}
++
++instantiate_l9!(
++    l9_stress_hash_map,
++    LockableHashMap,
++    |_map: &Arc<Map>, _oracle: &Arc<Oracle>, _rng: &mut Rng| {}
++);
++
++#[cfg(feature = "lru")]
++instantiate_l9!(
++    l9_stress_lru_cache,
++    LockableLruCache,
++    |map: &Arc<Map>, oracle: &Arc<Oracle>, rng: &mut Rng| {
++        let duration = Duration::from_micros(rng.below(50) as u64);
++        let guards: Vec<_> = map.lock_entries_unlocked_for_at_least_owned(duration).collect();
++        for guard in guards {
++            use_guard!(guard, oracle, rng, 0);
++        }
++    }
++);
++
++/// LockPool: mutual exclusion and nothing left locked at the end of each round
++#[test]
++fn l9_stress_lock_pool() {
++    let cfg = Cfg::from_env();
++    println!("l9_stress_lock_pool: {}", cfg.describe());
++    let start = Instant::now();
++    let mut round = 0u64;
++    let mut guards_total = 0u64;
++    while start.elapsed() < Duration::from_secs(cfg.secs) {
++        let seed = cfg.seed + round;
++        let workers = cfg.threads + cfg.mt_tasks;
++        let oracle = Oracle::new(cfg.keys, 1, workers, seed);
++        let pool = Arc::new(lk::LockPool::<usize>::new());
++        let done = Arc::new(AtomicBool::new(false));
++        start_watchdog(Arc::clone(&oracle), cfg.watchdog, Arc::clone(&done), format!("lock_pool seed {seed}"));
++        fn hold(oracle: &Oracle, key: usize, rng: &mut Rng) {
++            assert!(!oracle.has_guard[key].swap(true, Ordering::SeqCst), "(a) violated in LockPool");
++            oracle.guards.fetch_add(1, Ordering::Relaxed);
++            spin(rng);
++            assert!(oracle.has_guard[key].swap(false, Ordering::SeqCst));
++        }
++        std::thread::scope(|s| {
++            for me in 0..cfg.threads {
++                let pool = &pool;
++                let oracle = &oracle;
++                s.spawn(move || {
++                    let mut rng = oracle.rng();
++                    let mut context = Context::from_waker(Waker::noop());
++                    while !oracle.stopped() {
++                        let key = rng.below(oracle.keys);
++                        oracle.set_state(me, op_index("blocking_lock"));
++                        match rng.below(4) {
++                            0 => {
++                                let g = pool.blocking_lock(key);
++                                hold(oracle, key, &mut rng);
++                                drop(g);
++                            }
++                            1 => {
++                                if let Some(g) = pool.try_lock(key) {
++                                    hold(oracle, key, &mut rng);
++                                    drop(g);
++                                }
++                            }
++                            2 => {
++                                let mut f = Box::pin(pool.async_lock(key));
++                                let mut polls = rng.below(4);
++                                loop {
++                                    match f.as_mut().poll(&mut context) {
++                                        Poll::Ready(g) => {
++                                            hold(oracle, key, &mut rng);
++                                            drop(g);
++                                            break;
++                                        }
++                                        Poll::Pending => {
++                                            spin(&mut rng);
++                                            if polls == 0 {
++                                                break;
++                                            }
++                                            polls -= 1;
++                                        }
++                                    }
++                                }
++                            }
++                            _ => {
++                                assert!(pool.num_locked() <= oracle.keys);
++                                let _ = pool.locked_keys();
++                            }
++                        }
++                    }
++                });
++            }
++            let rt = tokio::runtime::Builder::new_multi_thread()
++                .worker_threads(cfg.mt_workers)
++                .enable_time()
++                .build()
++                .unwrap();
++            let handles: Vec<_> = (0..cfg.mt_tasks)
++                .map(|i| {
++                    let pool = Arc::clone(&pool);
++                    let oracle = Arc::clone(&oracle);
++                    rt.spawn(async move {
++                        let mut rng = oracle.rng();
++                        while !oracle.stopped() {
++                            let key = rng.below(oracle.keys);
++                            oracle.set_state(cfg.threads + i, op_index("task async_lock"));
++                            let timeout = Duration::from_micros(rng.below(300) as u64);
++                            if let Ok(g) = tokio::time::timeout(timeout, pool.async_lock(key)).await {
++                                hold(&oracle, key, &mut rng);
++                                drop(g);
++                            }
++                            tokio::task::yield_now().await;
++                        }
++                    })
++                })
++                .collect();
++            std::thread::sleep(Duration::from_millis(cfg.round_ms));
++            oracle.stop.store(true, Ordering::SeqCst);
++            rt.block_on(async {
++                for h in handles {
++                    h.await.unwrap();
++                }
++            });
++        });
++        done.store(true, Ordering::SeqCst);
++        assert_eq!(0, pool.num_locked(), "(c) violated in LockPool, seed {seed}");
++        assert!(pool.locked_keys().is_empty());
++        guards_total += oracle.guards.load(Ordering::SeqCst);
++        round += 1;
++    }
++    println!(
++        "L9RESULT l9_stress_lock_pool [{}] secs={} rounds={round} guards={guards_total}",
++        cfg.describe(),
++        start.elapsed().as_secs()
++    );
++}
++
++#[allow(dead_code)]
++fn _assert_stream<S: Stream>(_: S) {}
+diff --git a/src/lib.rs b/src/lib.rs
+index 2de767b..823e72b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -133,6 +133,10 @@ mod utils;
+ 
+ #[cfg(test)]
+ mod tests;
++#[cfg(test)]
++use crate as lk;
++#[cfg(test)]
++mod audit_l9_stress;
+ 
+ mod lockable_hash_map;
+ // Without the `lru` feature, LockableLruCache doesn't exist and intra-doc links to it can't be
+diff --git a/tests/audit_l9_it.rs b/tests/audit_l9_it.rs
+new file mode 100644
+index 0000000..f598db9
+--- /dev/null
++++ b/tests/audit_l9_it.rs
+@@ -0,0 +1,6 @@
++//! AUDIT L9: the stress harness of src/audit_l9_stress.rs as an integration test, so that it runs without the
++//! cfg(test) checks of the crate (and without slow_assertions unless that feature is on).
++#![allow(dead_code)]
++use lockable as lk;
++#[path = "../src/audit_l9_stress.rs"]
++mod audit_l9_stress;
+diff --git a/tests/audit_l9_targeted.rs b/tests/audit_l9_targeted.rs
+new file mode 100644
+index 0000000..10590a5
+--- /dev/null
++++ b/tests/audit_l9_targeted.rs
+@@ -0,0 +1,249 @@
++//! AUDIT L9: targeted loops for the narrow windows.
++#![cfg(feature = "lru")]
++use lockable::{AsyncLimit, LockableLruCache, SyncLimit};
++use std::future::Future;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::task::{Context, Poll, Waker};
++use std::time::{Duration, Instant};
++
++type Map = LockableLruCache<i64, i64>;
++
++thread_local! {
++    static IN_WAKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// A waker that calls into the map. If it runs on a thread that holds `entries`, that thread deadlocks.
++struct ReactiveWaker {
++    map: std::sync::Weak<Map>,
++    wakes: Arc<AtomicU64>,
++}
++impl std::task::Wake for ReactiveWaker {
++    fn wake(self: Arc<Self>) {
++        self.wake_by_ref()
++    }
++    fn wake_by_ref(self: &Arc<Self>) {
++        self.wakes.fetch_add(1, Ordering::SeqCst);
++        if let Some(map) = self.map.upgrade() {
++            eprintln!(
++                "waker runs on thread {:?}, calling num_entries_or_locked()",
++                std::thread::current().name()
++            );
++            let n = map.num_entries_or_locked();
++            eprintln!("  ... returned {n}");
++        }
++    }
++}
++
++fn watchdog(progress: Arc<AtomicU64>, done: Arc<AtomicBool>, secs: u64) {
++    std::thread::spawn(move || {
++        let mut last = progress.load(Ordering::SeqCst);
++        let mut since = Instant::now();
++        loop {
++            std::thread::sleep(Duration::from_millis(100));
++            if done.load(Ordering::SeqCst) {
++                return;
++            }
++            let now = progress.load(Ordering::SeqCst);
++            if now != last {
++                last = now;
++                since = Instant::now();
++            } else if since.elapsed() > Duration::from_secs(secs) {
++                eprintln!("WATCHDOG: no progress for {secs} s, progress counter {now}. gdb backtraces:");
++                let out = std::process::Command::new("gdb")
++                    .args(["-p", &std::process::id().to_string(), "-batch", "-ex", "thread apply all bt"])
++                    .output()
++                    .unwrap();
++                eprintln!("{}", String::from_utf8_lossy(&out.stdout));
++                std::process::abort();
++            }
++        }
++    });
++}
++
++/// T1: a waiter that queues while `lock_entries_unlocked_for_at_least` holds the entry for a moment.
++/// The scan's condition is false for every entry (duration 1 hour), so it locks the first entry, looks at it and
++/// unlocks it while it holds `entries`. A thread that polls `async_lock` for that key with a reactive waker in a
++/// tight loop can start to wait in that moment.
++#[test]
++fn t1_waiter_queues_during_scan_moment() {
++    let secs: u64 = std::env::var("L9_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
++    let map = Arc::new(Map::new());
++    {
++        let mut g = map.blocking_lock(0, SyncLimit::no_limit()).unwrap();
++        g.insert(1);
++    }
++    let stop = Arc::new(AtomicBool::new(false));
++    let progress = Arc::new(AtomicU64::new(0));
++    let done = Arc::new(AtomicBool::new(false));
++    let wakes = Arc::new(AtomicU64::new(0));
++    watchdog(Arc::clone(&progress), Arc::clone(&done), 10);
++    let scanner = {
++        let map = Arc::clone(&map);
++        let stop = Arc::clone(&stop);
++        let progress = Arc::clone(&progress);
++        std::thread::Builder::new()
++            .name("scanner".into())
++            .spawn(move || {
++                let mut n = 0u64;
++                while !stop.load(Ordering::SeqCst) {
++                    let guards: Vec<_> = map
++                        .lock_entries_unlocked_for_at_least(Duration::from_secs(3600))
++                        .collect();
++                    assert!(guards.is_empty());
++                    n += 1;
++                    progress.fetch_add(1, Ordering::SeqCst);
++                }
++                n
++            })
++            .unwrap()
++    };
++    let poller = {
++        let map = Arc::clone(&map);
++        let stop = Arc::clone(&stop);
++        let progress = Arc::clone(&progress);
++        let wakes = Arc::clone(&wakes);
++        std::thread::Builder::new()
++            .name("poller".into())
++            .spawn(move || {
++                let waker = Waker::from(Arc::new(ReactiveWaker {
++                    map: Arc::downgrade(&map),
++                    wakes,
++                }));
++                let mut cx = Context::from_waker(&waker);
++                let (mut pending, mut total) = (0u64, 0u64);
++                while !stop.load(Ordering::SeqCst) {
++                    let mut f = Box::pin(map.async_lock(0, AsyncLimit::no_limit()));
++                    total += 1;
++                    loop {
++                        match f.as_mut().poll(&mut cx) {
++                            Poll::Ready(g) => {
++                                drop(g);
++                                break;
++                            }
++                            Poll::Pending => {
++                                pending += 1;
++                                std::hint::spin_loop();
++                            }
++                        }
++                    }
++                    progress.fetch_add(1, Ordering::SeqCst);
++                }
++                (pending, total)
++            })
++            .unwrap()
++    };
++    std::thread::sleep(Duration::from_secs(secs));
++    stop.store(true, Ordering::SeqCst);
++    let scans = scanner.join().unwrap();
++    let (pending, total) = poller.join().unwrap();
++    done.store(true, Ordering::SeqCst);
++    println!(
++        "T1: {secs} s, scans={scans} lock_requests={total} pending_polls={pending} wakes={}",
++        wakes.load(Ordering::SeqCst)
++    );
++}
++
++/// T2: the same for the eviction scan `_lock_up_to_n_first_unlocked_entries` (through `PrimaryArc::is_locked` and
++/// `try_lock_owned`), on a LockableHashMap. Key 0 has a value; the poller locks key 0 in a loop (hand-polled, with
++/// the reactive waker) and puts the value back; the evictor calls try_lock(1) with a limit of 1, whose on_evict
++/// removes what it gets.
++#[test]
++fn t2_waiter_queues_during_eviction_scan_moment() {
++    use lockable::LockableHashMap;
++    type HMap = LockableHashMap<i64, i64>;
++    struct HWaker {
++        map: std::sync::Weak<HMap>,
++    }
++    impl std::task::Wake for HWaker {
++        fn wake(self: Arc<Self>) {
++            self.wake_by_ref()
++        }
++        fn wake_by_ref(self: &Arc<Self>) {
++            if let Some(map) = self.map.upgrade() {
++                eprintln!(
++                    "waker runs on thread {:?}, calling num_entries_or_locked()",
++                    std::thread::current().name()
++                );
++                let _ = map.num_entries_or_locked();
++            }
++        }
++    }
++    let secs: u64 = std::env::var("L9_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
++    let map = Arc::new(HMap::new());
++    map.blocking_lock(0, SyncLimit::no_limit()).unwrap().insert(1);
++    let stop = Arc::new(AtomicBool::new(false));
++    let progress = Arc::new(AtomicU64::new(0));
++    let done = Arc::new(AtomicBool::new(false));
++    watchdog(Arc::clone(&progress), Arc::clone(&done), 10);
++    let evictor = {
++        let map = Arc::clone(&map);
++        let stop = Arc::clone(&stop);
++        let progress = Arc::clone(&progress);
++        std::thread::Builder::new()
++            .name("evictor".into())
++            .spawn(move || {
++                let (mut n, mut evicted) = (0u64, 0u64);
++                while !stop.load(Ordering::SeqCst) {
++                    let g = map
++                        .try_lock(
++                            1,
++                            SyncLimit::SoftLimit {
++                                max_entries: 1.try_into().unwrap(),
++                                on_evict: |guards: Vec<_>| {
++                                    for mut g in guards {
++                                        lockable::Guard::remove(&mut g);
++                                        evicted += 1;
++                                    }
++                                    Ok::<(), std::convert::Infallible>(())
++                                },
++                            },
++                        )
++                        .unwrap();
++                    drop(g);
++                    n += 1;
++                    progress.fetch_add(1, Ordering::SeqCst);
++                }
++                (n, evicted)
++            })
++            .unwrap()
++    };
++    let poller = {
++        let map = Arc::clone(&map);
++        let stop = Arc::clone(&stop);
++        let progress = Arc::clone(&progress);
++        std::thread::Builder::new()
++            .name("poller".into())
++            .spawn(move || {
++                let waker = Waker::from(Arc::new(HWaker { map: Arc::downgrade(&map) }));
++                let mut cx = Context::from_waker(&waker);
++                let (mut pending, mut total) = (0u64, 0u64);
++                while !stop.load(Ordering::SeqCst) {
++                    let mut f = Box::pin(map.async_lock(0, AsyncLimit::no_limit()));
++                    total += 1;
++                    loop {
++                        match f.as_mut().poll(&mut cx) {
++                            Poll::Ready(g) => {
++                                let mut g = g.unwrap();
++                                g.insert(1);
++                                break;
++                            }
++                            Poll::Pending => {
++                                pending += 1;
++                                std::hint::spin_loop();
++                            }
++                        }
++                    }
++                    progress.fetch_add(1, Ordering::SeqCst);
++                }
++                (pending, total)
++            })
++            .unwrap()
++    };
++    std::thread::sleep(Duration::from_secs(secs));
++    stop.store(true, Ordering::SeqCst);
++    let (scans, evicted) = evictor.join().unwrap();
++    let (pending, total) = poller.join().unwrap();
++    done.store(true, Ordering::SeqCst);
++    println!("T2: {secs} s, evicting try_locks={scans} evicted={evicted} lock_requests={total} pending_polls={pending}");
++}
