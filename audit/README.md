@@ -1,8 +1,30 @@
 # Invariant audit, December 2026
 
-Material behind the audit of the invariants documented on `LockableMapImpl::entries`
-(`src/lockable_map_impl.rs`), taken at commit `5e4e2c2`. Nothing in this folder is compiled as part of
-the crate, and nothing outside this folder was changed.
+Material behind an audit of the invariants documented on `LockableMapImpl::entries`
+(`src/lockable_map_impl.rs:68-97`), taken at commit `5e4e2c2`. The three questions were: is that the right
+set of invariants, does the code keep them, and can a tool check them on CI.
+
+Nothing in this folder is compiled as part of the crate, and nothing outside this folder was changed.
+`Cargo.toml` has no `include` or `exclude`, so if this folder ever gets merged, add `exclude = ["/audit"]`
+to keep it out of the published crate.
+
+| | |
+|---|---|
+| [`proposed-invariants.md`](proposed-invariants.md) | A list of invariants, rules and assumptions that the guarantees do follow from, with what today's comment says about each item and whether the code keeps it. |
+| `repro/` | Three integration tests that show a finding each through the public API. |
+| `fix-lock_all_unlocked.patch` | Candidate fix for the one hang that was found. |
+| `tests-*.patch`, `stress-test.patch`, `fault-injection-sweep.py` | Tests that look at one area each: what the crate assumes about tokio and `futures`, cancellation and streams, panics in user code, the two map backends and the limits, and a stress test. |
+| `model/` | An abstract model of the locking protocol, checked exhaustively with stateright. |
+| `loom-prototype.patch`, `shuttle-prototype.patch`, `miri-prototype.patch` | Three ways to check the real code on CI, as prototypes. |
+| `runtime-invariant-checks-prototype.patch` | Debug-only checks for the rules that `slow_assertions` doesn't check today. |
+| `experiment-scans-skip-referenced-entries.patch` | An experiment about the TODO of invariant 3. Not a fix. |
+| `kani-probe/` | What Kani does with the crate. |
+
+All patches apply to `5e4e2c2` with `git apply`. `Cargo.lock` is not part of them; cargo adds the new
+dev-dependencies on the first build. Several of the test patches contain tests that **fail on purpose**: each
+of them states what a reader of the docs or comments would expect, and fails because the crate does something
+else. The sections below say which. The `l5` to `l9` in file and test names are the numbers that the areas of
+the audit had and mean nothing else.
 
 ## Reproductions
 
@@ -15,17 +37,318 @@ Each file in `repro/` is an integration test that uses only the public API. To r
 | `repro/wakers_run_inside_scans.rs` | The TODO of invariant 3 with real executors: wakers of tokio tasks run while a scan holds the map-wide mutex. Harmless with tokio's wakers; an executor that polls inside `wake()` deadlocks the cache. Run with `--release -- --nocapture`, one test at a time. | The four tests that expect no waker inside a scan fail; the tokio ones print how often it happened, the inline-executor ones hang within a fraction of a second. |
 | `repro/key_with_interior_mutability.rs` | A key whose `Hash`/`Eq` changes through `Guard::key()` makes the guard's cleanup remove the entry of another key, which can then be locked twice. A user error, but one the map does not notice. | Fails with `MUTUAL EXCLUSION BROKEN` without `slow_assertions`; with `--all-features` the invariant-2 check catches it. |
 
-## Patches
+## Candidate fix
 
-All of them apply to `5e4e2c2` with `git apply`. `Cargo.lock` is not part of the patches; cargo adds
-the new dev-dependencies on the first build.
+`fix-lock_all_unlocked.patch`: `lock_all_unlocked` collects what the guards are made of and creates the
+guards after it has released the map-wide mutex, like `_lock_up_to_n_first_unlocked_entries` already does.
+With it, `cargo test --all-features`, `cargo test --no-default-features` and
+`cargo clippy --all-features --all-targets -- -D warnings` pass, and so does the reproduction.
 
-| File | What it is |
+`experiment-scans-skip-referenced-entries.patch` contains the same change plus one that makes both scans skip
+every entry that somebody else has a reference to, which is the simplest way to never unlock an entry under
+`entries` while a lock request may wait for it. It is here to show what that costs: 17 of the 1134 unit tests
+fail with it, 16 that are called `unlocked_entry_that_a_lock_request_has_a_reference_to` and expect the scans
+to return or evict such entries, and `entry_that_gets_locked_right_after_the_scan_found_it_unlocked`.
+
+## Tests
+
+### What the crate assumes about tokio and `futures`
+
+`tests-tokio-and-futures-assumptions.patch` adds `tests/audit_l5_tokio_facts.rs` and
+`src/audit_l5_tests.rs`, with a few `#[cfg(test)]` hooks in the library for the latter.
+
+- `cargo test --all-features --test audit_l5_tokio_facts -- --test-threads=1`: 14 tests that pin the
+  behaviour of `tokio::sync::Mutex` and `FuturesUnordered` that the map relies on (the hand-off to the request
+  that waited longest, the waker being called on the unlocking thread, one `Arc` clone per guard and per lock
+  future, what a dropped lock future does with a lock it was handed, `try_lock` never failing on a free
+  mutex, what `FuturesUnordered` polls and what its `Drop` does if dropping a future panics). They pass with
+  tokio 1.45.0 (the minimum in `Cargo.toml`), 1.53.3 and 1.54.1 (`cargo update -p tokio --precise <version>`),
+  with one fact that is different on purpose: since 1.54, a lock future that gets polled in a task without
+  budget returns `Pending` with the lock taken.
+- `cargo test --all-features --lib audit_l5 -- --test-threads=1 --nocapture`: 5 pass, 3 fail on purpose.
+  The failing ones: two in which a `lock_all_entries` stream that waits for two entries gets dropped and the
+  waker of one of them panics (`FuturesUnordered` then leaks the other futures, their keys stay locked for
+  good and the map isn't poisoned), and one in which a waker that polls its task inline deadlocks a scan.
+- `RUSTFLAGS="--cfg tokio_unstable" cargo test --all-features --lib audit_l5_f3 -- --test-threads=1 --nocapture`:
+  with tokio's `tracing` feature, tokio calls the tracing subscriber from `try_lock` and from unlock, which
+  the map does under `entries`. A subscriber that panics there poisons the map.
+
+### Cancellation and streams
+
+`tests-cancellation-and-streams.patch` adds `src/lockable_map_impl/audit_l6.rs` and four files below it.
+`cargo test --all-features --lib audit_l6:: -- --test-threads=2 --nocapture`: 15 pass, 5 fail on purpose.
+
+- The passing ones include a sweep that drops `async_lock` futures, locking calls with a limit and an async
+  `on_evict`, and `lock_all_entries` streams after every possible number of polls, in 2172 scenarios per map
+  type, and checks after each that no entry stays locked or referenced, that the request behind it got woken
+  exactly once and that the limit still counts right. Two others show a stream that keeps an entry locked
+  that it was handed and hasn't returned yet, and a task that then locks that key and deadlocks with its own
+  stream on a `current_thread` runtime.
+- The failing ones: `try_lock` and `try_lock_async` return `None` for a key that nobody holds while a stream
+  of another thread looks at its entry (four tests, two of them races over two seconds), and a stream returns
+  an entry before it has polled the future it put in last, so a request that came after the stream gets that
+  entry first.
+
+### Panics in user code
+
+`tests-panics-in-user-code.patch` adds `tests/l7_audit.rs` and `examples/l7_fi.rs`.
+
+- `cargo test --test l7_audit -- --test-threads=1`: 2 pass, 6 fail on purpose. The failing ones show what
+  happens when a map call runs while its thread is unwinding from another panic (in a destructor that
+  catches the second panic) and `K::hash` panics under `entries`: std doesn't poison the mutex then, and the
+  map keeps working with an entry without a value that nobody references, or with an LRU node that isn't in
+  its hash map. One shows `K::drop` panicking while a waiting stream gets dropped, which leaves a key locked
+  for good, and one shows that `slow_assertions` turns such a state into an abort of the process.
+- `examples/l7_fi.rs` runs one operation in a child process with a panic injected into the n-th call of
+  `K::hash`, `K::eq`, `K::clone`, `K::drop`, a waker or `on_evict`, and reports whether the map ended up
+  poisoned, consistent, or neither. `fault-injection-sweep.py` drives it through all combinations:
+  `cargo build --example l7_fi && python3 audit/fault-injection-sweep.py target/debug/examples/l7_fi out.txt`.
+  At `5e4e2c2` with default features: 5374 runs in about 30 s. In 2607 the injected call is never reached,
+  2016 end with a poisoned map, 695 with a map that is consistent and not poisoned, 44 are in calls that
+  consume the map, 4 hang and 8 leave the map inconsistent and not poisoned. The 4 hangs are all
+  `lock_entries_unlocked_for_at_least` with `K::clone` panicking on the second or a later entry (the hang of
+  the first reproduction). The 8 others are all a stream being dropped with `K::drop` panicking.
+  With `nested` as a third argument, the operation runs in a destructor while the thread unwinds from
+  another panic, which is where std doesn't poison the mutex.
+
+### The two map backends and the limits
+
+`tests-backends-and-limits.patch` adds three test files that are mounted into the library
+(`src/l8_hashmap_tests.rs`, `src/l8_api_tests.rs`, `src/l8_panic_in_key.rs`) and `tests/l8_limit_claims.rs`.
+Everything in it runs on one thread.
+
+- `cargo test --all-features --lib l8_ -- --nocapture`: 5 pass, in about 6 s. Three of them are randomized
+  comparisons with a small exact model: `HashMapWithInsertionOrder` and the `MapLike` implementation of
+  `lru::LruCache` step by step (same entries at the same addresses, same order of the queue, same eviction
+  order), and the locking API of both map types with and without limits (which entries a call hands to
+  `on_evict`, in which order, when it goes over the limit, what streams and scans return). More steps with
+  `L8_SEEDS=<n> L8_STEPS=<n> L8_BASE=<first seed>`. One test shows that a panic in `K::hash` inside the
+  iterator of the eviction order loses the item of an entry, so that the entry would never be offered for
+  eviction again. Nobody gets to see that, because the same panic poisons `entries`.
+- `cargo test --all-features --test l8_limit_claims -- --nocapture`: 12 pass. They state what a locking call
+  with a limit does when `on_evict` doesn't do what the limit loop needs. If `on_evict` removes the entries
+  but the guards live on after it returns (kept in a `Vec`, or moved into a spawned task), the entries still
+  count, and one locking call hands every unlocked entry of the map to `on_evict`, one per call, and ends
+  above the limit. The others: an `on_evict` that drops the guards without removing anything gets the same
+  entries again and again, a `try_lock` with a limit that doesn't get the lock still evicts, the age of a
+  hash map entry counts from the first lock of its key and not from the insertion of its value, and a
+  `try_lock` that fails still makes the entry the most recently used one.
+
+### Stress test
+
+`stress-test.patch` adds `src/audit_l9_stress.rs`, which `tests/audit_l9_it.rs` runs as an integration test
+(without the `cfg(test)` checks of the crate), and `tests/audit_l9_targeted.rs`.
+
+- `L9_SECS=15 cargo test --release --test audit_l9_it -- --nocapture --test-threads=1` runs plain threads,
+  tasks on a multi-thread runtime and tasks on a current-thread runtime against one map, in rounds with a
+  fresh map and a fresh seed each: all locking calls with and without limits, lock requests and streams that
+  get dropped half-way, scans, guards dropped on other threads, `on_evict` callbacks that remove, keep, fail
+  or panic. It checks that no key has two guards at once, that every guard sees the value that was written
+  last, that no entry is left at the end of a round, and that nothing panics or stops. The header of the file
+  lists the environment variables for the numbers of threads, tasks and keys, the limit and the seed. Over 76
+  runs in 63 minutes with different settings and features (368 million guards, 26 million dropped lock
+  requests, 24 million dropped streams) no check fired. With the second `num_replicas()` check of `_unlock`
+  removed it reports two guards for a key within 20 s if it runs with two keys or more, and not with one.
+- `cargo test --release --test audit_l9_targeted -- --nocapture --test-threads=1`: two loops of two threads
+  each, one for each scan, with a waker that calls `num_entries_or_locked()`. Both **deadlock** within about
+  a second; a watchdog then prints the backtraces of all threads with gdb and aborts the process. In the
+  mixed stress test the same waker (`L9_REACTIVE_WAKER=1`) didn't deadlock in two minutes.
+
+## Tools
+
+Four seeded bugs were used to see what each tool finds. All four are also caught by the crate's existing
+tests, so they show that a tool would notice such a regression, not that it finds something the test suite
+misses.
+
+| | Change |
 |---|---|
-| `fix-lock_all_unlocked.patch` | Candidate fix for the hang above: `lock_all_unlocked` collects what the guards are made of and creates the guards after it has released the map-wide mutex, like `_lock_up_to_n_first_unlocked_entries` already does. With it, `cargo test --all-features`, `cargo test --no-default-features` and `cargo clippy --all-features --all-targets -- -D warnings` pass, and so does the reproduction. |
-| `runtime-invariant-checks-prototype.patch` | Debug-only runtime checks for the invariants that `slow_assertions` does not check today (rules 2A and 2C, invariant 3, no re-entrance on the map-wide mutex, entry identity, guard pairing, exactness of the reference-count decisions), plus a multi-threaded stress test with independent oracles. The checks only record and count; they never panic. |
-| `loom-prototype.patch` | Model checking of the real map code with loom 0.7 behind `--cfg lockable_loom`. Run: `RUSTFLAGS="--cfg lockable_loom" cargo test --release --features slow_assertions --test loom -- --test-threads=1` (26 tests, about 16 s after the build). The four seeded bugs it was measured against are in `loom-mutations/`. |
-| `shuttle-prototype.patch` | Schedule exploration of the real map code with Shuttle 0.9 behind `--cfg shuttle`. Run: `RUSTFLAGS="--cfg shuttle" cargo test --release --lib --all-features` (70 tests, about 20 s after the build). The four seeded bugs are in `mutations/`. |
+| MUT-A | `_unlock` doesn't check `num_replicas()` again after it has locked `entries` |
+| MUT-B | `Drop for EntryHandle` just drops the `ReplicaArc` |
+| MUT-C | `_delete_if_unlocked_none_and_nobody_waiting_for_lock` removes the entry with `num_replicas() <= 2` instead of `== 1` |
+| MUT-D | `async_lock` awaits the lock on a bare `ReplicaArc` instead of one in an `EntryHandle` |
 
-The remaining material (the abstract model, the Miri harness, the tests that pin the tokio behaviour the
-crate relies on, and the proposed invariant list) is added when those runs have finished.
+### loom, on the real code
+
+`loom-prototype.patch`. The map code stays as it is, with the real `tokio::sync::Mutex` and the real `Arc`
+underneath. A facade (`src/utils/sync_loom.rs`, 717 lines, only compiled with `--cfg lockable_loom`) puts a
+loom scheduling point in front of every operation on a reference count and on an entry lock, and makes
+`entries` a loom mutex. loom then goes through every order of these steps for small scenarios
+(`tests/loom.rs`: two threads, three in one; one or two keys).
+
+```
+RUSTFLAGS="--cfg lockable_loom" cargo test --release --features slow_assertions --test loom -- --test-threads=1
+```
+
+At `5e4e2c2`: 26 pass, 1 ignored, about 16 s after a build of under a minute. Three of the 26 are
+`should_panic` tests that document the TODO of invariant 3: loom finds the waker under `entries` in both
+scans by itself. With a seeded bug applied (`loom-mutations/`): MUT-A 15 tests fail, MUT-B 17, MUT-C 18,
+MUT-D 2, most of them within the first ten runs of a model. 24 of the models are explored completely, the
+others up to a preemption bound; all two-thread models also finish without a bound in about 6.5 minutes
+(`LOCKABLE_LOOM_UNBOUNDED=1`, `--skip three_threads_lock_the_same_key`).
+
+What it doesn't cover: anything inside one operation of tokio's mutex, `Arc` or `FuturesUnordered` (each is
+one step, and where the steps are comes from reading tokio 1.54.1), scenarios that nobody wrote, panics and
+poisoning, and code that takes a primitive from `std::sync` or `tokio::sync` directly instead of from
+`crate::utils::sync` (nothing enforces that yet; a clippy `disallowed-types` rule could).
+
+A CI job in the style of `.github/workflows/ci.yml`. Its commands were run locally, the job itself never ran
+on GitHub:
+
+```yaml
+  loom:
+    name: Model tests (loom)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # tests/loom.rs is empty without the cfg, so without RUSTFLAGS this passes with 0 tests
+      - run: cargo test --release --features slow_assertions --test loom -- --test-threads=1
+        env:
+          RUSTFLAGS: --cfg lockable_loom
+          RUST_BACKTRACE: '1'
+          # A failing run of a model prints its steps
+          LOCKABLE_LOOM_TRACE: '1'
+      # The clippy job doesn't see the code behind the cfg
+      - run: cargo clippy --features slow_assertions --lib --test loom -- -D warnings
+        env:
+          RUSTFLAGS: --cfg lockable_loom
+```
+
+### Shuttle, on the real code
+
+`shuttle-prototype.patch`. Same idea with Shuttle 0.9 behind `--cfg shuttle`, with two differences. The entry
+mutex is a 468-line model of tokio's mutex and not tokio's own (shuttle-tokio has no `blocking_lock_owned`),
+pinned to tokio by five conformance tests. And Shuttle samples schedules (random and PCT) for larger
+scenarios, next to a depth-first search that is exhaustive for 18 two-actor tests.
+
+```
+RUSTFLAGS="--cfg shuttle" cargo test --release --lib --all-features
+```
+
+At `5e4e2c2`: 70 pass, 1 ignored, about 20 s. With MUT-A applied, 50 of them fail within a third of a second
+(`mutations/`); the other three seeded bugs fail 51, 51 and 14 tests. A failing schedule can be replayed
+with `LOCKABLE_SHUTTLE_REPLAY`.
+
+### An abstract model, with stateright
+
+`model/` is a standalone cargo project (`lockable-model`), not part of the crate's workspace. It is a
+hand-written transcription of the locking protocol: who holds `entries`, the entries with their lock, queue
+and value, and for each actor where it is in `async_lock`, `try_lock`, a guard's drop, a scan or an eviction.
+Each rule of the protocol can be switched off.
+
+```
+cd audit/model
+cargo test --release --locked                          # 8 tests, under a minute
+cargo test --release --locked -- --include-ignored     # 10 tests, the largest needs 1.3 GiB
+cargo run --release --locked -- matrix                 # what each switched-off rule breaks, and after how many steps
+cargo run --release --locked -- check core 2 1 --mutant MUT-A
+```
+
+The protocol as it is passes every property for up to 3 actors and 2 keys (15 million states), except that
+the scans call a waker under `entries`, which the model finds by itself. Each of the 15 rules that can be
+switched off breaks a property within 1 to 13 steps. The model says nothing about the code: a change of
+`src/lockable_map_impl.rs` that isn't repeated in the model leaves it green. It is what
+`proposed-invariants.md` was checked against.
+
+As a CI job it would be (`working-directory` is where the model lives; not run on GitHub):
+
+```yaml
+  model:
+    name: Model of the locking protocol
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: audit/model
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked -- --include-ignored
+        env:
+          RUST_BACKTRACE: '1'
+      - run: cargo run --release --locked -- matrix
+```
+
+### Runtime checks
+
+`runtime-invariant-checks-prototype.patch` adds debug-only checks for what `slow_assertions` doesn't check
+today: rules 2A and 2C, invariant 3, no second lock of `entries` on the same thread, that an entry that gets
+removed is the one the guard has, that a guard's lock belongs to its entry, and that the decisions taken from
+reference counts are exact. They record and count and never panic; with `LOCKABLE_AUDIT_LOG=<file>` each
+violation becomes a line in that file. The patch comes with a stress test:
+
+```
+AUDIT_STRESS_SECS=20 cargo test --all-features --lib audit_stress -- --nocapture --test-threads=1
+```
+
+Over the crate's unit tests and that stress test the checks saw 47 million clones and drops of
+`ReplicaArc`s, 11.8 million checks of entry identity and 245 million decisions from reference counts without a violation,
+apart from the tests that break a rule on purpose and from invariant 3 in the scans. Invariant 3 is not
+rare there: in 16 seconds of the stress test, a scan unlocked an entry under `entries` about 32,000 times
+while somebody else had a reference to it, and 6 times a waker ran.
+
+### Miri, on the real code
+
+`miri-prototype.patch` adds `tests/schedules.rs` (17 scenarios with two or three threads on one or two keys,
+public API only, no change to the crate), four patches with the seeded bugs and a script that runs them
+(`verification/miri/`), and the CI job below. Miri interprets the real code with the real tokio, picks a
+different thread interleaving for every seed, and reports a deadlock with the backtrace of every thread, where
+a normal test run just hangs. It also reports undefined behaviour and data races in the dependencies.
+
+```
+cargo +nightly miri test --features slow_assertions --test schedules      # one seed, about half a minute
+MIRIFLAGS=-Zmiri-many-seeds=0..32 cargo +nightly miri test --features slow_assertions --test schedules
+verification/miri/run-mutants.sh 2      # the four seeded bugs, two seeds each
+```
+
+At `5e4e2c2`: all 32 seeds pass (17 tests, 3 ignored; about 9 minutes on four busy cores). Each of the four
+seeded bugs fails in every one of 16 seeds. The three ignored tests are the known problems: the hang of the
+first reproduction is reported as a deadlock within 2 s, the waker under `entries` in
+`lock_entries_unlocked_for_at_least` deadlocks in 15 of 32 seeds, and the one in the eviction scan in none of
+64 seeds with the flags of the CI job (5 of 64 with `-Zmiri-preemption-rate=0.004` and without
+`slow_assertions`).
+
+So this is random testing with a very good failure report, not a proof: a schedule that Miri doesn't pick
+isn't checked, and the narrow windows need many seeds. The same file also runs in a normal `cargo test`
+(300 rounds per test, about 2 s) and catches the four seeded bugs there as well, one of them as a hang. The
+crate's own unit tests are too slow for Miri as they are: 743 of the 1134 were run (no report), and about ten
+of them take between 45 seconds and 14 minutes each, because `cfg(test)` checks all entries at every lock of
+`entries`.
+
+The CI job of the patch (not run on GitHub; the nightly toolchain is only needed here):
+
+```yaml
+  miri:
+    name: Miri (tests/schedules.rs, 32 seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      - run: cargo miri test --features slow_assertions --test schedules
+        env:
+          MIRIFLAGS: -Zmiri-many-seeds=0..32
+          RUST_BACKTRACE: '1'
+```
+
+### Tools that don't fit
+
+- **Kani** 0.68.0 (`kani-probe/`, a small cargo project that depends on the crate): it prints "Kani currently
+  does not support concurrency" and treats atomics as sequential code. A harness with `std::thread::spawn`
+  and a single-threaded one that calls `blocking_lock` both crash the Kani compiler
+  (`kani-compiler/src/intrinsics.rs:243`). A single-threaded harness with one `async_lock` compiles and got
+  no verdict within 15 minutes.
+- **Verus, Creusot, Prusti, Aeneas, Flux**: not run. Going by their documentation and the sources of their
+  standard-library specifications (vstd of 2026-12-06, creusot-std 0.16.0), they verify sequential code, or
+  concurrent code that is written against their own atomics and locks. None of them has a specification of
+  `Arc::strong_count`, `std::sync::Mutex` or anything of tokio, which is what the map is made of.
+- **Miri's GenMC mode** would go through all interleavings, but the Miri that rustup installs is built
+  without it ("GenMC is not supported on this target"), and it doesn't support `cargo miri test`.
+- **ThreadSanitizer** builds, and the whole test suite passes without a report. It only sees data races,
+  which safe Rust can't have, and a test that deadlocks on `entries` just hangs under it.

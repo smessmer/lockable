@@ -1,0 +1,1014 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 0ffd0c3..d598f7c 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -88,6 +88,24 @@ jobs:
+       - run: cargo ${{ matrix.command }} ${{ matrix.features }} ${{ matrix.profile }}
+         env:
+           RUST_BACKTRACE: '1'
++  miri:
++    # tests/schedules.rs under Miri: Miri runs the small two- and three-thread scenarios of that
++    # file once per seed, each seed with other thread interleavings, and reports deadlocks (with
++    # the backtrace of every thread), undefined behaviour and data races. This samples schedules,
++    # it doesn't explore all of them. See verification/miri/README.md.
++    name: Miri (tests/schedules.rs, 32 seeds)
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    steps:
++      - uses: actions/checkout@v7
++      - uses: dtolnay/rust-toolchain@nightly
++        with:
++          components: miri
++      - run: cargo miri setup
++      - run: cargo miri test --features slow_assertions --test schedules
++        env:
++          MIRIFLAGS: -Zmiri-many-seeds=0..32
++          RUST_BACKTRACE: '1'
+   bench:
+     name: Run benchmarks once
+     runs-on: ubuntu-latest
+diff --git a/tests/schedules.rs b/tests/schedules.rs
+new file mode 100644
+index 0000000..92ab2af
+--- /dev/null
++++ b/tests/schedules.rs
+@@ -0,0 +1,732 @@
++//! Small scenarios in which two or three threads use the same key of a map at the same time.
++//! They are made for a scheduler that interleaves the threads in many different ways, which is
++//! what Miri does: it picks the thread to run at random and can switch threads after every basic
++//! block, and every seed gives other schedules.
++//!
++//! ```text
++//! MIRIFLAGS="-Zmiri-many-seeds=0..64" cargo +nightly miri test --features slow_assertions --test schedules
++//! ```
++//!
++//! Without Miri they are short stress tests on real threads. Each test runs its scenario [ROUNDS]
++//! times, so that a run with one seed takes more than one schedule.
++//!
++//! What a scenario checks, next to what the map checks itself:
++//! - A key is never locked twice at the same time ([Exclusion]).
++//! - No value gets lost, and a key without value doesn't keep an entry once nobody uses it
++//!   anymore. With the `slow_assertions` feature, the map checks the second part each time it
++//!   locks or unlocks the mutex around its entries.
++//! - Nothing panics: a panic on one of the threads fails the test.
++//! - Nothing deadlocks. Natively, a deadlock makes the test hang. Miri reports it, with the
++//!   backtrace of every thread.
++//! - A waker is never called while the map holds the mutex around its entries: the tasks of
++//!   [InlineTask] use the map in their waker, which deadlocks if the map holds that mutex.
++//!
++//! This is a sample of the schedules, not all of them. A run that passes doesn't show that the
++//! other schedules pass.
++//!
++//! The tests whose names start with `known_issue` fail at the moment. They are ignored and run
++//! with `-- --ignored`.
++
++use futures::executor::block_on;
++use futures::stream::StreamExt;
++#[cfg(feature = "lru")]
++use lockable::LockableLruCache;
++use lockable::{AsyncLimit, InfallibleUnwrap, LockPool, LockableHashMap, SyncLimit};
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Barrier, Condvar, Mutex};
++use std::task::{Context, Poll, Wake, Waker};
++use std::thread;
++
++/// How often each test runs its scenario
++const ROUNDS: usize = if cfg!(miri) { 10 } else { 300 };
++
++type Map = LockableHashMap<i64, i64>;
++
++/// Runs each of `threads` on a thread of its own and waits for all of them. They start together.
++/// Panics if one of them panicked.
++fn run_threads(threads: Vec<Box<dyn FnOnce() + Send + '_>>) {
++    let start = Barrier::new(threads.len());
++    thread::scope(|scope| {
++        for thread in threads {
++            let start = &start;
++            scope.spawn(move || {
++                start.wait();
++                thread();
++            });
++        }
++    });
++}
++
++/// Tells when two threads are in the critical section of a key at the same time
++#[derive(Default)]
++struct Exclusion(AtomicBool);
++
++impl Exclusion {
++    /// Runs `critical_section`. The caller holds the guard of the key while it calls this.
++    fn check<R>(&self, critical_section: impl FnOnce() -> R) -> R {
++        assert!(
++            !self.0.swap(true, Ordering::SeqCst),
++            "Two guards for the same key exist at the same time"
++        );
++        let result = critical_section();
++        assert!(
++            self.0.swap(false, Ordering::SeqCst),
++            "Two guards for the same key exist at the same time"
++        );
++        result
++    }
++}
++
++/// Polls `future` once, with a waker that does nothing
++fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
++    future.poll(&mut Context::from_waker(Waker::noop()))
++}
++
++/// A task without an executor. Whoever calls [InlineTask::poll] polls it, and its waker polls it
++/// right away, on the thread that calls the waker.
++///
++/// Unlocking a key calls the waker of the lock request that is next in line. So if such a task
++/// waits for a key, it goes on in the middle of that unlock. The tasks in this file then unlock
++/// the key again, which locks the mutex around the entries of the map. If the map called the
++/// waker while it held that mutex, the thread deadlocks.
++struct InlineTask {
++    // `None` once the task is done. Only one thread polls at a time, the others wait for this mutex.
++    future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
++    done: Condvar,
++}
++
++impl InlineTask {
++    fn new(future: impl Future<Output = ()> + Send + 'static) -> Arc<Self> {
++        Arc::new(Self {
++            future: Mutex::new(Some(Box::pin(future))),
++            done: Condvar::new(),
++        })
++    }
++
++    fn poll(self: &Arc<Self>) {
++        let mut future = self.future.lock().unwrap();
++        if let Some(pending) = future.as_mut() {
++            let waker = Waker::from(Arc::clone(self));
++            if pending
++                .as_mut()
++                .poll(&mut Context::from_waker(&waker))
++                .is_ready()
++            {
++                *future = None;
++                self.done.notify_all();
++            }
++        }
++    }
++
++    fn is_done(&self) -> bool {
++        self.future.lock().unwrap().is_none()
++    }
++
++    /// Blocks the thread until another thread has finished the task in its waker
++    fn wait_until_done(&self) {
++        let mut future = self.future.lock().unwrap();
++        while future.is_some() {
++            future = self.done.wait(future).unwrap();
++        }
++    }
++}
++
++impl Wake for InlineTask {
++    fn wake(self: Arc<Self>) {
++        self.poll();
++    }
++}
++
++/// A task that locks key 1 of `map` and unlocks it again
++fn task_that_locks_key_1(map: &Arc<Map>) -> Arc<InlineTask> {
++    let map = Arc::clone(map);
++    InlineTask::new(async move {
++        let guard = map
++            .async_lock_owned(1, AsyncLimit::no_limit())
++            .await
++            .infallible_unwrap();
++        drop(guard);
++    })
++}
++
++mod locking_a_key_without_value {
++    use super::*;
++
++    /// Locks key 1, checks that nobody else has it locked, and unlocks it
++    type LockAndUnlock = dyn Fn(&Map, &Exclusion) + Sync;
++
++    fn scenario(lock_and_unlock: [&LockAndUnlock; 2]) {
++        for _ in 0..ROUNDS {
++            let map = Map::new();
++            let exclusion = Exclusion::default();
++            let threads = lock_and_unlock.map(|lock_and_unlock| {
++                let (map, exclusion) = (&map, &exclusion);
++                Box::new(move || {
++                    for _ in 0..2 {
++                        lock_and_unlock(map, exclusion);
++                    }
++                }) as Box<dyn FnOnce() + Send>
++            });
++            run_threads(threads.into());
++            assert_eq!(
++                0,
++                map.num_entries_or_locked(),
++                "The key has no value and nobody has it locked, but it still has an entry"
++            );
++        }
++    }
++
++    fn blocking_lock(map: &Map, exclusion: &Exclusion) {
++        let guard = map
++            .blocking_lock(1, SyncLimit::no_limit())
++            .infallible_unwrap();
++        exclusion.check(|| assert_eq!(None, guard.value()));
++    }
++
++    fn async_lock(map: &Map, exclusion: &Exclusion) {
++        let guard = block_on(map.async_lock(1, AsyncLimit::no_limit())).infallible_unwrap();
++        exclusion.check(|| assert_eq!(None, guard.value()));
++    }
++
++    fn try_lock(map: &Map, exclusion: &Exclusion) {
++        if let Some(guard) = map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap() {
++            exclusion.check(|| assert_eq!(None, guard.value()));
++        }
++    }
++
++    #[test]
++    fn two_blocking_locks() {
++        scenario([&blocking_lock, &blocking_lock]);
++    }
++
++    #[test]
++    fn blocking_lock_and_async_lock() {
++        scenario([&blocking_lock, &async_lock]);
++    }
++
++    #[test]
++    fn two_async_locks() {
++        scenario([&async_lock, &async_lock]);
++    }
++
++    #[test]
++    fn blocking_lock_and_try_lock() {
++        scenario([&blocking_lock, &try_lock]);
++    }
++}
++
++/// Two threads add to the value of a key, and a third one takes the value out of the map.
++/// In the end, every addition is either in the map or was taken out.
++#[test]
++fn three_threads_add_to_a_value_and_take_it() {
++    for _ in 0..ROUNDS {
++        let map = Map::new();
++        let exclusion = Exclusion::default();
++        let taken = Mutex::new(0);
++        run_threads(vec![
++            Box::new(|| {
++                for _ in 0..2 {
++                    let mut guard = map
++                        .blocking_lock(1, SyncLimit::no_limit())
++                        .infallible_unwrap();
++                    exclusion.check(|| *guard.value_or_insert(0) += 1);
++                }
++            }),
++            Box::new(|| {
++                for _ in 0..2 {
++                    let mut guard =
++                        block_on(map.async_lock(1, AsyncLimit::no_limit())).infallible_unwrap();
++                    exclusion.check(|| *guard.value_or_insert(0) += 1);
++                }
++            }),
++            Box::new(|| {
++                for _ in 0..2 {
++                    let mut guard = map
++                        .blocking_lock(1, SyncLimit::no_limit())
++                        .infallible_unwrap();
++                    exclusion.check(|| {
++                        if let Some(value) = guard.remove() {
++                            *taken.lock().unwrap() += value;
++                        }
++                    });
++                }
++            }),
++        ]);
++        let left: Vec<(i64, i64)> = map.into_entries_unordered().collect();
++        assert!(left.len() <= 1, "{left:?}");
++        let left: i64 = left.iter().map(|(_key, value)| value).sum();
++        assert_eq!(
++            4,
++            taken.into_inner().unwrap() + left,
++            "A value got lost, or was there twice"
++        );
++    }
++}
++
++/// One thread locks and unlocks a key without giving it a value while another thread inserts one.
++/// The value must be there in the end, whoever comes first.
++#[test]
++fn value_that_gets_inserted_while_another_thread_unlocks_the_key() {
++    for _ in 0..ROUNDS {
++        let map = Map::new();
++        run_threads(vec![
++            Box::new(|| {
++                for _ in 0..2 {
++                    drop(
++                        map.blocking_lock(1, SyncLimit::no_limit())
++                            .infallible_unwrap(),
++                    );
++                }
++            }),
++            Box::new(|| {
++                map.blocking_lock(1, SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .insert(7);
++            }),
++        ]);
++        assert_eq!(
++            vec![(1, 7)],
++            map.into_entries_unordered().collect::<Vec<_>>(),
++            "The value that was inserted got lost"
++        );
++    }
++}
++
++/// A lock request waits for a key. One thread unlocks the key while another one drops the request.
++mod dropping_a_lock_request_while_the_key_gets_unlocked {
++    use super::*;
++
++    fn async_lock(with_value: bool) {
++        for _ in 0..ROUNDS {
++            let map = Map::new();
++            let mut guard = map
++                .blocking_lock(1, SyncLimit::no_limit())
++                .infallible_unwrap();
++            if with_value {
++                guard.insert(7);
++            }
++            let mut request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
++            assert!(poll_once(request.as_mut()).is_pending());
++
++            run_threads(vec![
++                Box::new(move || drop(guard)),
++                Box::new(move || drop(request)),
++            ]);
++
++            assert_eq!(
++                Vec::from_iter(with_value.then_some((1, 7))),
++                map.into_entries_unordered().collect::<Vec<_>>(),
++            );
++        }
++    }
++
++    #[test]
++    fn async_lock_for_a_key_without_value() {
++        async_lock(false);
++    }
++
++    #[test]
++    fn async_lock_for_a_key_with_value() {
++        async_lock(true);
++    }
++
++    fn lock_all_entries(with_value: bool) {
++        for _ in 0..ROUNDS {
++            let map = Map::new();
++            let mut guard = map
++                .blocking_lock(1, SyncLimit::no_limit())
++                .infallible_unwrap();
++            if with_value {
++                guard.insert(7);
++            }
++            let mut stream = Box::pin(block_on(map.lock_all_entries()));
++            assert!(poll_once(Pin::new(&mut stream.next())).is_pending());
++
++            run_threads(vec![
++                Box::new(move || drop(guard)),
++                Box::new(move || drop(stream)),
++            ]);
++
++            assert_eq!(
++                Vec::from_iter(with_value.then_some((1, 7))),
++                map.into_entries_unordered().collect::<Vec<_>>(),
++            );
++        }
++    }
++
++    #[test]
++    fn lock_all_entries_for_a_key_without_value() {
++        lock_all_entries(false);
++    }
++
++    #[test]
++    fn lock_all_entries_for_a_key_with_value() {
++        lock_all_entries(true);
++    }
++}
++
++/// One thread keeps dropping an `async_lock` request right after that request was handed the lock.
++/// Another thread makes locking calls with a limit, so it looks for entries to evict.
++mod eviction_scan_while_a_lock_request_gets_dropped {
++    use super::*;
++
++    fn scenario(with_value: bool) {
++        for _ in 0..ROUNDS {
++            let map = Map::new();
++            run_threads(vec![
++                Box::new(|| {
++                    for _ in 0..2 {
++                        let mut guard = map
++                            .blocking_lock(1, SyncLimit::no_limit())
++                            .infallible_unwrap();
++                        if with_value {
++                            guard.insert(7);
++                        }
++                        let mut request = Box::pin(map.async_lock(1, AsyncLimit::no_limit()));
++                        assert!(poll_once(request.as_mut()).is_pending());
++                        // The lock goes to the request ...
++                        drop(guard);
++                        // ... which gives up
++                        drop(request);
++                    }
++                }),
++                Box::new(|| {
++                    for _ in 0..3 {
++                        // With an entry for key 1, the map is at its limit, and key 2 needs space
++                        let result = map.try_lock(
++                            2,
++                            SyncLimit::SoftLimit {
++                                max_entries: 1.try_into().unwrap(),
++                                // Keep the entry and give up on locking key 2
++                                on_evict: |_entries| Err::<(), ()>(()),
++                            },
++                        );
++                        drop(result);
++                    }
++                }),
++            ]);
++            assert_eq!(
++                Vec::from_iter(with_value.then_some((1, 7))),
++                map.into_entries_unordered().collect::<Vec<_>>(),
++            );
++        }
++    }
++
++    #[test]
++    fn key_without_value() {
++        scenario(false);
++    }
++
++    #[test]
++    fn key_with_value() {
++        scenario(true);
++    }
++}
++
++/// One thread goes through a `lock_all_entries` stream while another one removes the value of a
++/// key and inserts a new one.
++#[test]
++fn lock_all_entries_while_another_thread_replaces_a_value() {
++    for _ in 0..ROUNDS {
++        let map = Map::new();
++        for key in [1, 2] {
++            map.blocking_lock(key, SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(10 * key);
++        }
++        run_threads(vec![
++            Box::new(|| {
++                let mut seen: Vec<(i64, i64)> = block_on(async {
++                    let stream = map.lock_all_entries().await;
++                    stream
++                        .map(|guard| (*guard.key(), *guard.value().unwrap()))
++                        .collect()
++                        .await
++                });
++                seen.sort();
++                assert!(
++                    [
++                        vec![(2, 20)],
++                        vec![(1, 10), (2, 20)],
++                        vec![(1, 11), (2, 20)]
++                    ]
++                    .contains(&seen),
++                    "{seen:?}"
++                );
++            }),
++            Box::new(|| {
++                let removed = map
++                    .blocking_lock(1, SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .remove();
++                assert_eq!(Some(10), removed);
++                map.blocking_lock(1, SyncLimit::no_limit())
++                    .infallible_unwrap()
++                    .insert(11);
++            }),
++        ]);
++        let mut entries: Vec<(i64, i64)> = map.into_entries_unordered().collect();
++        entries.sort();
++        assert_eq!(vec![(1, 11), (2, 20)], entries);
++    }
++}
++
++/// `try_lock` only fails if somebody holds the key. `lock_entries_unlocked_for_at_least` locks the
++/// entry where it stops for a moment to look at it, and that is not a reason.
++#[cfg(feature = "lru")]
++#[test]
++fn try_lock_while_another_thread_calls_lock_entries_unlocked_for_at_least() {
++    for _ in 0..ROUNDS {
++        let map = LockableLruCache::<i64, i64>::new();
++        map.blocking_lock(1, SyncLimit::no_limit())
++            .infallible_unwrap()
++            .insert(7);
++        run_threads(vec![
++            Box::new(|| {
++                for _ in 0..3 {
++                    let guard = map.try_lock(1, SyncLimit::no_limit()).infallible_unwrap();
++                    assert!(guard.is_some(), "Nobody holds key 1, but try_lock failed");
++                }
++            }),
++            Box::new(|| {
++                for _ in 0..3 {
++                    // Key 1 was unlocked less than a minute ago, so the scan only looks at it
++                    let old_enough = map.lock_entries_unlocked_for_at_least(ONE_MINUTE);
++                    assert_eq!(0, old_enough.count());
++                }
++            }),
++        ]);
++        assert_eq!(
++            vec![(1, 7)],
++            map.into_entries_unordered().collect::<Vec<_>>()
++        );
++    }
++}
++
++/// One thread unlocks a key while a task on another thread starts to wait for it. The unlock calls
++/// the waker of the task, which goes on right there and unlocks the key again.
++mod unlocking_a_key_while_a_task_starts_to_wait_for_it {
++    use super::*;
++
++    fn scenario(with_value: bool) {
++        for _ in 0..ROUNDS {
++            let map = Arc::new(Map::new());
++            let mut guard = map
++                .blocking_lock_owned(1, SyncLimit::no_limit())
++                .infallible_unwrap();
++            if with_value {
++                guard.insert(7);
++            }
++            let task = task_that_locks_key_1(&map);
++
++            run_threads(vec![
++                Box::new(move || drop(guard)),
++                Box::new(|| task.poll()),
++            ]);
++
++            assert!(task.is_done(), "The task never got the lock");
++            let map = Arc::into_inner(map).unwrap();
++            assert_eq!(
++                Vec::from_iter(with_value.then_some((1, 7))),
++                map.into_entries_unordered().collect::<Vec<_>>(),
++            );
++        }
++    }
++
++    #[test]
++    fn key_without_value() {
++        scenario(false);
++    }
++
++    #[test]
++    fn key_with_value() {
++        scenario(true);
++    }
++}
++
++#[test]
++fn lock_pool_with_two_threads() {
++    for _ in 0..ROUNDS {
++        let pool = LockPool::<i64>::new();
++        let exclusion = Exclusion::default();
++        run_threads(vec![
++            Box::new(|| {
++                for _ in 0..2 {
++                    let _guard = pool.blocking_lock(1);
++                    exclusion.check(|| ());
++                }
++            }),
++            Box::new(|| {
++                for _ in 0..2 {
++                    let _guard = block_on(pool.async_lock(1));
++                    exclusion.check(|| ());
++                }
++            }),
++        ]);
++        assert_eq!(0, pool.num_locked());
++    }
++}
++
++#[cfg(feature = "lru")]
++const ONE_MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// A scan locks an entry for a moment to look at it, while it holds the mutex around the entries
++/// of the map. A lock request that looked the entry up before can start to wait for the entry in
++/// that moment. When the scan unlocks the entry, it hands the lock to that request and calls its
++/// waker, still holding the mutex. See the TODO at invariant 3 in `LockableMapImpl`.
++///
++/// These tests fail when the schedule gets there. The tasks use the map in their waker, so the
++/// thread of the scan then locks the mutex a second time and never gets it.
++mod known_issue_scan_calls_a_waker_while_it_holds_the_map_wide_mutex {
++    use super::*;
++
++    /// The scan of `lock_entries_unlocked_for_at_least` stops at the first entry that isn't old
++    /// enough. It has that entry locked while it looks at it.
++    #[cfg(feature = "lru")]
++    #[test]
++    #[ignore = "known issue: a scan calls wakers while it holds the map-wide mutex"]
++    fn lock_entries_unlocked_for_at_least() {
++        for _ in 0..ROUNDS {
++            let map = Arc::new(LockableLruCache::<i64, i64>::new());
++            map.blocking_lock(1, SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(7);
++            run_threads(vec![
++                Box::new(|| {
++                    for _ in 0..4 {
++                        drop(map.lock_entries_unlocked_for_at_least(ONE_MINUTE));
++                    }
++                }),
++                Box::new(|| {
++                    for _ in 0..4 {
++                        let task = InlineTask::new({
++                            let map = Arc::clone(&map);
++                            async move {
++                                let guard = map
++                                    .async_lock_owned(1, AsyncLimit::no_limit())
++                                    .await
++                                    .infallible_unwrap();
++                                drop(guard);
++                            }
++                        });
++                        task.poll();
++                        // If the task isn't done, it found key 1 locked by the scan. The scan
++                        // finishes it when it unlocks key 1.
++                        task.wait_until_done();
++                    }
++                }),
++            ]);
++            assert_eq!(1, map.num_entries_or_locked());
++        }
++    }
++
++    /// The eviction scan of a locking call with a limit checks whether an entry that somebody
++    /// has a reference to is locked, and it locks the entry for a moment to find that out.
++    ///
++    /// Key 1 has a value, so the task of one thread finds its entry in the map, and from then
++    /// until it locks the entry it has a reference to it. The other thread makes locking calls
++    /// with a limit that the map has reached, so each of them scans for an entry to evict.
++    ///
++    /// That moment is much shorter than the one in `lock_entries_unlocked_for_at_least`, and a
++    /// random schedule rarely gets there. With the flags from the top of this file, none of 64
++    /// seeds did. Without `slow_assertions` and with `-Zmiri-preemption-rate=0.004`, 5 of 64 did.
++    #[test]
++    #[ignore = "known issue: a scan calls wakers while it holds the map-wide mutex"]
++    fn locking_call_with_a_limit() {
++        for _ in 0..ROUNDS {
++            let map = Arc::new(Map::new());
++            map.blocking_lock(1, SyncLimit::no_limit())
++                .infallible_unwrap()
++                .insert(7);
++            run_threads(vec![
++                Box::new(|| {
++                    for _ in 0..8 {
++                        // The map is at its limit, and key 2 needs space. Nothing gets evicted.
++                        let result = map.try_lock(
++                            2,
++                            SyncLimit::SoftLimit {
++                                max_entries: 1.try_into().unwrap(),
++                                on_evict: |_entries| Err::<(), ()>(()),
++                            },
++                        );
++                        drop(result);
++                    }
++                }),
++                Box::new(|| {
++                    for _ in 0..4 {
++                        let task = task_that_locks_key_1(&map);
++                        task.poll();
++                        task.wait_until_done();
++                    }
++                }),
++            ]);
++            assert_eq!(1, map.num_entries_or_locked());
++        }
++    }
++}
++
++/// `K::clone` panics inside `lock_entries_unlocked_for_at_least`, at the second entry that is old
++/// enough. The guard of the first one gets dropped while the panic unwinds, which locks the mutex
++/// around the entries of the map. The scan still holds that mutex, so the thread never gets it.
++///
++/// This needs only one thread. Natively the test hangs, Miri reports the deadlock.
++#[cfg(feature = "lru")]
++#[test]
++#[ignore = "known issue: a panic in K::clone during lock_entries_unlocked_for_at_least deadlocks"]
++fn known_issue_panic_in_key_clone_during_lock_entries_unlocked_for_at_least() {
++    use std::hash::{Hash, Hasher};
++    use std::panic::{AssertUnwindSafe, catch_unwind};
++
++    struct Key {
++        id: i64,
++        clone_panics: Arc<AtomicBool>,
++    }
++
++    impl Hash for Key {
++        fn hash<H: Hasher>(&self, state: &mut H) {
++            self.id.hash(state);
++        }
++    }
++
++    impl PartialEq for Key {
++        fn eq(&self, other: &Self) -> bool {
++            self.id == other.id
++        }
++    }
++
++    impl Eq for Key {}
++
++    impl Clone for Key {
++        fn clone(&self) -> Self {
++            if self.clone_panics.load(Ordering::SeqCst) {
++                panic!("The key panicked on purpose");
++            }
++            Self {
++                id: self.id,
++                clone_panics: Arc::clone(&self.clone_panics),
++            }
++        }
++    }
++
++    let map = LockableLruCache::<Key, i64>::new();
++    let second_key_panics = Arc::new(AtomicBool::new(false));
++    for (id, clone_panics) in [
++        (1, Arc::new(AtomicBool::new(false))),
++        (2, Arc::clone(&second_key_panics)),
++    ] {
++        map.blocking_lock(Key { id, clone_panics }, SyncLimit::no_limit())
++            .infallible_unwrap()
++            .insert(7);
++    }
++    second_key_panics.store(true, Ordering::SeqCst);
++
++    // Both entries are old enough, so the scan makes a guard for each, with a clone of the key
++    let result = catch_unwind(AssertUnwindSafe(|| {
++        map.lock_entries_unlocked_for_at_least(std::time::Duration::ZERO)
++            .count()
++    }));
++
++    assert!(result.is_err(), "The panic of the key got lost");
++}
+diff --git a/verification/miri/README.md b/verification/miri/README.md
+new file mode 100644
+index 0000000..7a1c7ab
+--- /dev/null
++++ b/verification/miri/README.md
+@@ -0,0 +1,87 @@
++# Miri for the locking code
++
++`tests/schedules.rs` has small scenarios in which two or three threads use the same key of a map at
++the same time. CI runs them under [Miri](https://github.com/rust-lang/miri) (job `miri` in
++`.github/workflows/ci.yml`):
++
++```text
++MIRIFLAGS="-Zmiri-many-seeds=0..32" cargo +nightly miri test --features slow_assertions --test schedules
++```
++
++## What this checks, and what it doesn't
++
++Miri is an interpreter. It runs the program once per seed, picks the thread to run at random, can
++switch threads after every basic block, and reports
++
++- undefined behaviour and data races, in this crate and in the code of its dependencies (tokio,
++  futures, lru) that the tests run. The crate has no `unsafe` code, so this is about the
++  dependencies;
++- deadlocks: when every thread waits, Miri stops and prints the backtrace of each thread. A native
++  test run just hangs.
++
++Everything about the logic of the crate comes from the assertions: those of the map itself (with
++`slow_assertions`, `EntriesGuard` checks invariant 2 each time `entries` gets locked or unlocked;
++`expect`s in the code) and those of the scenarios (one guard per key at a time, no value gets lost,
++no entry left behind for a key without value, nothing panics). Invariant 3 (no waker runs while
++`entries` is locked) shows up as a deadlock: the tasks of `InlineTask` use the map in their waker.
++
++Each seed is one schedule per round of each scenario. That is a random sample, not all schedules:
++a test that passes doesn't show that the others pass, and a bug that needs a rare interleaving
++can need many seeds (see the numbers below). Miri is not a model checker; its GenMC mode, which
++would be one, is not in the Miri of rustup (see below).
++
++Without Miri, the scenarios are short stress tests on real threads (300 rounds each, about 2
++seconds), and they run with the normal `cargo test`.
++
++## Measured on this crate
++
++Nightly 2026-12-06, a shared 4-core machine (the times are noisy, up to 4x with the load).
++
++- Unmodified code: 16 of 16 seeds pass, about 25 seconds per seed, no undefined behaviour, no data race.
++- Each patch of `mutants/` fails with every one of 16 seeds:
++  - MUT-A: the `expect` "Nobody else removes an entry while we have a [ReplicaArc] for it" fires, and
++    `unlocking_a_key_while_a_task_starts_to_wait_for_it::key_with_value` deadlocks (a waker runs
++    while `entries` is locked).
++  - MUT-B, MUT-D: "Invariant 2 violated" (`slow_assertions`) and other `expect`s of the map.
++  - MUT-C: "We're the only one who has access to this mutex. Locking can't fail." and others.
++- The same scenarios without Miri (`cargo test --test schedules`) also fail on each patch (MUT-A
++  hangs instead of reporting the deadlock).
++- `known_issue_scan_..::lock_entries_unlocked_for_at_least` deadlocks with 15 of 32 seeds;
++  `known_issue_scan_..::locking_call_with_a_limit` with none of 64 seeds with the flags above, and
++  with 5 of 64 without `slow_assertions` and with `-Zmiri-preemption-rate=0.004`.
++- The unit tests (`cargo miri test --all-features --lib`) run under Miri, but slowly: most take
++  about 0.3 seconds, a few take minutes (the checks of `slow_assertions`/`cfg(test)` go over all
++  entries at every lock of `entries`). See the evaluation report.
++
++## Checking that the job finds bugs
++
++`verification/miri/run-mutants.sh [SEEDS]` applies each patch of `verification/miri/mutants/` to a
++copy of the sources and runs the job on it. Each of them has to fail.
++
++| Patch | Bug |
++|-------|-----|
++| MUT-A | `_unlock` takes the fast path on its unsynchronised check alone |
++| MUT-B | `EntryHandle::drop` drops the `ReplicaArc` without locking `entries` (rule 2C) |
++| MUT-C | `_delete_if_unlocked_none_and_nobody_waiting_for_lock` checks `num_replicas() <= 2` instead of `== 1` |
++| MUT-D | `async_lock` waits on the bare `ReplicaArc`, without an `EntryHandle` (rule 2C on cancellation) |
++
++## Known issues
++
++The tests whose names start with `known_issue` are ignored. They fail at the moment:
++
++- `known_issue_scan_calls_a_waker_while_it_holds_the_map_wide_mutex::*`: the TODO at invariant 3.
++  Run them with `-- --ignored known_issue_scan`.
++- `known_issue_panic_in_key_clone_during_lock_entries_unlocked_for_at_least`: one thread, Miri
++  reports the deadlock in about 2 seconds; natively the test hangs.
++
++## ThreadSanitizer and GenMC
++
++- ThreadSanitizer (`RUSTFLAGS=-Zsanitizer=thread cargo +nightly test -Zbuild-std --target
++  x86_64-unknown-linux-gnu --all-features`) builds and the whole test suite passes without a
++  report. It sees data races only, of which safe Rust can't have any in this crate, and it doesn't
++  report the self-deadlocks on `std::sync::Mutex` (futex based) that the known issues cause: those
++  tests just hang. It isn't worth a CI job.
++- Miri's GenMC mode (`-Zmiri-genmc`) would explore all interleavings of a bounded test. The Miri
++  of rustup is built without it ("GenMC is not supported on this target"); it needs Miri built
++  from source with `--features=genmc`, doesn't support `cargo miri test`, and is marked as work in
++  progress with known correctness issues.
+diff --git a/verification/miri/mutants/MUT-A.patch b/verification/miri/mutants/MUT-A.patch
+new file mode 100644
+index 0000000..b323c78
+--- /dev/null
++++ b/verification/miri/mutants/MUT-A.patch
+@@ -0,0 +1,15 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 0442bc9..cd3b8ee 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -662,9 +662,7 @@ where
++         if handle.mutex().num_replicas() == OUR_REFERENCES {
++             #[cfg(test)]
++             run_hook_before_unlock_locks_entries();
++-            if let Some(mut entries) = this._entries_for_drop()
++-                && handle.mutex().num_replicas() == OUR_REFERENCES
++-            {
+++            if let Some(mut entries) = this._entries_for_drop() {
++                 let entry_carries_a_value = guard.value.is_some();
++                 std::mem::drop(guard);
++                 std::mem::drop(handle.mutex.take());
+diff --git a/verification/miri/mutants/MUT-B.patch b/verification/miri/mutants/MUT-B.patch
+new file mode 100644
+index 0000000..4da182d
+--- /dev/null
++++ b/verification/miri/mutants/MUT-B.patch
+@@ -0,0 +1,22 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 0442bc9..3e13335 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -912,16 +912,7 @@ where
++ {
++     #[inline]
++     fn drop(&mut self) {
++-        if let Some(mutex) = self.mutex.take() {
++-            // To fulfill invariant 2C, we get the lock on `entries` first, then drop the [ReplicaArc] and clean up.
++-            if let Some(mut entries) = self.map.borrow()._entries_for_drop() {
++-                LockableMapImpl::_delete_if_unlocked_none_and_nobody_waiting_for_lock(
++-                    &mut entries,
++-                    &self.key,
++-                    mutex,
++-                );
++-            }
++-        }
+++        drop(self.mutex.take());
++     }
++ }
++ 
+diff --git a/verification/miri/mutants/MUT-C.patch b/verification/miri/mutants/MUT-C.patch
+new file mode 100644
+index 0000000..a3346e7
+--- /dev/null
++++ b/verification/miri/mutants/MUT-C.patch
+@@ -0,0 +1,13 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 0442bc9..8c4bac7 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -698,7 +698,7 @@ where
++         // We have a lock on `entries` and invariant 2A ensures that no other threads or tasks can currently
++         // create a [ReplicaArc] for this entry, and a temporary clone can only be made by somebody who has one. This means that
++         // if num_replicas == 1, we know that we are the only ones with a handle to this `Arc` and we can clean it up without race conditions.
++-        if entry.num_replicas() == 1 {
+++        if entry.num_replicas() <= 2 {
++             // Nobody else has the entry locked or waits for it. So locking it can't fail, and unlocking it again
++             // doesn't wake anybody (invariant 3).
++             let locked = entry
+diff --git a/verification/miri/mutants/MUT-D.patch b/verification/miri/mutants/MUT-D.patch
+new file mode 100644
+index 0000000..c699cf8
+--- /dev/null
++++ b/verification/miri/mutants/MUT-D.patch
+@@ -0,0 +1,19 @@
++diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
++index 0442bc9..32afdb4 100644
++--- a/src/lockable_map_impl.rs
+++++ b/src/lockable_map_impl.rs
++@@ -488,12 +488,8 @@ where
++ 
++         match mutex {
++             LoadOrInsertMutexResult::Existing { mutex } => {
++-                // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
++-                // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
++-                let handle = EntryHandle::new(this, key, mutex);
++-                // The following blocks the task until the mutex for this key is acquired.
++-                let guard = handle.mutex().lock_owned().await;
++-                Ok(handle.into_guard(guard))
+++                let guard = mutex.lock_owned().await;
+++                Ok(Self::_make_guard(this, key, mutex, guard))
++             }
++             LoadOrInsertMutexResult::Inserted { mutex, guard } => {
++                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+diff --git a/verification/miri/run-mutants.sh b/verification/miri/run-mutants.sh
+new file mode 100755
+index 0000000..33fe934
+--- /dev/null
++++ b/verification/miri/run-mutants.sh
+@@ -0,0 +1,55 @@
++#!/bin/bash
++# Checks that the Miri job (tests/schedules.rs under Miri, see the `miri` job in .github/workflows/ci.yml)
++# notices bugs in the locking code. Each patch in verification/miri/mutants puts one bug into
++# src/lockable_map_impl.rs. This script applies each of them to a copy of the sources and runs the
++# tests on the copy. They have to fail on each copy.
++#
++# Usage: verification/miri/run-mutants.sh [NUMBER_OF_SEEDS]
++#
++# NUMBER_OF_SEEDS is the number of seeds that Miri tries for each mutant, 4 if it isn't given.
++# Miri stops at the first seed that fails. The script needs a nightly toolchain with the miri
++# component, and it doesn't change anything in the repository.
++set -uo pipefail
++cd "$(dirname "$0")/../.."
++
++SEEDS=${1:-4}
++WORK=$(mktemp -d)
++trap 'rm -rf "$WORK"' EXIT
++
++result=0
++for patch in verification/miri/mutants/*.patch; do
++    name=$(basename "$patch" .patch)
++    copy=$WORK/$name
++    log=$WORK/$name.log
++    mkdir "$copy"
++    cp -r Cargo.toml Cargo.lock README.md src tests benches "$copy/"
++    if ! patch -s -p1 -d "$copy" < "$patch"; then
++        echo "$name: the patch doesn't apply anymore"
++        result=2
++        continue
++    fi
++
++    # Each copy gets a target directory of its own. With a shared one, cargo can take the test
++    # binary of another copy for up to date and run that.
++    (
++        cd "$copy" &&
++            MIRIFLAGS="-Zmiri-many-seeds=0..$SEEDS" CARGO_TARGET_DIR="$WORK/target-$name" \
++                cargo +nightly miri test --features slow_assertions --test schedules
++    ) > "$log" 2>&1
++    exit_code=$?
++
++    if ! grep -q "^running [0-9]* tests" "$log"; then
++        echo "$name: the tests didn't run (exit code $exit_code)"
++        tail -n 20 "$log"
++        result=2
++    elif [ $exit_code -eq 0 ]; then
++        echo "$name: NOT DETECTED with $SEEDS seeds"
++        result=1
++    else
++        failed_tests=$(grep -c "^test .* \.\.\. FAILED" "$log")
++        deadlocks=$(grep -c "^test .* \.\.\. error: the evaluated program deadlocked" "$log")
++        seed=$(grep -m 1 "FAILING SEED" "$log" || true)
++        echo "$name: detected ($seed, $failed_tests failed tests, $deadlocks deadlocks)"
++    fi
++done
++exit $result

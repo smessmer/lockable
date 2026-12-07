@@ -1,0 +1,1921 @@
+diff --git a/src/l8_api_tests.rs b/src/l8_api_tests.rs
+new file mode 100644
+index 0000000..9d918c8
+--- /dev/null
++++ b/src/l8_api_tests.rs
+@@ -0,0 +1,996 @@
++//! L8 audit: single-threaded randomized differential test of the locking API (with and without limits)
++//! against a model of the documented behaviour.
++//!
++//! It runs on [LockableMapImpl] with the two configs, through the same functions that the public types
++//! forward to, so that it can also use the test-only `hold_entry_without_locking_it` (an entry that somebody
++//! has a reference to but that isn't locked) and a mock clock.
++use futures::stream::Stream;
++use std::cell::RefCell;
++use std::collections::{HashMap, VecDeque};
++use std::future::Future;
++use std::num::NonZeroUsize;
++use std::pin::Pin;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::task::{Context, Poll};
++use tokio::time::Duration;
++
++use crate::guard::Guard;
++use crate::limit::{AsyncLimit, SyncLimit};
++use crate::lockable_hash_map::LockableHashMapConfig;
++use crate::lockable_map_impl::{LockableMapConfig, LockableMapImpl};
++use crate::utils::time::MockTime;
++
++type Impl<C> = LockableMapImpl<u8, u64, C>;
++type G<C> = Guard<u8, u64, C, Arc<Impl<C>>>;
++type Waiting<C> = Pin<Box<dyn Future<Output = Result<G<C>, ()>>>>;
++
++static ALL_KEYS: [u8; 256] = {
++    let mut keys = [0u8; 256];
++    let mut i = 0;
++    while i < 256 {
++        keys[i] = i as u8;
++        i += 1;
++    }
++    keys
++};
++
++struct Rng(u64);
++impl Rng {
++    fn new(seed: u64) -> Self {
++        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
++    }
++    fn next(&mut self) -> u64 {
++        let mut x = self.0;
++        x ^= x >> 12;
++        x ^= x << 25;
++        x ^= x >> 27;
++        self.0 = x;
++        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++    fn below(&mut self, n: u64) -> u64 {
++        self.next() % n
++    }
++    fn chance(&mut self, num: u64, den: u64) -> bool {
++        self.below(den) < num
++    }
++}
++
++trait Backend: 'static {
++    type C: LockableMapConfig + Clone + 'static;
++    const IS_LRU: bool;
++    fn config(time: &MockTime) -> Self::C;
++    fn unlocked_for_at_least(
++        map: &Arc<Impl<Self::C>>,
++        time: &MockTime,
++        duration: Duration,
++    ) -> Vec<G<Self::C>>;
++}
++
++struct HashBackend;
++impl Backend for HashBackend {
++    type C = LockableHashMapConfig;
++    const IS_LRU: bool = false;
++    fn config(_time: &MockTime) -> Self::C {
++        LockableHashMapConfig
++    }
++    fn unlocked_for_at_least(
++        _map: &Arc<Impl<Self::C>>,
++        _time: &MockTime,
++        _duration: Duration,
++    ) -> Vec<G<Self::C>> {
++        unreachable!()
++    }
++}
++
++#[cfg(feature = "lru")]
++struct LruBackend;
++#[cfg(feature = "lru")]
++impl Backend for LruBackend {
++    type C = crate::lockable_lru_cache::LockableLruCacheConfig<MockTime>;
++    const IS_LRU: bool = true;
++    fn config(time: &MockTime) -> Self::C {
++        crate::lockable_lru_cache::l8_shims::config(time.clone())
++    }
++    fn unlocked_for_at_least(
++        map: &Arc<Impl<Self::C>>,
++        time: &MockTime,
++        duration: Duration,
++    ) -> Vec<G<Self::C>> {
++        use crate::utils::time::TimeProvider;
++        crate::lockable_lru_cache::l8_shims::unlocked_for_at_least(
++            Arc::clone(map),
++            time.now(),
++            duration,
++        )
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------
++// The model
++// ---------------------------------------------------------------------------------------------------------
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Owner {
++    Free,
++    /// A guard that the test holds
++    Guard,
++    /// A lock future that was handed the lock and hasn't been polled since
++    Waiter(u64),
++}
++
++#[derive(Debug)]
++struct MEntry {
++    value: Option<u64>,
++    owner: Owner,
++    /// The lock futures that wait for the entry, first come first served
++    queue: VecDeque<u64>,
++    /// The number of references from `hold_entry_without_locking_it`
++    refs: usize,
++    /// LRU cache only: the time of the last unlock (or of the insertion of the value)
++    last_unlocked: u64,
++}
++
++struct Model {
++    is_lru: bool,
++    /// LRU cache: least recently used first. Hash map: oldest entry first.
++    order: Vec<u8>,
++    entries: HashMap<u8, MEntry>,
++    now: u64,
++}
++
++impl Model {
++    fn len(&self) -> usize {
++        self.order.len()
++    }
++    fn exists(&self, key: u8) -> bool {
++        self.entries.contains_key(&key)
++    }
++    fn is_locked(&self, key: u8) -> bool {
++        self.entries.get(&key).is_some_and(|e| e.owner != Owner::Free)
++    }
++    fn is_referenced(&self, key: u8) -> bool {
++        let entry = &self.entries[&key];
++        entry.owner != Owner::Free || entry.refs > 0
++    }
++    /// Whether a locking call for `locking` can hand the entry of `key` to `on_evict`
++    fn is_evictable(&self, key: u8, locking: u8) -> bool {
++        let entry = &self.entries[&key];
++        key != locking && entry.owner == Owner::Free && entry.value.is_some()
++    }
++    fn any_evictable(&self, locking: u8) -> bool {
++        self.order.iter().any(|key| self.is_evictable(*key, locking))
++    }
++    /// The entries that `on_evict` gets, in order. `hash_order` is the order of the HashMap, which is where
++    /// the documentation leaves the order open for the hash map ("an entry that another call is about to
++    /// lock or has just unlocked can come after newer ones").
++    fn candidates(&self, locking: u8, num: usize, hash_order: &[u8]) -> Vec<u8> {
++        if self.is_lru {
++            self.order
++                .iter()
++                .copied()
++                .filter(|key| self.is_evictable(*key, locking))
++                .take(num)
++                .collect()
++        } else {
++            let unreferenced = self
++                .order
++                .iter()
++                .copied()
++                .filter(|key| !self.is_referenced(*key) && self.is_evictable(*key, locking));
++            let referenced = hash_order
++                .iter()
++                .copied()
++                .filter(|key| self.is_referenced(*key) && self.is_evictable(*key, locking));
++            unreferenced.chain(referenced).take(num).collect()
++        }
++    }
++    /// A locking call looks `key` up
++    fn lookup(&mut self, key: u8) {
++        if self.exists(key) {
++            if self.is_lru {
++                self.order.retain(|k| *k != key);
++                self.order.push(key);
++            }
++        } else {
++            self.entries.insert(
++                key,
++                MEntry {
++                    value: None,
++                    owner: Owner::Free,
++                    queue: VecDeque::new(),
++                    refs: 0,
++                    last_unlocked: 0,
++                },
++            );
++            self.order.push(key);
++        }
++    }
++    fn set_value(&mut self, key: u8, value: Option<u64>) {
++        let now = self.now;
++        let entry = self.entries.get_mut(&key).unwrap();
++        entry.value = value;
++        if value.is_some() {
++            entry.last_unlocked = now;
++        }
++    }
++    /// Whoever has the lock gives it up. The next lock future in line gets it.
++    fn release(&mut self, key: u8) {
++        let entry = self.entries.get_mut(&key).unwrap();
++        entry.owner = match entry.queue.pop_front() {
++            Some(waiter) => Owner::Waiter(waiter),
++            None => Owner::Free,
++        };
++        self.cleanup(key);
++    }
++    fn drop_guard(&mut self, key: u8) {
++        let now = self.now;
++        let entry = self.entries.get_mut(&key).unwrap();
++        assert_eq!(entry.owner, Owner::Guard);
++        if entry.value.is_some() {
++            entry.last_unlocked = now;
++        }
++        self.release(key);
++    }
++    /// An entry without a value goes away with the last reference to it
++    fn cleanup(&mut self, key: u8) {
++        let entry = &self.entries[&key];
++        if entry.value.is_none() && entry.owner == Owner::Free && entry.refs == 0 {
++            assert!(entry.queue.is_empty());
++            self.entries.remove(&key);
++            self.order.retain(|k| *k != key);
++        }
++    }
++    fn check_consistency(&self) {
++        assert_eq!(self.order.len(), self.entries.len());
++        for (key, entry) in &self.entries {
++            assert!(self.order.contains(key));
++            if entry.owner == Owner::Free {
++                assert!(entry.queue.is_empty());
++                // invariant 2 in terms of the model
++                assert!(entry.value.is_some() || entry.refs > 0);
++            }
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------
++// on_evict
++// ---------------------------------------------------------------------------------------------------------
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Action {
++    /// `Guard::remove`, then drop the guard: what the documentation asks for
++    Remove,
++    /// `Guard::remove`, and the guard outlives `on_evict`
++    KeepRemoved,
++    /// The guard outlives `on_evict`, the entry keeps its value
++    KeepUnchanged,
++    /// Drop the guard without removing the entry
++    DropUnchanged,
++    /// Give the entry a new value and drop the guard
++    Reinsert(u64),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Behaviour {
++    RemoveAll,
++    /// Return an error right away, without removing anything
++    Fail,
++    KeepAllRemoved,
++    KeepAllUnchanged,
++    /// A random action for each entry, and an error from the `max_calls`-th call on (so that it terminates)
++    Mixed { max_calls: usize },
++}
++
++#[derive(Debug)]
++struct EvictCall {
++    keys: Vec<u8>,
++    values: Vec<Option<u64>>,
++    actions: Vec<Action>,
++    /// `keys_with_entries_or_locked` and `num_entries_or_locked` at the start of the call
++    hash_order: Vec<u8>,
++    ok: bool,
++}
++
++fn make_on_evict<C: LockableMapConfig + Clone + 'static>(
++    map: Arc<Impl<C>>,
++    behaviour: Behaviour,
++    seed: u64,
++    calls: Rc<RefCell<Vec<EvictCall>>>,
++    kept: Rc<RefCell<Vec<G<C>>>>,
++) -> impl FnMut(Vec<G<C>>) -> Result<(), ()> + 'static {
++    let mut rng = Rng::new(seed);
++    move |guards: Vec<G<C>>| {
++        // `entries` isn't locked while on_evict runs, so this must work
++        let hash_order = map.keys_with_entries_or_locked();
++        assert_eq!(hash_order.len(), map.num_entries_or_locked());
++        let num_calls_before = calls.borrow().len();
++        let mut call = EvictCall {
++            keys: vec![],
++            values: vec![],
++            actions: vec![],
++            hash_order,
++            ok: true,
++        };
++        let fail = match behaviour {
++            Behaviour::Fail => true,
++            Behaviour::Mixed { max_calls } => num_calls_before + 1 >= max_calls,
++            _ => false,
++        };
++        for mut guard in guards {
++            call.keys.push(*guard.key());
++            call.values.push(guard.value().copied());
++            let action = if fail {
++                Action::DropUnchanged
++            } else {
++                match behaviour {
++                    Behaviour::RemoveAll => Action::Remove,
++                    Behaviour::KeepAllRemoved => Action::KeepRemoved,
++                    Behaviour::KeepAllUnchanged => Action::KeepUnchanged,
++                    Behaviour::Fail => unreachable!(),
++                    Behaviour::Mixed { .. } => match rng.below(8) {
++                        0..=3 => Action::Remove,
++                        4 => Action::KeepRemoved,
++                        5 => Action::KeepUnchanged,
++                        6 => Action::DropUnchanged,
++                        _ => Action::Reinsert(1_000_000 + rng.below(1000)),
++                    },
++                }
++            };
++            call.actions.push(action);
++            match action {
++                Action::Remove => {
++                    guard.remove();
++                }
++                Action::KeepRemoved => {
++                    guard.remove();
++                    kept.borrow_mut().push(guard);
++                }
++                Action::KeepUnchanged => kept.borrow_mut().push(guard),
++                Action::DropUnchanged => {}
++                Action::Reinsert(value) => {
++                    guard.insert(value);
++                }
++            }
++        }
++        call.ok = !fail;
++        calls.borrow_mut().push(call);
++        if fail { Err(()) } else { Ok(()) }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------
++// The harness
++// ---------------------------------------------------------------------------------------------------------
++
++#[derive(Default, Debug)]
++struct Stats {
++    steps: u64,
++    lock_calls: u64,
++    lock_calls_with_limit: u64,
++    on_evict_calls: u64,
++    evicted: u64,
++    evicted_referenced: u64,
++    limit_exceeded: u64,
++    limit_exceeded_without_on_evict: u64,
++    multi_round: u64,
++    errors: u64,
++    try_lock_failed: u64,
++    try_lock_failed_after_eviction: u64,
++    waiters: u64,
++    handoffs_polled: u64,
++    waiters_dropped_with_lock: u64,
++    scans: u64,
++    scan_guards: u64,
++    scan_stopped_early: u64,
++    streams: u64,
++    stream_guards: u64,
++    max_entries_seen: usize,
++}
++
++enum Outcome<C: LockableMapConfig + Clone + 'static> {
++    Locked(G<C>),
++    NotLocked,
++    Waiting(Waiting<C>),
++    Failed,
++}
++
++struct Harness<B: Backend> {
++    map: Arc<Impl<B::C>>,
++    time: MockTime,
++    model: Model,
++    held: HashMap<u8, G<B::C>>,
++    waiters: Vec<(u64, u8, Waiting<B::C>)>,
++    refs: Vec<(u8, Box<dyn std::any::Any>)>,
++    next_waiter: u64,
++    limit_seen: bool,
++    rng: Rng,
++    num_keys: u8,
++    next_value: u64,
++    /// The test keeps one in this many guards that it gets
++    keep_one_in: u64,
++}
++
++fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
++    let waker = futures::task::noop_waker();
++    let mut context = Context::from_waker(&waker);
++    future.poll(&mut context)
++}
++
++impl<B: Backend> Harness<B> {
++    fn new(seed: u64) -> Self {
++        let mut rng = Rng::new(seed);
++        let time = MockTime::default();
++        let num_keys = 2 + rng.below(if seed % 3 == 0 { 30 } else { 9 }) as u8;
++        let keep_one_in = [2, 4, 8, 16][rng.below(4) as usize];
++        Self {
++            map: Arc::new(Impl::<B::C>::new(B::config(&time))),
++            time,
++            model: Model {
++                is_lru: B::IS_LRU,
++                order: vec![],
++                entries: HashMap::new(),
++                now: 0,
++            },
++            held: HashMap::new(),
++            waiters: vec![],
++            refs: vec![],
++            next_waiter: 0,
++            limit_seen: false,
++            rng,
++            num_keys,
++            next_value: 0,
++            keep_one_in,
++        }
++    }
++
++    fn random_key(&mut self) -> u8 {
++        self.rng.below(u64::from(self.num_keys)) as u8
++    }
++
++    fn check(&self, ctx: &str) {
++        self.model.check_consistency();
++        assert_eq!(
++            self.map.num_entries_or_locked(),
++            self.model.len(),
++            "num_entries_or_locked {ctx}"
++        );
++        let keys = self.map.keys_with_entries_or_locked();
++        if B::IS_LRU {
++            assert_eq!(keys, self.model.order, "LRU order {ctx}");
++        } else {
++            let mut keys = keys;
++            keys.sort_unstable();
++            let mut expected = self.model.order.clone();
++            expected.sort_unstable();
++            assert_eq!(keys, expected, "keys {ctx}");
++        }
++    }
++
++    /// What the test does with a guard that it just got: change the value or not, keep the guard or drop it
++    fn got_guard(&mut self, mut guard: G<B::C>, ctx: &str) {
++        let key = *guard.key();
++        {
++            let entry = self.model.entries.get_mut(&key).unwrap();
++            assert_eq!(entry.owner, Owner::Free, "locked a locked entry {ctx}");
++            entry.owner = Owner::Guard;
++            assert_eq!(guard.value().copied(), entry.value, "value {ctx}");
++        }
++        self.use_guard(&mut guard);
++        if self.rng.chance(1, self.keep_one_in) {
++            assert!(self.held.insert(key, guard).is_none());
++        } else {
++            drop(guard);
++            self.model.drop_guard(key);
++        }
++    }
++
++    fn use_guard(&mut self, guard: &mut G<B::C>) {
++        let key = *guard.key();
++        match self.rng.below(4) {
++            0 | 1 => {
++                self.next_value += 1;
++                let old = guard.insert(self.next_value);
++                assert_eq!(old, self.model.entries[&key].value);
++                self.model.set_value(key, Some(self.next_value));
++            }
++            2 => {
++                let old = guard.remove();
++                assert_eq!(old, self.model.entries[&key].value);
++                self.model.set_value(key, None);
++            }
++            _ => {}
++        }
++    }
++
++    fn op_lock(&mut self, stats: &mut Stats, ctx: &str) {
++        let key = self.random_key();
++        let use_limit = self.rng.chance(2, 3);
++        let variant = loop {
++            let variant = self.rng.below(4);
++            // blocking_lock on a locked key would block forever
++            if variant == 0 && self.model.is_locked(key) {
++                continue;
++            }
++            break variant;
++        };
++        let max = 1 + self.rng.below(u64::from(self.num_keys) + 1) as usize;
++        let ctx = &format!("{ctx} lock key={key} limit={use_limit} max={max} variant={variant}");
++        stats.lock_calls += 1;
++
++        let calls = Rc::new(RefCell::new(vec![]));
++        let kept = Rc::new(RefCell::new(vec![]));
++        let map = Arc::clone(&self.map);
++        let outcome: Outcome<B::C> = if use_limit {
++            stats.lock_calls_with_limit += 1;
++            if !self.limit_seen && !B::IS_LRU {
++                // "Entries from before the map's first locking call with a limit count as the oldest ones,
++                // in an arbitrary order": the order of the HashMap at that moment.
++                self.limit_seen = true;
++                let snapshot = self.map.keys_with_entries_or_locked();
++                let mut sorted = snapshot.clone();
++                sorted.sort_unstable();
++                let mut expected = self.model.order.clone();
++                expected.sort_unstable();
++                assert_eq!(sorted, expected, "{ctx}");
++                self.model.order = snapshot;
++            }
++            let behaviour = match self.rng.below(10) {
++                0..=4 => Behaviour::RemoveAll,
++                5 => Behaviour::Fail,
++                6 => Behaviour::KeepAllRemoved,
++                7 => Behaviour::KeepAllUnchanged,
++                _ => Behaviour::Mixed {
++                    max_calls: 1 + self.rng.below(6) as usize,
++                },
++            };
++            let mut on_evict = make_on_evict(
++                Arc::clone(&self.map),
++                behaviour,
++                self.rng.next(),
++                Rc::clone(&calls),
++                Rc::clone(&kept),
++            );
++            let max_entries = NonZeroUsize::new(max).unwrap();
++            match variant {
++                0 => match Impl::<B::C>::blocking_lock(
++                    map,
++                    key,
++                    SyncLimit::SoftLimit {
++                        max_entries,
++                        on_evict,
++                    },
++                ) {
++                    Ok(guard) => Outcome::Locked(guard),
++                    Err(()) => Outcome::Failed,
++                },
++                1 => match Impl::<B::C>::try_lock(
++                    map,
++                    key,
++                    SyncLimit::SoftLimit {
++                        max_entries,
++                        on_evict,
++                    },
++                ) {
++                    Ok(Some(guard)) => Outcome::Locked(guard),
++                    Ok(None) => Outcome::NotLocked,
++                    Err(()) => Outcome::Failed,
++                },
++                2 => {
++                    let future = Impl::<B::C>::try_lock_async(
++                        map,
++                        key,
++                        AsyncLimit::SoftLimit {
++                            max_entries,
++                            on_evict: move |guards| std::future::ready(on_evict(guards)),
++                        },
++                    );
++                    match futures::executor::block_on(future) {
++                        Ok(Some(guard)) => Outcome::Locked(guard),
++                        Ok(None) => Outcome::NotLocked,
++                        Err(()) => Outcome::Failed,
++                    }
++                }
++                _ => {
++                    let mut future: Waiting<B::C> = Box::pin(Impl::<B::C>::async_lock(
++                        map,
++                        key,
++                        AsyncLimit::SoftLimit {
++                            max_entries,
++                            on_evict: move |guards| std::future::ready(on_evict(guards)),
++                        },
++                    ));
++                    match poll_once(future.as_mut()) {
++                        Poll::Ready(Ok(guard)) => Outcome::Locked(guard),
++                        Poll::Ready(Err(())) => Outcome::Failed,
++                        Poll::Pending => Outcome::Waiting(future),
++                    }
++                }
++            }
++        } else {
++            match variant {
++                0 => match Impl::<B::C>::blocking_lock(map, key, SyncLimit::no_limit()) {
++                    Ok(guard) => Outcome::Locked(guard),
++                },
++                1 => match Impl::<B::C>::try_lock(map, key, SyncLimit::no_limit()) {
++                    Ok(Some(guard)) => Outcome::Locked(guard),
++                    Ok(None) => Outcome::NotLocked,
++                },
++                2 => {
++                    let future = Impl::<B::C>::try_lock_async(map, key, AsyncLimit::no_limit());
++                    match futures::executor::block_on(future) {
++                        Ok(Some(guard)) => Outcome::Locked(guard),
++                        Ok(None) => Outcome::NotLocked,
++                    }
++                }
++                _ => {
++                    let mut future: Waiting<B::C> = Box::pin(async move {
++                        match Impl::<B::C>::async_lock(map, key, AsyncLimit::no_limit()).await {
++                            Ok(guard) => Ok(guard),
++                        }
++                    });
++                    match poll_once(future.as_mut()) {
++                        Poll::Ready(Ok(guard)) => Outcome::Locked(guard),
++                        Poll::Ready(Err(())) => unreachable!(),
++                        Poll::Pending => Outcome::Waiting(future),
++                    }
++                }
++            }
++        };
++
++        // Replay the call in the model
++        let calls = calls.take();
++        let mut kept: VecDeque<G<B::C>> = kept.take().into();
++        let mut failed = false;
++        let mut num_calls = 0;
++        if use_limit {
++            loop {
++                let num_new = usize::from(!self.model.exists(key));
++                let over = (self.model.len() + num_new).saturating_sub(max);
++                if over == 0 {
++                    break;
++                }
++                if !self.model.any_evictable(key) {
++                    // The soft limit: nothing to evict, the call goes above the limit
++                    stats.limit_exceeded += 1;
++                    if num_calls == 0 {
++                        stats.limit_exceeded_without_on_evict += 1;
++                    }
++                    break;
++                }
++                let Some(call) = calls.get(num_calls) else {
++                    panic!(
++                        "on_evict was called {} times, but the map is still over the limit and has entries to evict {ctx} order={:?} entries={:?}",
++                        calls.len(),
++                        self.model.order,
++                        self.model.entries
++                    );
++                };
++                num_calls += 1;
++                stats.on_evict_calls += 1;
++                let expected = self.model.candidates(key, over, &call.hash_order);
++                assert_eq!(
++                    call.keys, expected,
++                    "entries given to on_evict (call {num_calls}) {ctx} order={:?} hash_order={:?} entries={:?}",
++                    self.model.order, call.hash_order, self.model.entries
++                );
++                assert_eq!(call.hash_order.len(), self.model.len(), "{ctx}");
++                assert!(!call.keys.contains(&key), "on_evict got the entry that is being locked {ctx}");
++                for ((evicted, value), action) in call.keys.iter().zip(&call.values).zip(&call.actions) {
++                    assert!(value.is_some(), "on_evict got an entry without value {ctx}");
++                    assert_eq!(*value, self.model.entries[evicted].value, "{ctx}");
++                    if self.model.is_referenced(*evicted) {
++                        stats.evicted_referenced += 1;
++                    }
++                    self.model.entries.get_mut(evicted).unwrap().owner = Owner::Guard;
++                    match action {
++                        Action::Remove => {
++                            stats.evicted += 1;
++                            self.model.set_value(*evicted, None);
++                            self.model.drop_guard(*evicted);
++                        }
++                        Action::KeepRemoved => {
++                            self.model.set_value(*evicted, None);
++                            let guard = kept.pop_front().unwrap();
++                            assert_eq!(guard.key(), evicted);
++                            assert!(self.held.insert(*evicted, guard).is_none());
++                        }
++                        Action::KeepUnchanged => {
++                            let guard = kept.pop_front().unwrap();
++                            assert_eq!(guard.key(), evicted);
++                            assert!(self.held.insert(*evicted, guard).is_none());
++                        }
++                        Action::DropUnchanged => self.model.drop_guard(*evicted),
++                        Action::Reinsert(new_value) => {
++                            self.model.set_value(*evicted, Some(*new_value));
++                            self.model.drop_guard(*evicted);
++                        }
++                    }
++                }
++                if !call.ok {
++                    failed = true;
++                    break;
++                }
++            }
++            if num_calls > 1 {
++                stats.multi_round += 1;
++            }
++        }
++        assert_eq!(
++            calls.len(),
++            num_calls,
++            "on_evict was called more often than the model expects {ctx} calls={calls:?} order={:?} entries={:?}",
++            self.model.order,
++            self.model.entries
++        );
++        assert!(kept.is_empty());
++
++        if failed {
++            stats.errors += 1;
++            assert!(matches!(outcome, Outcome::Failed), "{ctx}");
++            return;
++        }
++        let was_locked = self.model.is_locked(key);
++        self.model.lookup(key);
++        match outcome {
++            Outcome::Failed => panic!("the locking call failed but on_evict didn't {ctx}"),
++            Outcome::Locked(guard) => {
++                assert!(!was_locked, "{ctx}");
++                self.got_guard(guard, ctx);
++            }
++            Outcome::NotLocked => {
++                assert!(was_locked, "try_lock failed on an entry that isn't locked {ctx}");
++                assert!(variant == 1 || variant == 2);
++                stats.try_lock_failed += 1;
++                if num_calls > 0 {
++                    stats.try_lock_failed_after_eviction += 1;
++                }
++            }
++            Outcome::Waiting(future) => {
++                assert!(was_locked, "async_lock waits for an entry that isn't locked {ctx}");
++                stats.waiters += 1;
++                let id = self.next_waiter;
++                self.next_waiter += 1;
++                self.model.entries.get_mut(&key).unwrap().queue.push_back(id);
++                self.waiters.push((id, key, future));
++            }
++        }
++    }
++
++    fn op_drop_guard(&mut self, ctx: &str) {
++        if self.held.is_empty() {
++            return;
++        }
++        let index = self.rng.below(self.held.len() as u64) as usize;
++        let key = *self.held.keys().nth(index).unwrap();
++        let mut guard = self.held.remove(&key).unwrap();
++        assert_eq!(guard.value().copied(), self.model.entries[&key].value, "{ctx}");
++        self.use_guard(&mut guard);
++        drop(guard);
++        self.model.drop_guard(key);
++    }
++
++    fn op_poll_waiter(&mut self, stats: &mut Stats, ctx: &str) {
++        if self.waiters.is_empty() {
++            return;
++        }
++        let index = self.rng.below(self.waiters.len() as u64) as usize;
++        let (id, key, _) = self.waiters[index];
++        let has_lock = self.model.entries[&key].owner == Owner::Waiter(id);
++        match poll_once(self.waiters[index].2.as_mut()) {
++            Poll::Ready(Ok(guard)) => {
++                assert!(has_lock, "a lock future got the lock out of turn {ctx}");
++                stats.handoffs_polled += 1;
++                drop(self.waiters.swap_remove(index));
++                self.model.entries.get_mut(&key).unwrap().owner = Owner::Free;
++                self.got_guard(guard, ctx);
++            }
++            Poll::Ready(Err(())) => unreachable!(),
++            Poll::Pending => assert!(!has_lock, "a lock future that has the lock is pending {ctx}"),
++        }
++    }
++
++    fn op_drop_waiter(&mut self, stats: &mut Stats) {
++        if self.waiters.is_empty() {
++            return;
++        }
++        let index = self.rng.below(self.waiters.len() as u64) as usize;
++        let (id, key, future) = self.waiters.swap_remove(index);
++        drop(future);
++        let entry = self.model.entries.get_mut(&key).unwrap();
++        if entry.owner == Owner::Waiter(id) {
++            stats.waiters_dropped_with_lock += 1;
++            self.model.release(key);
++        } else {
++            let before = entry.queue.len();
++            entry.queue.retain(|waiter| *waiter != id);
++            assert_eq!(before, entry.queue.len() + 1);
++        }
++    }
++
++    fn op_hold(&mut self) {
++        let key = self.random_key();
++        // The opaque type that this returns captures the lifetime of the key reference
++        let reference =
++            Impl::<B::C>::hold_entry_without_locking_it(Arc::clone(&self.map), &ALL_KEYS[usize::from(key)]);
++        assert_eq!(reference.is_some(), self.model.exists(key));
++        if let Some(reference) = reference {
++            self.model.entries.get_mut(&key).unwrap().refs += 1;
++            self.refs.push((key, Box::new(reference)));
++        }
++    }
++
++    fn op_drop_ref(&mut self) {
++        if self.refs.is_empty() {
++            return;
++        }
++        let index = self.rng.below(self.refs.len() as u64) as usize;
++        let (key, reference) = self.refs.swap_remove(index);
++        drop(reference);
++        self.model.entries.get_mut(&key).unwrap().refs -= 1;
++        self.model.cleanup(key);
++    }
++
++    fn op_advance_time(&mut self) {
++        let millis = self.rng.below(200);
++        self.time.advance_time(Duration::from_millis(millis));
++        self.model.now += millis;
++    }
++
++    /// LRU cache only: lock_entries_unlocked_for_at_least
++    fn op_scan(&mut self, stats: &mut Stats, ctx: &str) {
++        let millis = self.rng.below(120);
++        stats.scans += 1;
++        let guards = B::unlocked_for_at_least(&self.map, &self.time, Duration::from_millis(millis));
++        // The documented behaviour: from the least recently used entry, skip locked entries, stop at the first
++        // unlocked entry that was unlocked less than `duration` ago.
++        let mut expected = vec![];
++        let mut stopped_early = false;
++        for (position, key) in self.model.order.iter().enumerate() {
++            let entry = &self.model.entries[key];
++            if entry.owner != Owner::Free {
++                continue;
++            }
++            let Some(_value) = entry.value else {
++                // not locked, no value: somebody has a reference to it
++                continue;
++            };
++            if entry.last_unlocked + millis <= self.model.now {
++                expected.push(*key);
++            } else {
++                stopped_early = position + 1 < self.model.order.len();
++                break;
++            }
++        }
++        if stopped_early {
++            stats.scan_stopped_early += 1;
++        }
++        let keys: Vec<u8> = guards.iter().map(|guard| *guard.key()).collect();
++        assert_eq!(keys, expected, "lock_entries_unlocked_for_at_least({millis}ms) {ctx} now={} order={:?} entries={:?}", self.model.now, self.model.order, self.model.entries);
++        stats.scan_guards += guards.len() as u64;
++        for guard in guards {
++            self.got_guard(guard, ctx);
++        }
++    }
++
++    fn op_stream(&mut self, stats: &mut Stats, ctx: &str) {
++        stats.streams += 1;
++        let keys = self.map.keys_with_entries_or_locked();
++        let stream = futures::executor::block_on(Impl::<B::C>::lock_all_entries(Arc::clone(&self.map)));
++        let mut stream = Box::pin(stream);
++        let mut guards = vec![];
++        let waker = futures::task::noop_waker();
++        let mut context = Context::from_waker(&waker);
++        let finished = loop {
++            match stream.as_mut().poll_next(&mut context) {
++                Poll::Ready(Some(guard)) => guards.push(guard),
++                Poll::Ready(None) => break true,
++                Poll::Pending => break false,
++            }
++        };
++        // The stream gives up waiting for the locked entries
++        drop(stream);
++        let expected: Vec<u8> = keys
++            .iter()
++            .copied()
++            .filter(|key| {
++                let entry = &self.model.entries[key];
++                entry.owner == Owner::Free && entry.value.is_some()
++            })
++            .collect();
++        let got: Vec<u8> = guards.iter().map(|guard| *guard.key()).collect();
++        assert_eq!(got, expected, "lock_all_entries {ctx}");
++        let any_locked = keys.iter().any(|key| self.model.is_locked(*key));
++        assert_eq!(finished, !any_locked, "lock_all_entries end {ctx}");
++        stats.stream_guards += guards.len() as u64;
++        for guard in guards {
++            self.got_guard(guard, ctx);
++        }
++    }
++
++    fn run(mut self, seed: u64, steps: u64, stats: &mut Stats) {
++        for step in 0..steps {
++            stats.steps += 1;
++            let ctx = format!("seed={seed} step={step}");
++            match self.rng.below(24) {
++                0..=8 => self.op_lock(stats, &ctx),
++                9..=12 => self.op_drop_guard(&ctx),
++                13 | 14 => self.op_poll_waiter(stats, &ctx),
++                15 => self.op_drop_waiter(stats),
++                16 | 17 => self.op_hold(),
++                18 | 19 => self.op_drop_ref(),
++                20 => self.op_advance_time(),
++                21 => {
++                    if B::IS_LRU {
++                        self.op_scan(stats, &ctx)
++                    } else {
++                        self.op_advance_time()
++                    }
++                }
++                22 => self.op_stream(stats, &ctx),
++                _ => self.op_advance_time(),
++            }
++            stats.max_entries_seen = stats.max_entries_seen.max(self.model.len());
++            self.check(&ctx);
++        }
++        // Give everything up, in a random order
++        while !(self.held.is_empty() && self.waiters.is_empty() && self.refs.is_empty()) {
++            match self.rng.below(3) {
++                0 => self.op_drop_guard("teardown"),
++                1 => self.op_drop_waiter(stats),
++                _ => self.op_drop_ref(),
++            }
++            self.check(&format!("seed={seed} teardown"));
++        }
++        let Harness { map, model, .. } = self;
++        let map = Arc::try_unwrap(map).ok().expect("nothing has a reference to the map anymore");
++        let entries: Vec<(u8, u64)> = map
++            .into_entries_unordered()
++            .map(|(key, value)| (key, *B::C::borrow_value(&value)))
++            .collect();
++        let expected_in_order: Vec<(u8, u64)> = model
++            .order
++            .iter()
++            .map(|key| (*key, model.entries[key].value.unwrap()))
++            .collect();
++        if B::IS_LRU {
++            assert_eq!(entries, expected_in_order, "seed={seed} into_entries_unordered (LRU first)");
++        } else {
++            let mut entries = entries;
++            entries.sort_unstable();
++            let mut expected = expected_in_order;
++            expected.sort_unstable();
++            assert_eq!(entries, expected, "seed={seed} into_entries_unordered");
++        }
++    }
++}
++
++fn env(name: &str, default: u64) -> u64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(default)
++}
++
++fn run_differential<B: Backend>(name: &str) {
++    let seeds = env("L8_SEEDS", 300);
++    let steps = env("L8_STEPS", 1000);
++    let base = env("L8_BASE", 0);
++    let mut stats = Stats::default();
++    for seed in base..base + seeds {
++        Harness::<B>::new(seed).run(seed, steps, &mut stats);
++    }
++    println!("L8 api differential {name}: {stats:?}");
++}
++
++#[test]
++fn l8_api_differential_hash_map() {
++    run_differential::<HashBackend>("LockableHashMap");
++}
++
++#[cfg(feature = "lru")]
++#[test]
++fn l8_api_differential_lru_cache() {
++    run_differential::<LruBackend>("LockableLruCache");
++}
+diff --git a/src/l8_hashmap_tests.rs b/src/l8_hashmap_tests.rs
+new file mode 100644
+index 0000000..b2cf617
+--- /dev/null
++++ b/src/l8_hashmap_tests.rs
+@@ -0,0 +1,516 @@
++//! L8 audit: randomized differential tests of the two [MapLike] implementations against exact reference models.
++//!
++//! The sequences of calls follow what [LockableMapImpl] does: an entry is only removed when nobody but the
++//! remover has a reference to it (the remover either dropped its replica before the call, like `_unlock`, or
++//! still has it and drops it right after, like `_delete_if_unlocked_none_and_nobody_waiting_for_lock`).
++use super::*;
++use crate::utils::primary_arc::ReplicaArc;
++use std::collections::HashMap as StdMap;
++
++type Map = HashMapWithInsertionOrder<u8, u64>;
++type Rep = ReplicaArc<Mutex<EntryValue<u64>>>;
++
++pub(crate) struct Rng(pub u64);
++impl Rng {
++    pub fn new(seed: u64) -> Self {
++        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
++    }
++    pub fn next(&mut self) -> u64 {
++        // xorshift64*
++        let mut x = self.0;
++        x ^= x >> 12;
++        x ^= x << 25;
++        x ^= x >> 27;
++        self.0 = x;
++        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++    pub fn below(&mut self, n: u64) -> u64 {
++        self.next() % n
++    }
++    pub fn chance(&mut self, num: u64, den: u64) -> bool {
++        self.below(den) < num
++    }
++}
++
++fn addr_of(e: &Entry<u64>) -> usize {
++    e.as_ptr() as usize
++}
++
++struct Model {
++    next_id: u64,
++    /// key -> (id of its entry, address of its entry)
++    entries: StdMap<u8, (u64, usize)>,
++    /// What `insertion_order` must contain, item by item: (key, id of the entry the item was made for)
++    queue: Option<VecDeque<(u8, u64)>>,
++    num_retains: u64,
++}
++
++impl Model {
++    fn is_live(&self, item: &(u8, u64)) -> bool {
++        self.entries.get(&item.0).is_some_and(|e| e.0 == item.1)
++    }
++
++    /// The documented behaviour of remove: the stale items at the two ends go, and all of them go if there
++    /// are more than `2 * entries + MAX_EXTRA_STALE_ITEMS` items.
++    fn remove(&mut self, key: u8) {
++        self.entries.remove(&key).expect("model has the entry");
++        if let Some(mut queue) = self.queue.take() {
++            while queue.back().is_some_and(|item| !self.is_live(item)) {
++                queue.pop_back();
++            }
++            while queue.front().is_some_and(|item| !self.is_live(item)) {
++                queue.pop_front();
++            }
++            if queue.len() > 2 * self.entries.len() + MAX_EXTRA_STALE_ITEMS {
++                queue.retain(|item| self.is_live(item));
++                self.num_retains += 1;
++            }
++            self.queue = Some(queue);
++        }
++    }
++}
++
++struct Holder {
++    key: u8,
++    _rep: Rep,
++}
++
++fn num_holders(holders: &[Holder], key: u8) -> usize {
++    holders.iter().filter(|h| h.key == key).count()
++}
++
++fn check(map: &Map, model: &Model, holders: &[Holder], taken: &[u8], num_keys: u8, ctx: &str) {
++    map.assert_invariant();
++    assert_eq!(map.len(), model.entries.len(), "len {ctx}");
++    assert_eq!(map.iter().count(), model.entries.len(), "iter {ctx}");
++    for key in 0..num_keys {
++        match (map.peek(&key), model.entries.get(&key)) {
++            (None, None) => {}
++            (Some(entry), Some((_id, addr))) => {
++                assert_eq!(addr_of(entry), *addr, "entry was replaced {ctx}");
++                assert_eq!(
++                    entry.num_replicas(),
++                    num_holders(holders, key) + taken.iter().filter(|k| **k == key).count(),
++                    "replicas {ctx}"
++                );
++            }
++            (real, model) => panic!(
++                "key {key}: real {} model {} {ctx}",
++                real.is_some(),
++                model.is_some()
++            ),
++        }
++    }
++    assert_eq!(
++        map.insertion_order.is_some(),
++        model.queue.is_some(),
++        "tracking {ctx}"
++    );
++    if let (Some(real), Some(expected)) = (&map.insertion_order, &model.queue) {
++        let real_keys: Vec<u8> = real.iter().map(|item| item.0).collect();
++        let expected_keys: Vec<u8> = expected.iter().map(|item| item.0).collect();
++        assert_eq!(real_keys, expected_keys, "queue keys {ctx}");
++        for (real_item, expected_item) in real.iter().zip(expected.iter()) {
++            let live = model.is_live(expected_item);
++            assert_eq!(real_item.1.is_alive(), live, "queue liveness {ctx}");
++            if live {
++                let entry = map.peek(&real_item.0).unwrap();
++                assert!(
++                    real_item.1.points_to(entry),
++                    "live item doesn't point to the entry {ctx}"
++                );
++            }
++        }
++        // Unstated invariant: the items at the two ends are never stale (so an empty map has an empty queue)
++        if let Some(front) = real.front() {
++            assert!(front.1.is_alive(), "stale item at the front {ctx}");
++        }
++        if let Some(back) = real.back() {
++            assert!(back.1.is_alive(), "stale item at the back {ctx}");
++        }
++        assert!(real.len() <= 2 * map.len() + MAX_EXTRA_STALE_ITEMS, "bound {ctx}");
++        if map.len() == 0 {
++            assert!(real.is_empty(), "empty map with a non-empty queue {ctx}");
++        }
++    }
++}
++
++/// Removes the entry of `key` the way the concurrent layer does it. `own` is the replica of the remover, if it
++/// still has one during the call (as `_delete_if_unlocked_none_and_nobody_waiting_for_lock` does).
++fn remove_entry(map: &mut Map, model: &mut Model, key: u8, own: Option<Rep>) {
++    let addr = model.entries[&key].1;
++    let removed = map.remove(&key).expect("the map has the entry");
++    assert_eq!(addr_of(&removed), addr);
++    assert_eq!(removed.num_replicas(), usize::from(own.is_some()));
++    drop(removed);
++    drop(own);
++    model.remove(key);
++}
++
++pub(crate) struct Stats {
++    pub steps: u64,
++    pub inserts: u64,
++    pub removes: u64,
++    pub iterations: u64,
++    pub yields_phase1: u64,
++    pub yields_phase2: u64,
++    pub stale_dropped_by_iter: u64,
++    pub max_stale: usize,
++    pub retains: u64,
++}
++
++fn run_seed(seed: u64, steps: u64, stats: &mut Stats) {
++    let mut rng = Rng::new(seed);
++    let key_range = if rng.chance(1, 4) { 60 } else { 12 };
++    let num_keys = 1 + rng.below(key_range) as u8;
++    // Some seeds never track, some track from the start, some start in the middle
++    let track_at = match rng.below(4) {
++        0 => u64::MAX,
++        1 => 0,
++        _ => rng.below(steps / 2 + 1),
++    };
++    let weight_remove = 1 + rng.below(4) * (1 + rng.below(3));
++    let weight_hold = rng.below(4);
++    // How often eviction_order gets called: in some seeds rarely, so that stale items pile up
++    let iter_gate = [1, 1, 20, 200][rng.below(4) as usize];
++    let mut map = Map::new();
++    let mut model = Model {
++        next_id: 0,
++        entries: StdMap::new(),
++        queue: None,
++        num_retains: 0,
++    };
++    let mut holders: Vec<Holder> = vec![];
++
++    for step in 0..steps {
++        stats.steps += 1;
++        let ctx = format!("seed={seed} step={step}");
++        if step >= track_at && (model.queue.is_none() || rng.chance(1, 8)) {
++            // The first call starts the bookkeeping, the others must not change anything
++            map.track_eviction_order();
++            if model.queue.is_none() {
++                let order = map.entries.keys().map(|key| (*key, model.entries[key].0));
++                model.queue = Some(order.collect());
++            }
++        }
++        let key = rng.below(u64::from(num_keys)) as u8;
++        match rng.below(8 + weight_remove + weight_hold) {
++            0..=2 => {
++                // A locking call looks the key up
++                let (inserted, entry) = match map.get_or_insert_none(&key) {
++                    GetOrInsertNoneResult::Inserted(entry) => (true, entry),
++                    GetOrInsertNoneResult::Existing(entry) => (false, entry),
++                };
++                let addr = addr_of(entry);
++                let rep = PrimaryArc::clone(entry);
++                if inserted {
++                    stats.inserts += 1;
++                    assert!(!model.entries.contains_key(&key), "Inserted an existing key {ctx}");
++                    assert!(
++                        !model.entries.values().any(|e| e.1 == addr),
++                        "address of a live entry reused {ctx}"
++                    );
++                    let id = model.next_id;
++                    model.next_id += 1;
++                    model.entries.insert(key, (id, addr));
++                    if let Some(queue) = &mut model.queue {
++                        queue.push_back((key, id));
++                    }
++                } else {
++                    assert_eq!(model.entries.get(&key).map(|e| e.1), Some(addr), "Existing {ctx}");
++                }
++                if rng.chance(weight_hold, 5) {
++                    holders.push(Holder { key, _rep: rep });
++                } else if inserted && rng.chance(1, 3) {
++                    // Locked and unlocked without getting a value: 2C removes it right away
++                    if num_holders(&holders, key) == 0 {
++                        remove_entry(&mut map, &mut model, key, Some(rep));
++                    }
++                }
++            }
++            3 | 4 => {
++                // Somebody drops its reference, and removes the entry if it was the last one (sometimes)
++                if !holders.is_empty() {
++                    let index = rng.below(holders.len() as u64) as usize;
++                    let holder = holders.swap_remove(index);
++                    if num_holders(&holders, holder.key) == 0 && rng.chance(1, 2) {
++                        stats.removes += 1;
++                        if rng.chance(1, 2) {
++                            remove_entry(&mut map, &mut model, holder.key, Some(holder._rep));
++                        } else {
++                            drop(holder._rep);
++                            remove_entry(&mut map, &mut model, holder.key, None);
++                        }
++                    }
++                }
++            }
++            5 => {
++                let _ = map.peek(&key);
++                let _ = map.iter().count();
++            }
++            6 | 7 => {
++                // eviction_order, consumed not at all, partly or fully. The caller takes references to some
++                // of the entries it gets, like the eviction scan that locks them.
++                let Some(model_queue) = model.queue.clone() else {
++                    continue;
++                };
++                if !rng.chance(1, iter_gate) {
++                    continue;
++                }
++                stats.iterations += 1;
++                let max_yields = match rng.below(4) {
++                    0 => 0,
++                    1 => usize::MAX,
++                    _ => rng.below(model.entries.len() as u64 + 3) as usize,
++                };
++                let take_chance = rng.below(5);
++                // Expected first phase: the unreferenced entries in the order of the queue
++                let expected_phase1: Vec<(usize, u8)> = model_queue
++                    .iter()
++                    .enumerate()
++                    .filter(|(_index, item)| model.is_live(item) && num_holders(&holders, item.0) == 0)
++                    .map(|(index, item)| (index, item.0))
++                    .collect();
++                let mut yielded: Vec<u8> = vec![];
++                let mut taken: Vec<(u8, Rep)> = vec![];
++                let mut exhausted = false;
++                {
++                    let mut iter = map.eviction_order();
++                    while yielded.len() < max_yields {
++                        let Some((key, entry)) = iter.next() else {
++                            exhausted = true;
++                            // A finished iterator stays finished
++                            assert!(iter.next().is_none());
++                            break;
++                        };
++                        assert_eq!(
++                            model.entries.get(key).map(|e| e.1),
++                            Some(addr_of(entry)),
++                            "yielded something that isn't an entry {ctx}"
++                        );
++                        yielded.push(*key);
++                        if rng.chance(take_chance, 4) {
++                            taken.push((*key, PrimaryArc::clone(entry)));
++                        }
++                    }
++                }
++                let num_phase1 = yielded.len().min(expected_phase1.len());
++                let expected_keys: Vec<u8> = expected_phase1.iter().map(|e| e.1).collect();
++                assert_eq!(&yielded[..num_phase1], &expected_keys[..num_phase1], "phase 1 {ctx}");
++                stats.yields_phase1 += num_phase1 as u64;
++                let phase1_complete = yielded.len() > expected_phase1.len() || exhausted;
++                // The queue afterwards: the stale items that the iterator got to are gone, the rest is unchanged
++                let num_visited = if phase1_complete {
++                    model_queue.len()
++                } else if num_phase1 == 0 {
++                    0
++                } else {
++                    expected_phase1[num_phase1 - 1].0 + 1
++                };
++                let new_queue: VecDeque<(u8, u64)> = model_queue
++                    .iter()
++                    .enumerate()
++                    .filter(|(index, item)| *index >= num_visited || model.is_live(item))
++                    .map(|(_index, item)| *item)
++                    .collect();
++                stats.stale_dropped_by_iter += (model_queue.len() - new_queue.len()) as u64;
++                model.queue = Some(new_queue);
++                if phase1_complete {
++                    // Second phase: the referenced entries in the order of the HashMap. That includes the
++                    // ones that the caller took a reference to in the first phase.
++                    let expected_phase2: Vec<u8> = map
++                        .entries
++                        .keys()
++                        .copied()
++                        .filter(|key| {
++                            num_holders(&holders, *key) > 0 || taken.iter().any(|t| t.0 == *key)
++                        })
++                        .collect();
++                    let phase2 = &yielded[expected_phase1.len()..];
++                    assert_eq!(phase2, &expected_phase2[..phase2.len()], "phase 2 {ctx}");
++                    if exhausted {
++                        assert_eq!(phase2.len(), expected_phase2.len(), "phase 2 incomplete {ctx}");
++                    }
++                    stats.yields_phase2 += phase2.len() as u64;
++                }
++                let taken_keys: Vec<u8> = taken.iter().map(|t| t.0).collect();
++                check(&map, &model, &holders, &taken_keys, num_keys, &ctx);
++                // What the caller does with the entries it took: evict them, keep the reference, or drop it
++                for (key, rep) in taken {
++                    match rng.below(3) {
++                        0 => holders.push(Holder { key, _rep: rep }),
++                        1 => drop(rep),
++                        _ => {
++                            let entry = map.peek(&key).unwrap();
++                            if entry.num_replicas() == 1 {
++                                stats.removes += 1;
++                                remove_entry(&mut map, &mut model, key, Some(rep));
++                            } else {
++                                drop(rep);
++                            }
++                        }
++                    }
++                }
++            }
++            n if n < 8 + weight_remove => {
++                // Remove an entry that nobody has a reference to (an eviction, after the guard was dropped)
++                if model.entries.contains_key(&key) && num_holders(&holders, key) == 0 {
++                    stats.removes += 1;
++                    remove_entry(&mut map, &mut model, key, None);
++                }
++            }
++            _ => {
++                // Somebody gets a reference to an existing entry (peek + clone, like the lock_all_entries stream)
++                if let Some(entry) = map.peek(&key) {
++                    holders.push(Holder { key, _rep: PrimaryArc::clone(entry) });
++                }
++            }
++        }
++        check(&map, &model, &holders, &[], num_keys, &ctx);
++        if let Some(queue) = &model.queue {
++            let stale = queue.len() - model.entries.len();
++            stats.max_stale = stats.max_stale.max(stale);
++        }
++    }
++    stats.retains += model.num_retains;
++    drop(holders);
++    // into_iter returns every entry once
++    let mut keys: Vec<u8> = map.into_iter().map(|(key, _entry)| key).collect();
++    keys.sort_unstable();
++    let mut expected: Vec<u8> = model.entries.keys().copied().collect();
++    expected.sort_unstable();
++    assert_eq!(keys, expected);
++}
++
++fn env(name: &str, default: u64) -> u64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(default)
++}
++
++#[test]
++fn l8_hashmap_with_insertion_order_differential() {
++    let seeds = env("L8_SEEDS", 200);
++    let steps = env("L8_STEPS", 2000);
++    let base = env("L8_BASE", 0);
++    let mut stats = Stats {
++        steps: 0,
++        inserts: 0,
++        removes: 0,
++        iterations: 0,
++        yields_phase1: 0,
++        yields_phase2: 0,
++        stale_dropped_by_iter: 0,
++        max_stale: 0,
++        retains: 0,
++    };
++    for seed in base..base + seeds {
++        run_seed(seed, steps, &mut stats);
++    }
++    println!(
++        "L8 hashmap differential: steps={} inserts={} removes={} eviction_order calls={} phase1 yields={} phase2 yields={} stale items dropped by the iterator={} max stale items={} retains={}",
++        stats.steps,
++        stats.inserts,
++        stats.removes,
++        stats.iterations,
++        stats.yields_phase1,
++        stats.yields_phase2,
++        stats.stale_dropped_by_iter,
++        stats.max_stale,
++        stats.retains
++    );
++}
++
++#[cfg(feature = "lru")]
++mod lru_backend {
++    use super::*;
++    use lru::LruCache;
++
++    type Lru = LruCache<u8, Entry<u64>>;
++
++    fn check(map: &Lru, order: &[(u8, usize)], ctx: &str) {
++        assert_eq!(MapLike::len(map), order.len(), "len {ctx}");
++        let real: Vec<(u8, usize)> = MapLike::iter(map)
++            .map(|(key, entry)| (*key, addr_of(entry)))
++            .collect();
++        assert_eq!(real, order, "iter is LRU -> MRU with unchanged entries {ctx}");
++    }
++
++    #[test]
++    fn l8_lru_cache_maplike_differential() {
++        let seeds = env("L8_SEEDS", 200);
++        let steps = env("L8_STEPS", 2000);
++        let mut num_steps = 0u64;
++        for seed in 0..seeds {
++            let mut rng = Rng::new(seed);
++            let num_keys = 1 + rng.below(40) as u8;
++            let mut map: Lru = MapLike::new();
++            // LRU -> MRU
++            let mut order: Vec<(u8, usize)> = vec![];
++            let mut holders: Vec<Holder> = vec![];
++            for step in 0..steps {
++                num_steps += 1;
++                let ctx = format!("seed={seed} step={step}");
++                let key = rng.below(u64::from(num_keys)) as u8;
++                match rng.below(8) {
++                    0..=2 => {
++                        let (inserted, entry) = match map.get_or_insert_none(&key) {
++                            GetOrInsertNoneResult::Inserted(entry) => (true, entry),
++                            GetOrInsertNoneResult::Existing(entry) => (false, entry),
++                        };
++                        let addr = addr_of(entry);
++                        let position = order.iter().position(|e| e.0 == key);
++                        assert_eq!(inserted, position.is_none(), "{ctx}");
++                        if let Some(position) = position {
++                            assert_eq!(order[position].1, addr, "entry replaced {ctx}");
++                            order.remove(position);
++                        } else {
++                            assert_eq!(entry.num_replicas(), 0);
++                        }
++                        order.push((key, addr));
++                        if rng.chance(1, 3) {
++                            holders.push(Holder { key, _rep: PrimaryArc::clone(entry) });
++                        }
++                    }
++                    3 => {
++                        let position = order.iter().position(|e| e.0 == key);
++                        let peeked = MapLike::peek(&map, &key).map(addr_of);
++                        assert_eq!(peeked, position.map(|p| order[p].1), "peek {ctx}");
++                    }
++                    4 | 5 => {
++                        holders.retain(|h| h.key != key);
++                        let position = order.iter().position(|e| e.0 == key);
++                        let removed = MapLike::remove(&mut map, &key);
++                        assert_eq!(removed.as_ref().map(addr_of), position.map(|p| order[p].1), "remove {ctx}");
++                        if let Some(position) = position {
++                            order.remove(position);
++                        }
++                    }
++                    6 => {
++                        map.track_eviction_order();
++                        let take = rng.below(order.len() as u64 + 2) as usize;
++                        let real: Vec<(u8, usize)> = map
++                            .eviction_order()
++                            .take(take)
++                            .map(|(key, entry)| (*key, addr_of(entry)))
++                            .collect();
++                        assert_eq!(real, order[..take.min(order.len())], "eviction_order {ctx}");
++                    }
++                    _ => {
++                        if !holders.is_empty() {
++                            let index = rng.below(holders.len() as u64) as usize;
++                            holders.swap_remove(index);
++                        }
++                    }
++                }
++                check(&map, &order, &ctx);
++            }
++            drop(holders);
++            let rest: Vec<u8> = map.into_iter().map(|(key, _)| key).collect();
++            let expected: Vec<u8> = order.iter().map(|e| e.0).collect();
++            assert_eq!(rest, expected, "into_iter is LRU -> MRU");
++        }
++        println!("L8 lru differential: steps={num_steps}");
++    }
++}
+diff --git a/src/l8_panic_in_key.rs b/src/l8_panic_in_key.rs
+new file mode 100644
+index 0000000..08d0a5b
+--- /dev/null
++++ b/src/l8_panic_in_key.rs
+@@ -0,0 +1,57 @@
++//! L8 audit.
++//! A panic in `K::hash` (or `K::eq`) in the middle of [InsertionOrderIter::next] loses the item that the iterator
++//! had taken out of the queue: its entry stays in the map without an item, so it would never be returned by
++//! `eviction_order` again. In [LockableMapImpl] the panic poisons `entries`, so nobody gets to see that.
++use super::*;
++use std::cell::Cell;
++use std::hash::{Hash, Hasher};
++use std::panic::{AssertUnwindSafe, catch_unwind};
++
++thread_local! {
++    static HASH_PANICS: Cell<bool> = const { Cell::new(false) };
++}
++
++#[derive(Clone, PartialEq, Eq, Debug)]
++struct Key(u8);
++impl Hash for Key {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        assert!(!HASH_PANICS.get(), "Key::hash panicked on purpose");
++        self.0.hash(state);
++    }
++}
++
++#[test]
++fn l8_panic_in_hash_during_next_loses_the_item() {
++    let mut map = HashMapWithInsertionOrder::<Key, u64>::new();
++    map.track_eviction_order();
++    for key in 0..3 {
++        let _ = map.get_or_insert_none(&Key(key));
++    }
++    map.assert_invariant();
++    let keys = |map: &mut HashMapWithInsertionOrder<Key, u64>| -> Vec<u8> {
++        map.eviction_order().map(|(key, _entry)| key.0).collect()
++    };
++    assert_eq!(vec![0, 1, 2], keys(&mut map));
++
++    HASH_PANICS.set(true);
++    let result = catch_unwind(AssertUnwindSafe(|| {
++        let mut iter = map.eviction_order();
++        let _ = iter.next();
++    }));
++    HASH_PANICS.set(false);
++    assert!(result.is_err());
++
++    println!(
++        "after the panic: entries={} items in the insertion order={} eviction_order={:?}",
++        map.len(),
++        map.insertion_order.as_ref().unwrap().len(),
++        keys(&mut map)
++    );
++    assert_eq!(3, map.len());
++    assert_eq!(2, map.insertion_order.as_ref().unwrap().len());
++    // The entry of key 0 is in the map, nobody has a reference to it, and eviction_order doesn't return it
++    assert!(map.peek(&Key(0)).is_some());
++    assert_eq!(vec![1, 2], keys(&mut map));
++    let invariant = catch_unwind(AssertUnwindSafe(|| map.assert_invariant()));
++    assert!(invariant.is_err(), "assert_invariant must notice the missing item");
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 2de767b..e43bad9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -133,6 +133,8 @@ mod utils;
+ 
+ #[cfg(test)]
+ mod tests;
++#[cfg(test)]
++mod l8_api_tests;
+ 
+ mod lockable_hash_map;
+ // Without the `lru` feature, LockableLruCache doesn't exist and intra-doc links to it can't be
+diff --git a/src/lockable_hash_map.rs b/src/lockable_hash_map.rs
+index 33ef34c..370677f 100644
+--- a/src/lockable_hash_map.rs
++++ b/src/lockable_hash_map.rs
+@@ -1525,3 +1525,11 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++#[path = "l8_hashmap_tests.rs"]
++mod l8_hashmap_tests;
++
++#[cfg(test)]
++#[path = "l8_panic_in_key.rs"]
++mod l8_panic_in_key;
+diff --git a/src/lockable_lru_cache.rs b/src/lockable_lru_cache.rs
+index fb7d4b5..ef84a70 100644
+--- a/src/lockable_lru_cache.rs
++++ b/src/lockable_lru_cache.rs
+@@ -2242,3 +2242,28 @@ mod tests {
+         }
+     }
+ }
++
++/// L8 audit: what the differential test in src/l8_api_tests.rs needs from this module
++#[cfg(test)]
++pub(crate) mod l8_shims {
++    use super::*;
++    use crate::utils::time::MockTime;
++
++    pub fn config(time_provider: MockTime) -> LockableLruCacheConfig<MockTime> {
++        LockableLruCacheConfig { time_provider }
++    }
++
++    pub fn unlocked_for_at_least<S>(
++        this: S,
++        now: Instant,
++        duration: Duration,
++    ) -> Vec<Guard<u8, u64, LockableLruCacheConfig<MockTime>, S>>
++    where
++        S: Borrow<LockableMapImpl<u8, u64, LockableLruCacheConfig<MockTime>>> + Clone,
++    {
++        LockableLruCache::<u8, u64, MockTime>::_lock_entries_unlocked_for_at_least(
++            this, now, duration,
++        )
++        .collect()
++    }
++}
+diff --git a/tests/l8_limit_claims.rs b/tests/l8_limit_claims.rs
+new file mode 100644
+index 0000000..fbcc024
+--- /dev/null
++++ b/tests/l8_limit_claims.rs
+@@ -0,0 +1,266 @@
++//! L8 audit: what a locking call with a limit does when `on_evict` deviates from "remove the entry and drop the
++//! guard before returning", and a few claims of the documentation of the limits. Public API only, one thread.
++#![cfg(feature = "lru")]
++
++use lockable::{AsyncLimit, InfallibleUnwrap, LockableHashMap, LockableLruCache, SyncLimit};
++use std::sync::Arc;
++
++macro_rules! tests {
++    ($mod_name:ident, $map:ty) => {
++        mod $mod_name {
++            use super::*;
++
++            fn map_with_ten_entries() -> Arc<$map> {
++                let map = Arc::new(<$map>::new());
++                for key in 0..10 {
++                    map.blocking_lock(key, SyncLimit::no_limit())
++                        .infallible_unwrap()
++                        .insert(format!("value {key}"));
++                }
++                map
++            }
++
++            /// The baseline: on_evict removes the entries and drops the guards. One entry goes.
++            #[test]
++            fn on_evict_removes_and_drops() {
++                let map = map_with_ten_entries();
++                let mut calls = vec![];
++                let guard = map
++                    .blocking_lock_owned(
++                        100,
++                        SyncLimit::SoftLimit {
++                            max_entries: 10.try_into().unwrap(),
++                            on_evict: |entries| {
++                                calls.push(entries.len());
++                                for mut entry in entries {
++                                    entry.remove();
++                                }
++                                Ok::<(), !>(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap();
++                assert_eq!(vec![1], calls);
++                assert_eq!(10, map.num_entries_or_locked());
++                drop(guard);
++                assert_eq!(9, map.num_entries_or_locked());
++            }
++
++            /// on_evict removes the entries, as the documentation asks, but the guards outlive the callback
++            /// (e.g. because the caller wants to finish a write-back before it unlocks them).
++            /// The map needed room for ONE entry. It hands out ALL ten entries, one per call, and ends above
++            /// the limit.
++            #[test]
++            fn on_evict_removes_but_keeps_the_guards() {
++                let map = map_with_ten_entries();
++                let mut calls = vec![];
++                let mut kept = vec![];
++                let guard = map
++                    .blocking_lock_owned(
++                        100,
++                        SyncLimit::SoftLimit {
++                            max_entries: 10.try_into().unwrap(),
++                            on_evict: |entries| {
++                                calls.push(entries.len());
++                                for mut entry in entries {
++                                    entry.remove();
++                                    kept.push(entry);
++                                }
++                                Ok::<(), !>(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap();
++                println!(
++                    "{}: on_evict calls = {:?}, guards kept = {}, num_entries_or_locked = {}",
++                    stringify!($map),
++                    calls,
++                    kept.len(),
++                    map.num_entries_or_locked()
++                );
++                // What one would expect from "the locking call would exceed the limit by one":
++                //   assert_eq!(vec![1], calls);
++                // What happens:
++                assert_eq!(vec![1; 10], calls, "every entry of the map was handed to on_evict");
++                assert_eq!(10, kept.len());
++                assert_eq!(11, map.num_entries_or_locked(), "and the map is above the limit");
++                drop(kept);
++                assert_eq!(1, map.num_entries_or_locked(), "the whole map was evicted");
++                drop(guard);
++            }
++
++            /// on_evict hands the guards to somebody else who flushes and removes the entries later (here: a
++            /// tokio task on a current-thread runtime). Again every unlocked entry of the map gets evicted.
++            #[test]
++            fn on_evict_defers_the_removal_to_a_task() {
++                let runtime = tokio::runtime::Builder::new_current_thread()
++                    .build()
++                    .unwrap();
++                runtime.block_on(async {
++                    let map = Arc::new(<$map>::new());
++                    for key in 0..10 {
++                        map.async_lock(key, AsyncLimit::no_limit())
++                            .await
++                            .infallible_unwrap()
++                            .insert(format!("value {key}"));
++                    }
++                    let mut num_calls = 0;
++                    let mut tasks = vec![];
++                    let guard = map
++                        .async_lock_owned(
++                            100,
++                            AsyncLimit::SoftLimit {
++                                max_entries: 10.try_into().unwrap(),
++                                on_evict: |entries| {
++                                    num_calls += 1;
++                                    for mut entry in entries {
++                                        tasks.push(tokio::spawn(async move {
++                                            // write the entry back to some storage, then remove it
++                                            tokio::task::yield_now().await;
++                                            entry.remove();
++                                        }));
++                                    }
++                                    std::future::ready(Ok::<(), !>(()))
++                                },
++                            },
++                        )
++                        .await
++                        .infallible_unwrap();
++                    println!(
++                        "{}: on_evict calls = {num_calls}, tasks spawned = {}",
++                        stringify!($map),
++                        tasks.len()
++                    );
++                    assert_eq!(10, num_calls);
++                    for task in tasks {
++                        task.await.unwrap();
++                    }
++                    assert_eq!(1, map.num_entries_or_locked(), "the whole map was evicted");
++                    drop(guard);
++                });
++            }
++
++            /// "If `on_evict` doesn't delete any entries, you will end up in an infinite loop": true if it drops the
++            /// guards. The same entries come back on every call. (The test stops it with an error.)
++            #[test]
++            fn on_evict_that_only_drops_the_guards_gets_the_same_entries_again() {
++                let map = map_with_ten_entries();
++                let mut calls: Vec<Vec<i64>> = vec![];
++                let result = map.blocking_lock_owned(
++                    100,
++                    SyncLimit::SoftLimit {
++                        max_entries: 8.try_into().unwrap(),
++                        on_evict: |entries| {
++                            calls.push(entries.iter().map(|entry| *entry.key()).collect());
++                            if calls.len() == 50 { Err(()) } else { Ok(()) }
++                        },
++                    },
++                );
++                assert!(result.is_err());
++                assert_eq!(50, calls.len());
++                assert!(calls.iter().all(|call| call.len() == 3 && *call == calls[0]));
++                assert_eq!(10, map.num_entries_or_locked());
++            }
++
++            /// A `try_lock` with a limit that doesn't get the lock still evicts, if the map is above the limit.
++            #[test]
++            fn try_lock_that_fails_still_evicts() {
++                let map = map_with_ten_entries();
++                let held = map
++                    .blocking_lock_owned(5, SyncLimit::no_limit())
++                    .infallible_unwrap();
++                let mut evicted = vec![];
++                let result = map
++                    .try_lock_owned(
++                        5,
++                        SyncLimit::SoftLimit {
++                            max_entries: 8.try_into().unwrap(),
++                            on_evict: |entries| {
++                                for mut entry in entries {
++                                    evicted.push(*entry.key());
++                                    entry.remove();
++                                }
++                                Ok::<(), !>(())
++                            },
++                        },
++                    )
++                    .infallible_unwrap();
++                assert!(result.is_none());
++                assert_eq!(2, evicted.len());
++                assert!(!evicted.contains(&5));
++                assert_eq!(8, map.num_entries_or_locked());
++                drop(held);
++            }
++        }
++    };
++}
++
++tests!(hash_map, LockableHashMap<i64, String>);
++tests!(lru_cache, LockableLruCache<i64, String>);
++
++/// LockableHashMap: "on_evict will be called with the entries that have been in the map for the longest time".
++/// The age of an entry counts from the moment its key got locked, not from the moment it got its value, and a
++/// value that is removed and inserted again through the same guard keeps the old place.
++#[test]
++fn hash_map_age_counts_from_the_first_lock_of_the_key() {
++    let map = LockableHashMap::<i64, String>::new();
++    let evict_one = |map: &LockableHashMap<i64, String>, key: i64| {
++        let mut evicted = vec![];
++        let guard = map
++            .blocking_lock(
++                key,
++                SyncLimit::SoftLimit {
++                    max_entries: 4.try_into().unwrap(),
++                    on_evict: |entries| {
++                        for mut entry in entries {
++                            evicted.push(*entry.key());
++                            entry.remove();
++                        }
++                        Ok::<(), !>(())
++                    },
++                },
++            )
++            .infallible_unwrap();
++        drop(guard);
++        evicted
++    };
++    // Start the bookkeeping of the insertion order while the map is empty
++    assert!(evict_one(&map, 0).is_empty());
++
++    // Key 1 gets locked first and gets its value last
++    let mut guard_1 = map.blocking_lock(1, SyncLimit::no_limit()).infallible_unwrap();
++    map.blocking_lock(2, SyncLimit::no_limit())
++        .infallible_unwrap()
++        .insert(String::from("value 2"));
++    map.blocking_lock(3, SyncLimit::no_limit())
++        .infallible_unwrap()
++        .insert(String::from("value 3"));
++    guard_1.insert(String::from("value 1"));
++    drop(guard_1);
++
++    // The value of key 1 is the newest one in the map, but its entry is the oldest
++    let mut guard = map.blocking_lock(4, SyncLimit::no_limit()).infallible_unwrap();
++    guard.insert(String::from("value 4"));
++    drop(guard);
++    assert_eq!(vec![1], evict_one(&map, 5));
++}
++
++/// LockableLruCache: "An entry becomes the most recently used one when a locking function is called for its
++/// key": also if that call is a `try_lock` that doesn't get the lock.
++#[test]
++fn lru_cache_failed_try_lock_makes_the_entry_the_most_recently_used() {
++    let map = LockableLruCache::<i64, String>::new();
++    for key in [1, 2, 3] {
++        map.blocking_lock(key, SyncLimit::no_limit())
++            .infallible_unwrap()
++            .insert(format!("value {key}"));
++    }
++    assert_eq!(vec![1, 2, 3], map.keys_with_entries_or_locked());
++    let guard_2 = map.blocking_lock(2, SyncLimit::no_limit()).infallible_unwrap();
++    assert_eq!(vec![1, 3, 2], map.keys_with_entries_or_locked());
++    map.blocking_lock(3, SyncLimit::no_limit()).infallible_unwrap();
++    assert_eq!(vec![1, 2, 3], map.keys_with_entries_or_locked());
++    assert!(map.try_lock(2, SyncLimit::no_limit()).infallible_unwrap().is_none());
++    assert_eq!(vec![1, 3, 2], map.keys_with_entries_or_locked());
++    drop(guard_2);
++}

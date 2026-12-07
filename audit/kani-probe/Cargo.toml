@@ -1,0 +1,16 @@
+# Research probe (not part of the lockable build): checks what Kani 0.68.0 does with
+# lockable's real code. Run from this directory with
+#   RUSTFLAGS="-Zcrate-attr=feature(never_type)" cargo kani --harness <name> --exact [-Z async-lib]
+# (the never_type flag is needed because Kani 0.68.0 pins nightly-2026-08-21, on which `!` is
+# still unstable, while lockable needs stable 1.100).
+[package]
+name = "kani-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+lockable = { path = "../..", features = ["lru"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(probe_threads)'] }
