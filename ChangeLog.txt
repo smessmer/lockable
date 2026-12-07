@@ -1,28 +1,37 @@
 Version 0.3.0
 -------------
+Breaking changes:
 * MSRV is now Rust 1.100
-* Updated dependency versions
-* Internal code modernizations
-* Minor performance optimizations
-* Breaking change: remove the lockable::Never type, locking calls with SyncLimit::no_limit() or AsyncLimit::no_limit() now return Result<_, !> instead of Result<_, Never>. Code that names lockable::Never has to use ! instead, which is the same type as std::convert::Infallible (https://github.com/smessmer/lockable/pull/29)
-* Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
-* Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
-* Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
-* lock_all_entries streams don't make the task yield anymore between entries that aren't locked (https://github.com/smessmer/lockable/pull/14)
-* Fix a locking call with a limit evicting all entries instead of one while a lock_all_entries stream is alive (https://github.com/smessmer/lockable/pull/15)
-* Fix LockableLruCache::lock_entries_unlocked_for_at_least resetting the age of the entry it stops at (https://github.com/smessmer/lockable/pull/12)
-* Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
-* Fix a panic in LockableLruCache::lock_entries_unlocked_for_at_least for durations that can't be subtracted from the current time, e.g. Duration::MAX (https://github.com/smessmer/lockable/pull/16)
-* Fix SoftLimit evicting an entry when the key being locked already has an entry, a limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
+* Remove the lockable::Never type. Locking calls with SyncLimit::no_limit() or AsyncLimit::no_limit() now return Result<_, !> instead of Result<_, Never>. Code that names lockable::Never has to use ! instead, which is the same type as std::convert::Infallible (https://github.com/smessmer/lockable/pull/29)
+* LockPool guards are now of the new type LockPoolGuard, which only has key(). They used to be guards of a LockableHashMap<K, ()> with insert() and the other value functions, and a value inserted with them kept the key counted as locked after unlocking (https://github.com/smessmer/lockable/pull/20)
+
+Behavior changes:
+* lock_all_entries streams don't make the task yield anymore between entries that aren't locked. A loop over such a stream that doesn't await anything else now runs until the stream is over or every entry that is left is locked by somebody else; in that time, other tasks on the same thread don't run and a timeout around the loop can't interrupt it. If that's a problem, yield now and then, e.g. with tokio::task::yield_now().await (https://github.com/smessmer/lockable/pull/14)
+
+Improvements:
+* LockableHashMap, LockableLruCache and LockPool are now Sync, and their guards and the futures of their async functions are now Send, for keys and values that are Send but not Sync (https://github.com/smessmer/lockable/pull/22)
 * The futures of async_lock_owned, try_lock_owned_async and lock_all_entries_owned don't borrow the Arc anymore, so they can be spawned (https://github.com/smessmer/lockable/pull/17)
 * LockableHashMap and LockableLruCache implement Debug without K: Debug and V: Debug, and LockPool implements Debug (https://github.com/smessmer/lockable/pull/17)
-* LockableHashMap, LockableLruCache, LockPool, their guards and the futures of their async functions can now be used from other threads with keys and values that are Send but not Sync (https://github.com/smessmer/lockable/pull/22)
-* Fix LockPool guards having insert() and the other value functions, which kept the key counted as locked after unlocking. LockPool guards are now of the new type LockPoolGuard (breaking change) (https://github.com/smessmer/lockable/pull/20)
-* Fix try_lock returning None for a key that nobody has locked while LockableLruCache::lock_entries_unlocked_for_at_least or a locking call with a limit looks at its entry (https://github.com/smessmer/lockable/pull/26)
-* Fix LockableHashMap with a limit evicting the entry that was inserted last and keeping the old ones. It now evicts the entries that were inserted first (https://github.com/smessmer/lockable/pull/33)
+* Guards implement Unpin without V: Unpin (https://github.com/smessmer/lockable/pull/36)
+* Minor performance optimizations
+
+Bug fixes:
 * Fix a deadlock when a guard gets dropped while a lock request waits for its key and the waker of that request polls or drops its task inside wake(). If that waker panics, the map doesn't get poisoned anymore (https://github.com/smessmer/lockable/pull/34)
+* Fix try_lock returning None for a key that nobody has locked while LockableLruCache::lock_entries_unlocked_for_at_least or a locking call with a limit looks at its entry (https://github.com/smessmer/lockable/pull/26)
+* Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
+* Fix SoftLimit evicting an entry when the key being locked already has an entry. A limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
+* Fix LockableHashMap with a limit evicting the entry that was inserted last and keeping the old ones. It now evicts the entries that were inserted first (https://github.com/smessmer/lockable/pull/33)
+* Fix a locking call with a limit evicting all entries instead of one while a lock_all_entries stream is alive (https://github.com/smessmer/lockable/pull/15)
+* Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
+* Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
+* Fix LockableLruCache::lock_entries_unlocked_for_at_least resetting the age of the entry it stops at (https://github.com/smessmer/lockable/pull/12)
+* Fix a panic in LockableLruCache::lock_entries_unlocked_for_at_least for durations that can't be subtracted from the current time, e.g. Duration::MAX (https://github.com/smessmer/lockable/pull/16)
 * Fix LockableLruCache making a key without a value the most recently used entry when it gets unlocked while a lock request waits for it (https://github.com/smessmer/lockable/pull/34)
-* Guards implement Unpin without V: Unpin (https://github.com/smessmer/lockable/pull/35)
+
+Other changes:
+* Updated dependency versions
+* Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
+* Internal code modernizations
 
 
 Version 0.2.0
