@@ -22,6 +22,7 @@ Version 0.3.0
 * Fix LockableHashMap with a limit evicting the entry that was inserted last and keeping the old ones. It now evicts the entries that were inserted first (https://github.com/smessmer/lockable/pull/33)
 * Fix a deadlock when a guard gets dropped while a lock request waits for its key and the waker of that request polls or drops its task inside wake(). If that waker panics, the map doesn't get poisoned anymore (https://github.com/smessmer/lockable/pull/34)
 * Fix LockableLruCache making a key without a value the most recently used entry when it gets unlocked while a lock request waits for it (https://github.com/smessmer/lockable/pull/34)
+* Guards implement Unpin without V: Unpin (https://github.com/smessmer/lockable/pull/35)
 
 
 Version 0.2.0
