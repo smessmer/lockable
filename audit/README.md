@@ -14,6 +14,8 @@ to keep it out of the published crate.
 | `repro/` | Eight integration tests on the public API. Seven show a finding each, one states what a candidate fix leaves. |
 | `fix-lock_all_unlocked.patch`, `fix-drop-of-on_evict-closure.patch` | Candidate fixes for two of the hangs that were found. |
 | `auto-trait-probes/` | 2113 compile probes for the auto traits of the futures that the async locking calls return, to see whether a change to these calls changes any of them. |
+| `wrong-variants-of-the-on_evict-fix.py` | Writes 17 wrong variants of `fix-drop-of-on_evict-closure.patch`, to see whether the tests of the fix notice them. |
+| `stack_and_future_sizes.rs` | A measurement of the stack that the locking calls use for a large `on_evict` closure, and of the sizes of the futures of the async calls, to compare before and after a change to these calls. |
 | `tests-*.patch`, `stress-test.patch`, `fault-injection-sweep.py` | Tests that look at one area each: what the crate assumes about tokio and `futures`, cancellation and streams, panics in user code, the two map backends and the limits, and a stress test. |
 | `model/` | An abstract model of the locking protocol, checked exhaustively with stateright. |
 | `loom-prototype.patch`, `shuttle-prototype.patch`, `miri-prototype.patch` | Three ways to check the real code on CI, as prototypes. |
@@ -77,29 +79,30 @@ there. Now the limit and the key live outside of that block, and the patch adds 
 call holds the mutex, with a `ReplicaArc` that only code inside the crate can have.
 
 To see what these tests notice, 17 wrong variants of the patch were made, each a small change to the patched
-`src/lockable_map_impl.rs`. They aren't in this folder. The crate's own unit tests pass with every one of
-them (the second version doesn't compile with the `unwind_safe` tests of the patch; without them it passes
-too). "The unit test" below is the new one, and the numbers are tests of the reproduction that fail.
+`src/lockable_map_impl.rs`. `wrong-variants-of-the-on_evict-fix.py` writes them; its first lines say how to
+use it. The crate's own unit tests pass with every one of them (the second version doesn't compile with the
+`unwind_safe` tests of the patch; without them it passes too). "The unit test" below is the new one, and
+the numbers are tests of the reproduction that fail.
 
-| Wrong variant | Noticed by |
-|---|---|
-| The limit gets dropped while the map-wide mutex is locked, in all four calls | the unit test, 78 of the 107 |
-| The same, only in the four `_owned` calls | the unit test, 41 |
-| The same, only for a `LockableLruCache` | 8, all in `lru_cache` |
-| The same, only when `on_evict` returns an error | 8, all `on_evict_returns_an_error` |
-| The same, only when `on_evict` panics, in `blocking_lock` and `try_lock` | 4, all `on_evict_panics` |
-| The sync half of the patch is missing | the unit test, 38 |
-| The async half of the patch is missing | the unit test, 40 |
-| The limit gets dropped right after the block that holds the mutex, before the `EntryHandle` or `Guard` exists (the first version) | 12 |
-| The same, only for a key that has an entry, in `blocking_lock` and `async_lock` | 4 |
-| The same, only in the four `_owned` calls | 6 |
-| The same, only in `try_lock` | 2 |
-| `blocking_lock` and `async_lock` keep the limit until they have waited for the entry | 10 |
-| The same, only in the two `_owned` calls | 5 |
-| No drop where the call has the lock already: the limit goes out of scope after the `Guard` has become the return value | 12 |
-| The second version | the `unwind_safe` tests, which don't compile. All 107 pass. |
-| The third version | the unit test. All 107 pass. |
-| The third version with the limit declared after the lock on the mutex: a panic inside the block then drops it under the mutex | the unit test, 2 in `key_panics` |
+| | Wrong variant | Noticed by |
+|---|---|---|
+| `m1` | The limit gets dropped while the map-wide mutex is locked, in all four calls | the unit test, 78 of the 107 |
+| `m6b` | The same, only in the four `_owned` calls | the unit test, 41 |
+| `m12` | The same, only for a `LockableLruCache` | 8, all in `lru_cache` |
+| `m14` | The same, only when `on_evict` returns an error | 8, all `on_evict_returns_an_error` |
+| `m16` | The same, only when `on_evict` panics, in `blocking_lock` and `try_lock` | 4, all `on_evict_panics` |
+| `m5` | The sync half of the patch is missing | the unit test, 38 |
+| `m5a` | The async half of the patch is missing | the unit test, 40 |
+| `m2` | The limit gets dropped right after the block that holds the mutex, before the `EntryHandle` or `Guard` exists (the first version) | 12 |
+| `m2a` | The same, only for a key that has an entry, in `blocking_lock` and `async_lock` | 4 |
+| `m11` | The same, only in the four `_owned` calls | 6 |
+| `m7` | The same, only in `try_lock` | 2 |
+| `m3` | `blocking_lock` and `async_lock` keep the limit until they have waited for the entry | 10 |
+| `m6a` | The same, only in the two `_owned` calls | 5 |
+| `m10` | No drop where the call has the lock already: the limit goes out of scope after the `Guard` has become the return value | 12 |
+| `m9` | The second version | the `unwind_safe` tests, which don't compile. All 107 pass. |
+| `m4` | The third version | the unit test. All 107 pass. |
+| `m8` | The third version with the limit declared after the lock on the mutex: a panic inside the block then drops it under the mutex | the unit test, 2 in `key_panics` |
 
 `auto-trait-probes/` asks the same kind of question 2113 times, each in a test target of its own: is the
 future of this call `Send`, `Sync`, `UnwindSafe`, `RefUnwindSafe`, `Unpin`, `'static`, and does it compile
@@ -123,11 +126,16 @@ the closure, so it isn't an `FnMut` that returns a future, and the signature tur
 only look at types.
 
 What they don't see is the stack. In a build without optimizations, the patch makes the async calls move
-the limit around more often. Counted in copies of what the closure owns, on the stack below the caller:
-`async_lock` 25 instead of 15, `try_lock_async` 24 instead of 15, `async_lock_owned` 17 instead of 7,
-`try_lock_owned_async` 16 instead of 7, `blocking_lock` 4 as before, `try_lock` 3 instead of 4. With a
-closure that owns 64 KiB, `async_lock` needs 1.64 MB of stack instead of 0.99 MB. With optimizations there
-is no such copy, with or without the patch. (Measured once, with a test that isn't in this folder.)
+the limit around more often. `stack_and_future_sizes.rs` measures how deep a call writes into the stack
+below its caller, in units of the size of what the closure owns, which is 64 KiB there. With a future that
+gets polled where it was made: `async_lock` 25 instead of 15, `try_lock_async` 24 instead of 15,
+`async_lock_owned` 17 instead of 7, `try_lock_owned_async` 16 instead of 7. So with such a closure
+`async_lock` needs 1.64 MB of stack instead of 0.99 MB. `blocking_lock` stays at 3, and `try_lock` goes from
+3 to 2. `futures::executor::block_on` moves the future before it polls it, which adds 3 or 4 units, with and
+without the patch. With optimizations the numbers come out the same with and without the patch: nothing of
+that size below the caller, except for what `block_on` adds (up to 6 units). The futures themselves get up
+to 32 bytes larger or up to 16 bytes smaller, depending on the call, the key, and what the closure and its
+future own: of 340 combinations, 212 get larger, 70 keep their size and 58 get smaller.
 
 What the patch can't change: a new entry gets locked while the map-wide mutex is held, and `try_lock` and
 `try_lock_async` lock under it on purpose. On those paths the call holds the lock for its key when it drops
