@@ -20,7 +20,7 @@
 //! The tests say when a call has to drop the closure: after it has unlocked `entries`, once it has its
 //! reference to the entry in something that cleans up after it, and before it waits for the entry.
 //!  - In the tests of the first part, `on_evict` never gets called. Each test exists once for each of the
-//!    eight calls. At `5e4e2c2` all of them fail.
+//!    eight calls, and there is one control. At `5e4e2c2` all of them fail, except for the control.
 //!  - The module `other_paths` is about calls that end in another way: `on_evict` returns an error or panics,
 //!    or the future of the call gets dropped. At `5e4e2c2` the code is right on these paths and the tests
 //!    pass, except for the two with a future that waits for its key. They are here so that a fix doesn't
