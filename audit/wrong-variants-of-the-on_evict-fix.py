@@ -5,18 +5,20 @@
     wrong-variants-of-the-on_evict-fix.py list
 
 It writes the variant to the output file and prints what the variant does. Put the output in the place of
-src/lockable_map_impl.rs in a tree that has the patch and that has
-repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs in tests/, and run the tests of the patch:
+src/lockable_map_impl.rs in a tree that has the patch and that has the two test files of the patch,
+repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs and repro/on_evict_closure_dropped_on_more_paths.rs,
+in tests/, and run the tests of the patch:
 
     cargo test --all-features --lib -- limit_gets_dropped unwind_safe
     cargo test --test on_evict_closure_dropped_under_the_map_wide_mutex
+    cargo test --test on_evict_closure_dropped_on_more_paths
 
 Each variant is the patched file with a few exact text replacements, so this only works on the version of the
 patch that is in this folder. A replacement whose old text isn't found exactly once (or the stated number of
 times) is an error.
 
 m13 is not a wrong variant, and m15 is one that the crate's own tests notice. The 17 others are the ones in
-the table of the README.
+the table of the README. more-wrong-variants-of-the-on_evict-fix.py writes 28 more.
 """
 import sys
 
@@ -316,8 +318,9 @@ def m9(t, base):
 
 def m13(t, base):
     """Not a wrong drop order: blocking_lock always panics, before it does anything (the limit gets dropped by
-    the unwinding, the map-wide mutex isn't locked). An experiment: the sweep in key_panics has to fail on it
-    and not run forever."""
+    the unwinding, the map-wide mutex isn't locked). An experiment: run only the tests of key_panics on it.
+    Their sweep has to fail and not run forever. (A whole test file aborts on it: in other tests the closure
+    owns something whose destructor panics, and that panic comes while the panic of the call unwinds.)"""
     s, e = function(t, *BLOCKING_LOCK)
     body = t[s:e]
     body = replace(body, "    {\n        let mutex = {\n",

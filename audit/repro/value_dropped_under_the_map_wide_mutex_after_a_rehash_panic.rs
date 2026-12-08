@@ -31,9 +31,10 @@ thread_local! {
 }
 
 /// A key whose `Hash` panics on its third call within one locking call, if that is switched on.
-/// A locking call without a limit hashes its key once, or twice if the key is new in a `LockableLruCache`.
-/// A third call comes from the hash table, when it hashes the keys that it has again: in these tests to
-/// rehash in place. (A table that grows does that too. The tables of these tests don't grow in that call.)
+/// A locking call without a limit hashes its key once, or twice if the key is new in a `LockableLruCache`
+/// that has entries. A third call comes from the hash table, when it hashes the keys that it has again: in
+/// these tests to rehash in place. (A table that grows does that too. The tables of these tests don't grow
+/// in that call.)
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Key(u64);
 

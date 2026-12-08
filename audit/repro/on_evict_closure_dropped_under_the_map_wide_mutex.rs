@@ -3,9 +3,10 @@
 //! `LockableMapImpl::_lock_entries_for_key_sync` and `_lock_entries_for_key_async` take the limit by value. With
 //! a `SoftLimit`, the match arm that has bound `on_evict` returns the lock on the mutex around all entries
 //! (`entries`) to the caller, so the closure and everything it owns get dropped at the end of that arm, while
-//! `entries` is locked. That happens in every call of `blocking_lock`, `try_lock`, `async_lock` and
-//! `try_lock_async` (and of their `_owned` variants) with a `SoftLimit` that doesn't return an error, whether
-//! or not anything had to be evicted.
+//! `entries` is locked. That happens whenever one of these two functions returns that lock for a `SoftLimit`,
+//! whether or not anything had to be evicted: in every call of `blocking_lock`, `try_lock`, `async_lock` and
+//! `try_lock_async` (and of their `_owned` variants) that gets that far. A call doesn't get that far if
+//! `on_evict` returns an error, if something panics before, or if its future gets dropped before.
 //!
 //! Dropping what the closure owns is user code:
 //!  - If it owns a guard of the same map, dropping that guard locks `entries`. The thread holds that mutex
@@ -128,7 +129,8 @@ fn outcome_of<R: Send + 'static>(scenario: impl FnOnce() -> R + Send + 'static) 
     }
 }
 
-/// The message of the panic that came out of a call, if one did
+/// The message of the panic that came out of a call, if one did. It is empty if the payload of the panic isn't
+/// a `String`.
 fn panic_message_of(result: std::thread::Result<()>) -> Option<String> {
     result.err().map(|payload| {
         payload
@@ -216,9 +218,10 @@ fn closure_owns_a_stream_that_waits(call: Call) {
     assert_eq!(Outcome::Returned(()), outcome);
 }
 
-/// When it gets dropped, it lets another thread use the map and reports whether that thread got its answer.
-/// `num_entries_or_locked` locks the mutex around all entries, so if it doesn't answer, somebody holds that
-/// mutex.
+/// When it gets dropped, it lets another thread use the map and reports whether that thread got its answer
+/// within two seconds. `num_entries_or_locked` locks the mutex around all entries, so if it doesn't answer,
+/// somebody holds that mutex, or the mutex is poisoned (the other thread panics then, and this reports `false`
+/// at once). In the tests that use this, nothing poisons the mutex.
 struct UsesTheMapWhenDropped {
     map: Arc<Map>,
     report_whether_the_map_was_usable: mpsc::Sender<bool>,
@@ -251,17 +254,20 @@ fn control_object_dropped_outside_of_a_call() {
 /// Other threads can use the map while the closure gets dropped.
 /// At `5e4e2c2`, they can't.
 fn map_is_usable_while_the_closure_gets_dropped(call: Call) {
-    let map = Arc::new(Map::new());
-    let (sender, receiver) = mpsc::channel();
-    let owned = UsesTheMapWhenDropped {
-        map: Arc::clone(&map),
-        report_whether_the_map_was_usable: sender,
-    };
-    call(&map, 2, Box::new(owned));
+    let outcome = outcome_of(move || {
+        let map = Arc::new(Map::new());
+        let (sender, receiver) = mpsc::channel();
+        let owned = UsesTheMapWhenDropped {
+            map: Arc::clone(&map),
+            report_whether_the_map_was_usable: sender,
+        };
+        call(&map, 2, Box::new(owned));
+        receiver.try_recv()
+    });
     assert_eq!(
-        Ok(true),
-        receiver.try_recv(),
-        "The closure got dropped while the mutex around all entries was locked",
+        Outcome::Returned(Ok(true)),
+        outcome,
+        "`Ok(false)`: the closure got dropped while the mutex around all entries was locked. `Err(Empty)`: it didn't get dropped. `Hangs`: the call didn't come back.",
     );
 }
 
@@ -274,8 +280,12 @@ impl Drop for PanicsWhenDropped {
 }
 
 /// The destructor of something that the closure owns panics. The panic comes out of the call, and the map
-/// still works afterwards and has the entries it had before. For that, the call has to have its reference to
-/// the entry in a guard, or in what a lock request keeps it in, when it drops the closure.
+/// still works afterwards and has the entries it had before.
+///  - For a new key, the call has to have its reference to the entry in a guard, or in what a lock request
+///    keeps it in, when it drops the closure. Otherwise an entry without a value stays behind.
+///  - For a key that has a value, nothing stays behind either way. There the test checks that the mutex around
+///    all entries is free when the destructor panics, and that the key isn't left locked.
+///
 /// At `5e4e2c2`, the map can't be used anymore: every call on it hangs.
 fn destructor_of_what_the_closure_owns_panics(call: Call, key_has_a_value: bool) {
     let map = Arc::new(Map::new());
@@ -287,10 +297,19 @@ fn destructor_of_what_the_closure_owns_panics(call: Call, key_has_a_value: bool)
     let expected_num_entries = if key_has_a_value { 1 } else { 0 };
     let expected_value = key_has_a_value.then(|| String::from("Value"));
 
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        call(&map, 2, Box::new(PanicsWhenDropped));
-    }));
-    assert_eq!(Some(String::from(PANIC_MESSAGE)), panic_message_of(result));
+    let came_out_of_the_call = {
+        let map = Arc::clone(&map);
+        outcome_of(move || {
+            panic_message_of(catch_unwind(AssertUnwindSafe(|| {
+                call(&map, 2, Box::new(PanicsWhenDropped));
+            })))
+        })
+    };
+    assert_eq!(
+        Outcome::Returned(Some(String::from(PANIC_MESSAGE))),
+        came_out_of_the_call,
+        "`Hangs`: the call didn't come back.",
+    );
 
     let num_entries = {
         let map = Arc::clone(&map);
@@ -430,9 +449,9 @@ mod other_paths {
     /// The future of one of the four async calls, see [Call]. Nobody has polled it yet.
     type AsyncCall = for<'a> fn(&'a Arc<Map>, i64, Box<dyn Owned>, OnEvict) -> FutureOfCall<'a>;
 
-    /// Key 5 has a value and the limit of the calls is one entry, so a call for the new key 1 has to evict
-    /// key 5 and calls `on_evict`. The second value is the guard for key 3, for the closure to own.
-    fn map_at_its_limit() -> (Arc<Map>, Box<dyn Owned>) {
+    /// Key 5 has a value, and key 3 is locked: the second value is its guard, for the closure to own. The
+    /// limit of the calls is one entry, so a call for the new key 1 has to evict key 5 and calls `on_evict`.
+    fn map_over_its_limit() -> (Arc<Map>, Box<dyn Owned>) {
         let map = Arc::new(Map::new());
         map.blocking_lock(5, SyncLimit::no_limit())
             .infallible_unwrap()
@@ -448,7 +467,7 @@ mod other_paths {
     /// key 1 (the call didn't get that far).
     fn on_evict_fails(call: Call, on_evict: OnEvict, expected: &'static str) {
         let outcome = outcome_of(move || {
-            let (map, owned) = map_at_its_limit();
+            let (map, owned) = map_over_its_limit();
             let result = catch_unwind(AssertUnwindSafe(|| call(&map, 1, owned, on_evict)));
             let came_out = match result {
                 Ok(Ok(())) => String::from("the call returned without an error"),
@@ -458,19 +477,20 @@ mod other_paths {
                     .cloned()
                     .unwrap_or_default(),
             };
-            (came_out, map.num_entries_or_locked())
+            (came_out, map.keys_with_entries_or_locked())
         });
         assert_eq!(
-            Outcome::Returned((String::from(expected), 1)),
+            Outcome::Returned((String::from(expected), vec![5])),
             outcome,
-            "(what came out of the call, the number of entries afterwards)",
+            "(what came out of the call, the keys that have an entry afterwards)",
         );
     }
 
-    /// The future of the call gets dropped before anybody polled it.
+    /// The future of the call gets dropped before anybody polled it. Nothing of the call has run then, so this
+    /// only fails if a call starts to work before its future gets polled.
     fn future_gets_dropped_before_its_first_poll(future_of: AsyncCall) {
         let outcome = outcome_of(move || {
-            let (map, owned) = map_at_its_limit();
+            let (map, owned) = map_over_its_limit();
             let future = future_of(&map, 1, owned, OnEvict::Panics);
             drop(future);
             map.num_entries_or_locked()
@@ -481,7 +501,7 @@ mod other_paths {
     /// The future of the call gets dropped while it waits for the future of `on_evict`.
     fn future_gets_dropped_inside_on_evict(future_of: AsyncCall) {
         let outcome = outcome_of(move || {
-            let (map, owned) = map_at_its_limit();
+            let (map, owned) = map_over_its_limit();
             let mut future = future_of(&map, 1, owned, OnEvict::FutureIsPending);
             let waker = futures::task::noop_waker();
             let is_waiting = future
@@ -691,7 +711,9 @@ mod other_paths {
 }
 
 /// The first scenario again, for the eight calls of a `LockableLruCache`. Both kinds of maps make these calls
-/// with the same code, and these tests are here so that it stays that way.
+/// with the same code. These tests only show that a call of the cache for a new key, far from the limit,
+/// doesn't drop the closure while the mutex around all entries is locked;
+/// `on_evict_closure_dropped_on_more_paths.rs` has more scenarios for both kinds of maps.
 /// At `5e4e2c2`, the calls hang.
 #[cfg(feature = "lru")]
 mod lru_cache {
@@ -748,8 +770,8 @@ mod lru_cache {
 }
 
 /// A method of the key panics inside the call: `K::hash`, `K::eq` or `K::clone`, in its first call, in its
-/// second call and so on, until the call gets through without a panic. The call runs most of them while it
-/// holds the mutex around all entries, and the panic then unwinds through that place. In each of these runs,
+/// second call and so on, until the call gets through without a panic. In these tests the call runs them while
+/// it holds the mutex around all entries, and the panic then unwinds through that place. In each of these runs,
 /// the closure has to get dropped exactly once, and not while that mutex is locked: on a panic, the unwinding
 /// has to release the mutex before it drops the closure.
 ///
@@ -764,6 +786,7 @@ mod key_panics {
     use std::hash::{Hash, Hasher};
     use std::num::NonZeroUsize;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
     use std::time::Duration;
 
@@ -942,14 +965,14 @@ mod key_panics {
     }
 
     /// One call, in which `method` panics after `calls_before_the_panic` calls that go through.
-    /// Returns whether the method panicked in the call, and what the object that the closure owns saw when it
-    /// got dropped.
+    /// Returns whether the method panicked in the call, what the object that the closure owns saw when it
+    /// got dropped, and how often the call has called `on_evict`.
     fn run(
         call: Call,
         setup: Setup,
         method: Method,
         calls_before_the_panic: usize,
-    ) -> (bool, Vec<MapWideMutex>) {
+    ) -> (bool, Vec<MapWideMutex>, usize) {
         let map = Arc::new(Map::new());
         for key in setup.keys_with_values {
             map.blocking_lock(Key(*key), SyncLimit::no_limit())
@@ -963,6 +986,8 @@ mod key_panics {
         };
         let max_entries = NonZeroUsize::new(setup.max_entries).unwrap();
         let key = Key(setup.key);
+        let num_calls_of_on_evict = Arc::new(AtomicUsize::new(0));
+        let on_evict_got_called = Arc::clone(&num_calls_of_on_evict);
 
         macro_rules! sync_limit {
             () => {
@@ -970,6 +995,7 @@ mod key_panics {
                     max_entries,
                     on_evict: move |evicted: Vec<_>| {
                         let _owned_by_the_closure = &owned;
+                        on_evict_got_called.fetch_add(1, Ordering::SeqCst);
                         for mut entry in evicted {
                             entry.remove();
                         }
@@ -984,6 +1010,7 @@ mod key_panics {
                     max_entries,
                     on_evict: move |evicted: Vec<_>| {
                         let _owned_by_the_closure = &owned;
+                        on_evict_got_called.fetch_add(1, Ordering::SeqCst);
                         async move {
                             for mut entry in evicted {
                                 entry.remove();
@@ -1009,7 +1036,8 @@ mod key_panics {
             }
         }));
         // From here on the methods of the key don't panic anymore. Dropping the guard that the call returned
-        // calls `K::hash` and `K::eq` too, and the runs are only about panics inside of the call.
+        // calls `K::hash` and `K::eq` too if the key has no value, and the runs are only about panics inside
+        // of the call.
         PANICS.with(|panics| panics.set(None));
         let method_panicked = match result {
             Ok(returned) => {
@@ -1029,7 +1057,11 @@ mod key_panics {
         };
 
         let seen = seen.lock().unwrap().clone();
-        (method_panicked, seen)
+        (
+            method_panicked,
+            seen,
+            num_calls_of_on_evict.load(Ordering::SeqCst),
+        )
     }
 
     /// A locking call makes fewer calls of each method of the key than this, in each of the setups
@@ -1049,7 +1081,9 @@ mod key_panics {
                         );
                         let outcome =
                             outcome_of(move || run(call, setup, method, calls_before_the_panic));
-                        let Outcome::Returned((method_panicked, seen)) = outcome else {
+                        let Outcome::Returned((method_panicked, seen, num_calls_of_on_evict)) =
+                            outcome
+                        else {
                             panic!(
                                 "{call:?}, {}, Key::{method:?} panics after {calls_before_the_panic} calls: {outcome:?}",
                                 setup.name,
@@ -1064,15 +1098,28 @@ mod key_panics {
                             setup.name,
                         );
                         if !method_panicked {
-                            // The call makes fewer calls of that method than it takes to get to the panic
+                            // The call makes fewer calls of that method than it takes to get to the panic.
+                            // It got through, so it has called `on_evict` if the map, with an entry for the
+                            // key of the call, had more entries than the limit allows, and `on_evict` has
+                            // removed the one entry that was too many.
+                            let key_is_new = !setup.keys_with_values.contains(&setup.key);
+                            let num_entries =
+                                setup.keys_with_values.len() + usize::from(key_is_new);
+                            let expected_calls = usize::from(num_entries > setup.max_entries);
+                            assert_eq!(
+                                expected_calls, num_calls_of_on_evict,
+                                "{call:?}, {}: the number of calls of `on_evict` in the run without a panic",
+                                setup.name,
+                            );
                             break;
                         }
                         num_runs_with_a_panic += 1;
                     }
                 }
-                // Measured with Rust 1.100: 20 or 21 runs for `K::hash`, 9 to 11 for `K::eq`, 25 for
-                // `K::clone`. If a method stopped panicking inside of the call, the test wouldn't test
-                // anything for it anymore.
+                // Measured with Rust 1.100: 20 or 21 runs for `K::hash`, 9 to 12 for `K::eq` (how often the
+                // hash table compares keys depends on where they land in it, and the hasher of a `HashMap`
+                // has a random seed), 25 for `K::clone`. If a method stopped panicking inside of the call,
+                // the test wouldn't test anything for it anymore.
                 let expected_at_least = match method {
                     Method::Hash => 12,
                     Method::Eq => 6,

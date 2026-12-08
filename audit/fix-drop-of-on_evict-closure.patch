@@ -29,7 +29,7 @@ index 44abac0..26387b6 100644
          on_evict: OnEvictFn,
      },
 diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
-index 0442bc9..2db7c52 100644
+index 0442bc9..16c04b3 100644
 --- a/src/lockable_map_impl.rs
 +++ b/src/lockable_map_impl.rs
 @@ -200,11 +200,24 @@ where
@@ -267,22 +267,38 @@ index 0442bc9..2db7c52 100644
      }
  
      /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
-@@ -1458,4 +1516,173 @@ mod tests {
+@@ -1458,4 +1516,229 @@ mod tests {
          assert!(message.contains("Invariant 2 violated"), "{message}");
          assert!(map.entries.is_poisoned());
      }
 +
 +    /// A locking call still drops its limit if unlocking `entries` panics: once, and after `entries` got unlocked.
-+    /// Unlocking can panic in tests and with the `slow_assertions` feature, when the check of invariant 2 fails.
++    /// Unlocking can panic in tests and with the `slow_assertions` feature, when one of the checks fails that run
++    /// then: the check of invariant 2, which these tests break, or the map's own `assert_invariant`.
 +    /// `on_evict` and what it owns are the user's, so the call must not lose them then either.
++    ///
++    /// A call unlocks `entries` in two places while it has its limit. This one is the end of the block in which
++    /// it looks up its entry.
 +    ///
 +    /// Rust doesn't drop the value of a block when a destructor of the block's variables panics. So the limit
 +    /// must not be part of the value of the block that holds `entries`, and this test fails if it is.
 +    #[test]
 +    fn limit_gets_dropped_if_unlocking_entries_panics() {
++        check_that_the_limit_gets_dropped_if_unlocking_entries_panics(false);
++    }
++
++    /// See [limit_gets_dropped_if_unlocking_entries_panics]. This is the other place: the map is over the limit
++    /// of the call and has an entry to evict, so the call unlocks `entries` in the eviction loop, before it calls
++    /// `on_evict`.
++    #[test]
++    fn limit_gets_dropped_if_unlocking_entries_panics_in_the_eviction_loop() {
++        check_that_the_limit_gets_dropped_if_unlocking_entries_panics(true);
++    }
++
++    fn check_that_the_limit_gets_dropped_if_unlocking_entries_panics(map_is_over_the_limit: bool) {
 +        use crate::{AsyncLimit, SyncLimit};
 +        use futures::executor::block_on;
-+        use std::cell::RefCell;
++        use std::cell::{Cell, RefCell};
 +        use std::hash::Hasher;
 +        use std::num::NonZeroUsize;
 +        use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -291,6 +307,9 @@ index 0442bc9..2db7c52 100644
 +        thread_local! {
 +            /// The next call of `K::hash` on this thread runs this first
 +            static HOOK_IN_HASH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
++            /// The limit of the calls on this thread
++            static MAX_ENTRIES: Cell<usize> = const { Cell::new(0) };
++            static ON_EVICT_GOT_CALLED: Cell<bool> = const { Cell::new(false) };
 +        }
 +
 +        #[derive(PartialEq, Eq, Clone)]
@@ -326,7 +345,7 @@ index 0442bc9..2db7c52 100644
 +        }
 +
 +        fn max_entries() -> NonZeroUsize {
-+            NonZeroUsize::new(100).unwrap()
++            NonZeroUsize::new(MAX_ENTRIES.get()).unwrap()
 +        }
 +
 +        macro_rules! sync_limit {
@@ -335,6 +354,7 @@ index 0442bc9..2db7c52 100644
 +                    max_entries: max_entries(),
 +                    on_evict: move |_evicted| {
 +                        let _owned_by_the_closure = &$owned;
++                        ON_EVICT_GOT_CALLED.set(true);
 +                        Ok::<(), ()>(())
 +                    },
 +                }
@@ -346,6 +366,7 @@ index 0442bc9..2db7c52 100644
 +                    max_entries: max_entries(),
 +                    on_evict: move |_evicted| {
 +                        let _owned_by_the_closure = &$owned;
++                        ON_EVICT_GOT_CALLED.set(true);
 +                        async { Ok::<(), ()>(()) }
 +                    },
 +                }
@@ -403,6 +424,25 @@ index 0442bc9..2db7c52 100644
 +
 +        for (name, call) in calls {
 +            let map = Arc::new(Map::new(LockableHashMapConfig));
++            if map_is_over_the_limit {
++                // Key 3 has a value, and it got it in a call with a limit. From such a call on, the map keeps
++                // track of the order of its entries, so key 3 is the first one that a limit evicts.
++                MAX_ENTRIES.set(100);
++                let mut guard = Map::blocking_lock(
++                    &*map,
++                    Key(3),
++                    SyncLimit::SoftLimit {
++                        max_entries: max_entries(),
++                        on_evict: |_evicted| Ok::<(), ()>(()),
++                    },
++                )
++                .unwrap();
++                guard.insert(String::from("Value"));
++            }
++            // With the entry for key 2 below and one for the key of the call, the map then has three entries
++            MAX_ENTRIES.set(if map_is_over_the_limit { 2 } else { 100 });
++            ON_EVICT_GOT_CALLED.set(false);
++            let num_entries_before_the_call = if map_is_over_the_limit { 2 } else { 1 };
 +            // An entry without a value, and a [ReplicaArc] for it that isn't in an [EntryHandle]
 +            let replica = match map.entries.lock().unwrap().get_or_insert_none(&Key(2)) {
 +                GetOrInsertNoneResult::Existing(entry) | GetOrInsertNoneResult::Inserted(entry) => {
@@ -437,6 +477,22 @@ index 0442bc9..2db7c52 100644
 +                vec!["unlocked and poisoned"],
 +                *seen.lock().unwrap(),
 +                "{name}: the state of `entries` each time the limit got dropped",
++            );
++            assert!(
++                !ON_EVICT_GOT_CALLED.get(),
++                "{name}: the call got as far as calling `on_evict`"
++            );
++            // The call looks up its entry in a block of its own, and unlocking `entries` at the end of that block
++            // is what panics if the map is far from the limit. The call has made its entry by then. If the map is
++            // over the limit, the panic has to come before that, from the unlock in the eviction loop.
++            let num_entries = match map.entries.lock() {
++                Ok(entries) => entries.len(),
++                Err(poisoned) => poisoned.into_inner().len(),
++            };
++            assert_eq!(
++                num_entries_before_the_call + if map_is_over_the_limit { 0 } else { 1 },
++                num_entries,
++                "{name}: the number of entries after the call"
 +            );
 +        }
 +    }

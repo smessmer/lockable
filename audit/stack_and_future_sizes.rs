@@ -1,9 +1,10 @@
 //! How much stack the locking calls use for a limit whose closure owns 64 KiB, and how large the futures of
-//! the async calls are. This is a measurement and not a test: it expects nothing and prints numbers. Run it
-//! at two commits and compare what it prints.
+//! the async calls are. This is a measurement and not a test: it expects nothing about the numbers and prints
+//! them. Run it at two commits and compare what it prints.
 //!
 //! Method: a thread with a large stack paints the 16 MiB below the measuring function, makes the call, and then
 //! looks at that memory: how deep the call wrote (below the stack pointer of the function that makes the call),
+//! how large the frame of that function is (it holds the future of an async call that gets polled in place),
 //! and how many copies of the 64 KiB object are there. The object starts with 16 bytes that exist nowhere else.
 //!
 //! It reads the stack pointer, so it is for x86_64 only. Copy it into `tests/` and run it without and with
@@ -81,6 +82,9 @@ fn paint(top: usize) {
 
 struct Measured {
     depth_below_the_caller: usize,
+    /// From the stack pointer of [measure] down to the stack pointer of the function that makes the call: the
+    /// frame of that function and its return address
+    frame_of_the_caller: usize,
     copies_below_the_caller: usize,
     copies_in_the_frame_of_the_caller: usize,
 }
@@ -116,6 +120,7 @@ fn scan(top: usize) -> Measured {
     }
     Measured {
         depth_below_the_caller: caller_sp.saturating_sub(deepest),
+        frame_of_the_caller: top.saturating_sub(caller_sp),
         copies_below_the_caller,
         copies_in_the_frame_of_the_caller,
     }
@@ -247,13 +252,19 @@ fn stack_use_in_copies_of_what_the_closure_owns() {
             .unwrap()
             .join()
             .unwrap();
+        let both = measured.depth_below_the_caller + measured.frame_of_the_caller;
         println!(
-            "STACK {name:38} copies below the caller: {:3}   in the caller's frame: {:2}   deepest write below the caller: {:8} bytes = {:.2} MB = {:.1} x 64 KiB",
+            "STACK {name:38} copies below the caller: {:3}   in the caller's frame: {:2}   deepest write below the caller: {:8} bytes = {:.2} MB = {:.1} x 64 KiB   frame of the caller: {:8} bytes = {:.1} x 64 KiB   both: {:8} bytes = {:.2} MB = {:.1} x 64 KiB",
             measured.copies_below_the_caller,
             measured.copies_in_the_frame_of_the_caller,
             measured.depth_below_the_caller,
             measured.depth_below_the_caller as f64 / 1e6,
             measured.depth_below_the_caller as f64 / PAYLOAD as f64,
+            measured.frame_of_the_caller,
+            measured.frame_of_the_caller as f64 / PAYLOAD as f64,
+            both,
+            both as f64 / 1e6,
+            both as f64 / PAYLOAD as f64,
         );
     }
 }

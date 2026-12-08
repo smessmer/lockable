@@ -914,7 +914,7 @@ index 0000000..23671f1
 +        });
 +        println!("entries left after evicting everything: {count:?}");
 +        std::mem::forget(map);
-+        assert_eq!(Ok(0), count, "an entry can't be evicted anymore");
++        assert_eq!(Ok(0), count, "an entry is left: no limit evicts it while nobody references it");
 +    });
 +}
 +
