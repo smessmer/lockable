@@ -281,8 +281,8 @@ impl Drop for PanicsWhenDropped {
 
 /// The destructor of something that the closure owns panics. The panic comes out of the call, and the map
 /// still works afterwards and has the entries it had before.
-///  - For a new key, the call has to have its reference to the entry in a guard, or in what a lock request
-///    keeps it in, when it drops the closure. Otherwise an entry without a value stays behind.
+///  - For a new key, the call has to have its reference to the entry in a guard when it drops the closure.
+///    Otherwise an entry without a value stays behind.
 ///  - For a key that has a value, nothing stays behind either way. There the test checks that the mutex around
 ///    all entries is free when the destructor panics, and that the key isn't left locked.
 ///
@@ -318,7 +318,7 @@ fn destructor_of_what_the_closure_owns_panics(call: Call, key_has_a_value: bool)
     assert_eq!(
         Outcome::Returned(expected_num_entries),
         num_entries,
-        "`Hangs`: the mutex around all entries is still locked. `Panicked`: the map is poisoned.",
+        "`Returned(1)` for a new key: the call left an entry without a value behind. `Hangs`: the mutex around all entries is still locked. `Panicked`: the map is poisoned.",
     );
     let guard = map
         .try_lock(2, SyncLimit::no_limit())
@@ -775,8 +775,8 @@ mod lru_cache {
 /// the closure has to get dropped exactly once, and not while that mutex is locked: on a panic, the unwinding
 /// has to release the mutex before it drops the closure.
 ///
-/// Here `on_evict` does get called, in the runs in which the map is at its limit. Each test is for one of the
-/// four calls and its `_owned` variant.
+/// Here `on_evict` does get called, in the setups in which the map is at or over its limit, in the runs that
+/// get that far. Each test is for one of the four calls and its `_owned` variant.
 /// At `5e4e2c2`, each test fails in its first run, with the mutex locked.
 mod key_panics {
     use super::{Outcome, Owned, outcome_of};
@@ -1116,10 +1116,12 @@ mod key_panics {
                         num_runs_with_a_panic += 1;
                     }
                 }
-                // Measured with Rust 1.100: 20 or 21 runs for `K::hash`, 9 to 12 for `K::eq` (how often the
-                // hash table compares keys depends on where they land in it, and the hasher of a `HashMap`
-                // has a random seed), 25 for `K::clone`. If a method stopped panicking inside of the call,
-                // the test wouldn't test anything for it anymore.
+                // Measured with Rust 1.100: 20 or 21 runs for `K::hash`, 9 to 12 for `K::eq`, 25 for
+                // `K::clone`. The first two depend on the random seed of the hasher of a `HashMap`: in the
+                // setup "key with a value, over the limit", the scan for an entry to evict looks up one more
+                // key when it comes to the entry of the key of the call first, and now and then the hash
+                // table compares two different keys. If a method stopped panicking inside of the call, the
+                // test wouldn't test anything for it anymore.
                 let expected_at_least = match method {
                     Method::Hash => 12,
                     Method::Eq => 6,

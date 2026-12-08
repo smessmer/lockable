@@ -7,18 +7,20 @@
 It works like wrong-variants-of-the-on_evict-fix.py, which has to be in the same folder, because this file uses
 its texts. It writes the variant to the output file and prints what the variant does. Each variant is the
 patched file with exact text replacements, so this only works on the version of the patch that is in this
-folder.
+folder. wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py writes 31 more variants.
 
 The descriptions name the four things that the patch makes sure of for the limit of a locking call:
  (1) it gets dropped exactly once, on every path;
  (2) it never gets dropped while `entries`, the mutex around all entries, is locked;
- (3) it doesn't get dropped before the call's reference to its entry is in an EntryHandle or a Guard;
+ (3) when it gets dropped, the call's reference to its entry, and the lock on the entry if the call has it,
+     are in an EntryHandle or a Guard that is still a local variable of the call (not the value that the
+     call is about to return), so that they get cleaned up if dropping the limit panics;
  (4) it gets dropped before the call waits for its entry.
 
 The eight variants n01 to n08 (there is no n06) are mistakes that somebody who changes these calls could make.
-The 20 others, a01 to a18 and n09, are artificial: each breaks one of the four on one path only, to see
-whether a test takes that path. The patched code has no branch in these places, so nobody would write them
-by accident.
+The 20 others, a01 to a18 and n09, are artificial: each breaks one of the four in one situation only (on one
+path, for one kind of map or in one call; n09 in every call of `try_lock`), to see whether a test goes
+there. The patched code has no branch in these places, so nobody would write a01 to a18 by accident.
 """
 import importlib.util
 import os
@@ -72,8 +74,10 @@ def sync_helper_by_value(t, result):
 
 
 def count_on_evict_calls(t, sync_arg="&mut limit"):
-    """`num_calls` in the four functions: how often the call has called `on_evict` (and, in the async calls,
-    its future has completed without an error)."""
+    """`num_calls` in the four functions: how often the call has called `on_evict`. The count goes up right
+    before `on_evict` gets called in the sync calls, and in the async calls when `on_evict` has returned its
+    future, before that future gets awaited. So inside the helpers it includes the call of `on_evict` that is
+    running."""
     def edit_sync_helper(body):
         body = replace(body, "        limit: &mut SyncLimit<K, V, C, S, E, OnEvictFn>,\n",
                        "        limit: &mut SyncLimit<K, V, C, S, E, OnEvictFn>,\n        num_calls: &mut usize,\n")
@@ -181,7 +185,8 @@ def keep_until_waited_if(t, condition):
 # ---------------------------------------------------------------------------------------------------------
 
 def n01(t):
-    """PLAUSIBLE. The third version of the patch, for the sync calls: `_lock_entries_for_key_sync` takes the
+    """PLAUSIBLE. The mistake of the third version of the patch, made in the sync calls (the third version
+    made it in the async calls, see m4): `_lock_entries_for_key_sync` takes the
     limit by value and hands it back, like the async one, and `blocking_lock` and `try_lock` have the limit
     in the value of the block that holds `entries`. They lose the limit if unlocking `entries` panics.
     Breaks (1) on the path 'unlocking `entries` panics', in blocking_lock, blocking_lock_owned, try_lock,
@@ -250,13 +255,13 @@ def n02(t):
 
 
 def n02s(t):
-    """PLAUSIBLE. Like n02, but only in the sync calls (the futures of the async calls are not `Send` anymore
-    with n02, and the crate's unit tests don't compile): `_lock_entries_for_key_sync` takes the limit by
-    value and hands back `(entries, limit)`, and `blocking_lock` and `try_lock` bind them in that order and
-    unlock `entries` with an explicit drop instead of a block. The limit is declared after `entries`, so a
-    panic between the two (a method of the key in `get_or_insert_none`) drops the limit first, while
-    `entries` is locked. The limit isn't part of the value of a block, so it still gets dropped if unlocking
-    panics.
+    """PLAUSIBLE. Like n02, but only in the sync calls (the futures of `async_lock` and `async_lock_owned` are
+    not `Send` anymore with n02, and the crate's unit tests don't compile): `_lock_entries_for_key_sync`
+    takes the limit by value and hands back `(entries, limit)`, and `blocking_lock` and `try_lock` bind them
+    in that order and unlock `entries` with an explicit drop instead of a block. The limit is declared after
+    `entries`, so a panic between the two (a method of the key in `get_or_insert_none`) drops the limit
+    first, while `entries` is locked. The limit isn't part of the value of a block, so it still gets dropped
+    if unlocking panics.
     Breaks (2) on the path 'a method of the key panics': blocking_lock, blocking_lock_owned, try_lock,
     try_lock_owned."""
     t = sync_helper_by_value(t, "(entries, limit)")
@@ -299,7 +304,7 @@ def n04(t):
     the explicit drop of the limit. The limit then goes out of scope after the Guard has become the return
     value, and if a destructor in the closure panics, the Guard is lost and the key stays locked. (Variant
     m10 does this where the patch has the lock already; this is a path that the patch doesn't have.)
-    Breaks (3) in the sense of m10, only for a key that has an entry which nobody holds: blocking_lock,
+    Breaks (3) as m10 does, only for a key that has an entry which nobody holds: blocking_lock,
     blocking_lock_owned, async_lock, async_lock_owned."""
     new = k.HANDLE + """                // Fast path: if nobody holds the entry, we don't have to wait for it
                 let handle = match handle.try_lock() {
@@ -315,8 +320,8 @@ def n04(t):
 def n05(t):
     """PLAUSIBLE (somebody who wants full control over when the limit gets dropped). `blocking_lock` and
     `try_lock` put the limit into a `ManuallyDrop` and drop it where the patch drops it. On every path that
-    leaves the function earlier (`on_evict` returns an error or panics, a method of the key panics, unlocking
-    `entries` panics) the limit is never dropped.
+    leaves the function earlier (`on_evict` returns an error or panics, a method of the key panics, locking
+    `entries` panics because the map is poisoned, unlocking `entries` panics) the limit is never dropped.
     Breaks (1) on these paths, in blocking_lock, blocking_lock_owned, try_lock, try_lock_owned."""
     for markers, head in [(k.BLOCKING_LOCK, "        let mutex = {\n"), (k.TRY_LOCK, "        let guard = {\n")]:
         def edit(body, head=head):
@@ -726,7 +731,10 @@ def n08(t):
     drop and isn't one: the pattern `_` doesn't move the value, so the limit lives until the function returns
     or unwinds. blocking_lock and async_lock then keep it while they wait for the entry (breaks (4)), and on
     every path the limit gets dropped after the Guard has become the return value. In behaviour this is the
-    known variants m3 and m10 together; it is here because it is an easy mistake to make."""
+    known variants m3 and m10 together, and one thing more, which n04 does on its fast path: for a key that
+    has an entry, in blocking_lock and async_lock, the Guard is the return value already when the limit gets
+    dropped. The same tests fail as with m3, m10 and n04 together. It is here because it is an easy mistake
+    to make."""
     return replace(t, "std::mem::drop(limit);", "let _ = limit;", count=6)
 
 
@@ -748,7 +756,8 @@ def a17(t):
     """ARTIFICIAL. Only in the four async calls, and only when the closure `on_evict` panics (not its future):
     the call catches the panic, locks `entries`, drops the limit while it holds that lock, and resumes the
     panic. Breaks (2) on the path 'on_evict panics' for the async calls (the known variant m16 does this for
-    blocking_lock and try_lock). A control: the four tests other_paths::*::on_evict_panics of the async calls
+    blocking_lock and try_lock, but the handler here locks with `_entries()` like m15, which panics on a
+    poisoned map). A control: the four tests other_paths::*::on_evict_panics of the async calls
     failed on no other variant. (The unit tests of the patch don't compile with it: the compiler takes the
     result of `catch_unwind`, which can hold a caught panic, for a part of the futures of the async calls,
     and a caught panic isn't `UnwindSafe`. That says nothing about the drop of the limit.)"""
@@ -778,7 +787,10 @@ def a18(t):
     """ARTIFICIAL. Only in the four async calls, and only when the future that `on_evict` returned panics:
     the call catches the panic, locks `entries`, drops the limit while it holds that lock, and resumes the
     panic. Breaks (2) on the path 'the future of on_evict panics'. A control: the four tests
-    other_paths::*::future_of_on_evict_panics failed on no other variant."""
+    other_paths::*::future_of_on_evict_panics failed on no other variant. (Like m15, its handler locks with
+    `_entries()`, which panics on a poisoned map: when a method of the key panics under the mutex inside the
+    future of `on_evict`, the call comes out with the panic about the poisoned mutex and not with the one of
+    the key. key_panics::async_lock and key_panics::try_lock_async fail for that reason.)"""
     return in_function(t, k.ASYNC_HELPER, lambda body: replace(body, "                    evicting.await?;\n", """                    let evicted =
                         futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(evicting)).await;
                     let evicted = match evicted {

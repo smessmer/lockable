@@ -83,7 +83,12 @@ fn paint(top: usize) {
 struct Measured {
     depth_below_the_caller: usize,
     /// From the stack pointer of [measure] down to the stack pointer of the function that makes the call: the
-    /// frame of that function and its return address
+    /// frame of that function and its return address.
+    ///
+    /// With `--release` this number can be 8 bytes, the return address alone (with rustc 1.100.1 it is for
+    /// `async_lock_owned` and `try_lock_owned_async` with `block_on`): the stack pointer that the function
+    /// reports is then the one that it was called with, and what it puts on the stack counts as below the
+    /// caller. The sum of the two numbers is right in both cases.
     frame_of_the_caller: usize,
     copies_below_the_caller: usize,
     copies_in_the_frame_of_the_caller: usize,

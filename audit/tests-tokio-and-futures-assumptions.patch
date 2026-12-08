@@ -640,10 +640,10 @@ index aef0982..adb4310 100644
  /// The next time [PrimaryArc::is_locked] finds a mutex unlocked on the current thread, it calls `hook` right before it
 diff --git a/tests/audit_l5_tokio_facts.rs b/tests/audit_l5_tokio_facts.rs
 new file mode 100644
-index 0000000..9ae2be9
+index 0000000..09ec8ac
 --- /dev/null
 +++ b/tests/audit_l5_tokio_facts.rs
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,801 @@
 +// L5 audit: tests that pin down the behaviour of tokio::sync::Mutex, tokio's task wakers and
 +// futures::stream::FuturesUnordered that the lockable crate relies on or defends against.
 +// Lines starting with "FACT" are printed for the report (run with --nocapture).
@@ -935,6 +935,8 @@ index 0000000..9ae2be9
 +    );
 +    assert!(is_pending);
 +    assert!(locked);
++    // This test runs in the root future of a current-thread runtime, so tokio wakes the task after the poll
++    assert_eq!(0, woken_during_the_poll);
 +    assert_eq!(1, woken_after_a_yield);
 +    // With a new budget it gets the lock
 +    assert!(futures::poll!(waiter.as_mut()).is_ready());
@@ -1145,6 +1147,7 @@ index 0000000..9ae2be9
 +    assert_eq!(1, a.polls.load(Ordering::SeqCst));
 +    let parent_woken_after_first_poll = parent_woken.load(Ordering::SeqCst);
 +    println!("FACT7a: wakes of the parent after poll_next polled its only future, which is pending: {parent_woken_after_first_poll}");
++    assert_eq!(1, parent_woken_after_first_poll);
 +
 +    // Without a wake of the future, poll_next doesn't poll it again and doesn't wake the parent
 +    assert!(futures.poll_next_unpin(&mut context).is_pending());

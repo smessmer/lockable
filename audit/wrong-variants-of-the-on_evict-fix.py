@@ -5,20 +5,22 @@
     wrong-variants-of-the-on_evict-fix.py list
 
 It writes the variant to the output file and prints what the variant does. Put the output in the place of
-src/lockable_map_impl.rs in a tree that has the patch and that has the two test files of the patch,
-repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs and repro/on_evict_closure_dropped_on_more_paths.rs,
-in tests/, and run the tests of the patch:
+src/lockable_map_impl.rs in a tree that has the patch and that has the three test files of the patch,
+repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs, repro/on_evict_closure_dropped_on_more_paths.rs
+and repro/on_evict_closure_dropped_in_more_combinations.rs, in tests/, and run the tests of the patch:
 
     cargo test --all-features --lib -- limit_gets_dropped unwind_safe
     cargo test --test on_evict_closure_dropped_under_the_map_wide_mutex
     cargo test --test on_evict_closure_dropped_on_more_paths
+    cargo test --test on_evict_closure_dropped_in_more_combinations
 
 Each variant is the patched file with a few exact text replacements, so this only works on the version of the
 patch that is in this folder. A replacement whose old text isn't found exactly once (or the stated number of
 times) is an error.
 
-m13 is not a wrong variant, and m15 is one that the crate's own tests notice. The 17 others are the ones in
-the table of the README. more-wrong-variants-of-the-on_evict-fix.py writes 28 more.
+This file writes 19 variants. m13 is not a wrong variant, and m15 is one that the crate's own tests notice.
+The 17 others are the ones in the first table of the README. more-wrong-variants-of-the-on_evict-fix.py
+writes 28 more, and wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py 31 more.
 """
 import sys
 
@@ -69,8 +71,8 @@ IS_OWNED = 'std::any::type_name::<S>().starts_with("alloc::sync::Arc")'
 
 
 def m1(t, base):
-    """The limit is declared after `entries` inside the block that holds it, in all four calls. It gets dropped
-    at the end of the block, before `entries`."""
+    """The limit is declared after `entries` inside the block that holds it, in all four functions (all eight
+    calls). It gets dropped at the end of the block, before `entries`."""
     t = replace(t, SYNC_BLOCK_LOAD, SYNC_BLOCK_LOAD.replace("?;\n", "?;\n            let _limit = limit;\n", 1))
     t = replace(t, SYNC_BLOCK_TRY, SYNC_BLOCK_TRY.replace("?;\n", "?;\n            let _limit = limit;\n", 1))
     t = replace(t, ASYNC_BLOCK_LOAD, ASYNC_BLOCK_LOAD.replace("entries;\n", "entries;\n            let _limit = limit;\n", 1))
@@ -82,7 +84,8 @@ def m1(t, base):
 
 def m2(t, base):
     """The limit is dropped right after the block that holds `entries`, before the EntryHandle or Guard exists,
-    in all four calls. (The first version of the patch.)"""
+    in all four functions (all eight calls). (The first version of the patch, which is not in the history of
+    this repository: the oldest version there is the second.)"""
     t = replace(t, MATCH, MATCH.replace("        match mutex {", "        std::mem::drop(limit);\n        match mutex {"), 2)
     t = replace(t, DROP, "", 4)
     t = replace(t, MAP_GUARD, "        std::mem::drop(limit);\n" + MAP_GUARD, 2)
@@ -260,7 +263,7 @@ def under_mutex_if(t, condition):
 
 
 def m6b(t, base):
-    """Only in the _owned calls (S is an Arc), all four: the limit is dropped inside the block that holds
+    """Only in the four _owned calls (S is an Arc): the limit is dropped inside the block that holds
     `entries`. The other four calls are as in the patch."""
     return under_mutex_if(t, IS_OWNED)
 
@@ -275,7 +278,7 @@ def m12(t, base):
 
 
 def m11(t, base):
-    """Only in the _owned calls (S is an Arc), all four: the limit is dropped right after the block that holds
+    """Only in the four _owned calls (S is an Arc): the limit is dropped right after the block that holds
     `entries`, before the EntryHandle or Guard exists (variant m2, but only for the _owned calls)."""
     early = f"""        let mut limit = Some(limit);
         if {IS_OWNED} {{
@@ -361,9 +364,9 @@ SYNC_LOCK_ENTRIES = "            let mut entries = Self::_lock_entries_for_key_s
 
 
 def m14(t, base):
-    """Only when `on_evict` returns an error, all four calls: the limit is dropped while `entries` is locked
-    (the call locks `entries` again for it). Every other path is as in the patch. An artificial variant: it
-    asks whether any test takes the path on which `on_evict` returns an error."""
+    """Only when `on_evict` returns an error, in all four functions (all eight calls): the limit is dropped
+    while `entries` is locked (the call locks `entries` again for it). Every other path is as in the patch.
+    An artificial variant: it asks whether any test takes the path on which `on_evict` returns an error."""
     t = replace(t, SYNC_LOCK_ENTRIES, """            let mut entries = match Self::_lock_entries_for_key_sync(&this, &key, &mut limit) {
                 Ok(entries) => entries,
                 Err(err) => {
