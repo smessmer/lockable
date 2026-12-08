@@ -596,10 +596,10 @@ index 0000000..6ab4e09
 +}
 diff --git a/tests/l7_audit.rs b/tests/l7_audit.rs
 new file mode 100644
-index 0000000..a32eab5
+index 0000000..23671f1
 --- /dev/null
 +++ b/tests/l7_audit.rs
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,434 @@
 +//! L7 audit (panic / unwind / poison). Each test asserts the behaviour one would want, so a failing test
 +//! demonstrates a finding. Run one test per process:
 +//!   cargo test --all-features --test l7_audit -- --test-threads=1 <name>
@@ -863,7 +863,8 @@ index 0000000..a32eab5
 +
 +/// The eviction scan of a LockableHashMap takes an item out of its insertion order queue, looks the key up
 +/// (Key::hash) and puts the item back. If the lookup panics while the thread is unwinding already, the item is
-+/// gone, the map isn't poisoned, and a limit can never evict that entry again.
++/// gone, the map isn't poisoned, and a limit only evicts that entry while somebody else has a reference to it
++/// and it isn't locked. Here nobody has one.
 +#[test]
 +fn hash_map_eviction_scan_panics_during_unwinding() {
 +    with_timeout(|| {

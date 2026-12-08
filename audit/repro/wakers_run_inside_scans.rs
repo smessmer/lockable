@@ -193,7 +193,8 @@ fn tokio_tasks_and_a_scanning_thread(scan: Scan) -> Numbers {
     let counters = Arc::new(Counters::default());
     let start = Instant::now();
     let scanner = std::thread::spawn({
-        let (cache, stop, counters) = (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&counters));
+        let (cache, stop, counters) =
+            (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&counters));
         move || scan_until_stopped(&cache, scan, &stop, &counters)
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -335,11 +336,13 @@ fn inline_tasks_and_a_scanning_thread(scan: Scan, duration: Duration) -> Outcome
     let counters = Arc::new(Counters::default());
     let start = Instant::now();
     let mut threads = vec![std::thread::spawn({
-        let (cache, stop, counters) = (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&counters));
+        let (cache, stop, counters) =
+            (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&counters));
         move || scan_until_stopped(&cache, scan, &stop, &counters)
     })];
     for _ in 0..2 {
-        let (cache, stop, counters) = (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&counters));
+        let (cache, stop, counters) =
+            (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&counters));
         threads.push(std::thread::spawn(move || {
             let task = Arc::new(InlineTask {
                 future: Mutex::new(Some(Box::pin(lock_again_and_again(cache, stop, counters)))),
@@ -380,7 +383,8 @@ fn inline_tasks_and_a_scanning_thread(scan: Scan, duration: Duration) -> Outcome
 
 #[test]
 fn inline_executor_and_lock_entries_unlocked_for_at_least() {
-    let outcome = inline_tasks_and_a_scanning_thread(Scan::UnlockedEntries, Duration::from_secs(20));
+    let outcome =
+        inline_tasks_and_a_scanning_thread(Scan::UnlockedEntries, Duration::from_secs(20));
     println!("inline executor, scan UnlockedEntries: {outcome:?}");
     assert!(matches!(outcome, Outcome::RanFine(_)), "{outcome:?}");
 }

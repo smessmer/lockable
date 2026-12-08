@@ -36,7 +36,7 @@ Each file in `repro/` is an integration test that uses only the public API. To r
 |---|---|---|
 | `repro/panic_in_key_clone_during_lock_entries_unlocked.rs` | `LockableLruCache::lock_entries_unlocked_for_at_least` hangs forever, with the map-wide mutex held, when `K::clone` panics for the second or a later entry it returns. | `clone_of_the_second_key_panics` fails after its 10 s timeout with `Hangs`. Passes with `fix-lock_all_unlocked.patch`. |
 | `repro/wakers_run_inside_scans.rs` | The TODO of invariant 3 with real executors: wakers of tokio tasks run while a scan holds the map-wide mutex. Harmless with tokio's wakers; an executor that polls inside `wake()` deadlocks the cache. Run with `--release -- --nocapture`, one test at a time. | The four tests that expect no waker inside a scan fail; the tokio ones print how often it happened, the inline-executor ones hang within a fraction of a second. |
-| `repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs` | A locking call with a `SoftLimit` that doesn't return an error drops the caller's `on_evict` closure while it holds the map-wide mutex, whether or not it evicted anything. If the closure owns a guard, a waiting lock request or a waiting `lock_all_entries` stream of the same map, the call hangs forever with the mutex held. If a destructor in the closure panics, the mutex stays locked for good and isn't poisoned (Rust doesn't drop the value of a match arm, here the lock, when a destructor of the arm's variables panics). The four tests of its module `key_panics` let each call of `K::hash`, `K::eq` and `K::clone` inside a locking call panic, one at a time, and look at the mutex when the closure gets dropped. | 32 of 33 tests fail, 24 of them with `Hangs`, after about a minute. All pass with `fix-drop-of-on_evict-closure.patch`. |
+| `repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs` | A locking call with a `SoftLimit` that doesn't return an error drops the caller's `on_evict` closure while it holds the map-wide mutex, whether or not it evicted anything. If the closure owns a guard, a waiting lock request or a waiting `lock_all_entries` stream of the same map, the call hangs forever with the mutex held. If a destructor in the closure panics, the mutex stays locked for good and isn't poisoned (Rust doesn't drop the value of a match arm, here the lock, when a destructor of the arm's variables panics). The file is also the regression test of the fix, so it has more in it than the finding: 64 tests in which the closure of one of the eight calls owns such a thing, with a control; 30 for calls that end in another way (`on_evict` returns an error or panics, the future of the call gets dropped); 8 for a `LockableLruCache`; and 4 (`key_panics`) that let each call of `K::hash`, `K::eq` and `K::clone` inside a locking call panic, one at a time, and look at the mutex when the closure gets dropped. | Not measured yet for this version of the file, which has 107 tests. (The earlier one had 33, and 32 of them failed, 24 with `Hangs`.) All 107 pass with `fix-drop-of-on_evict-closure.patch`. |
 | `repro/destructor_in_an_on_evict_closure_locks_the_key_of_the_call.rs` | What that fix can't change: where the call already holds the lock for its key when it drops the closure (a new key, and `try_lock` and `try_lock_async` whenever they get the lock), a destructor in the closure that locks that key waits for its own thread. `blocking_lock` and `async_lock` on a key that has an entry drop the closure before they wait. | Fails: all eight calls hang. With the fix it passes, after ten seconds: it expects the two calls of the last sentence to return and the six others to hang. |
 | `repro/requests_behind_a_dropped_stream_wait_forever.rs` | A `lock_all_entries` stream that waits for several entries gets dropped, and dropping one of its lock requests panics: because the map is poisoned (every such stream then), or because `K::hash` panics in the cleanup. `FuturesUnordered` leaks the stream's other requests, and a lock request that is in line behind one of them waits forever instead of getting the lock or panicking. | The two controls pass. `stream_gets_dropped_on_a_poisoned_map` fails with three of four requests in `WaitsForever`, `key_hash_panics_in_the_cleanup_of_a_dropped_stream` with one of two. Same for both map types and with `--all-features`. |
 | `repro/key_hash_panics_in_a_rehash_while_the_thread_unwinds.rs` | A locking call that runs in a destructor while its thread unwinds from another panic, with `K::hash` panicking while the hash table rehashes in place. std doesn't poison the mutex then, the hash table has dropped the entries it hadn't rehashed yet, and the map goes on working without them: keys that guards exist for get a second guard, and unlocked entries have lost their values. Run with `-- --nocapture` to see the state of the map. | The two controls pass (on a thread that isn't unwinding, the map is unusable afterwards). `locking_call_on_a_thread_that_is_unwinding` fails with `MUTUAL EXCLUSION BROKEN` for both map types, also with `--all-features`. |
@@ -56,24 +56,50 @@ With it, `cargo test --all-features`, `cargo test --no-default-features` and
 `_lock_entries_for_key_async` takes it and hands it back. The four calls drop it once they have released the
 map-wide mutex and have put their `ReplicaArc` into an `EntryHandle` or a `Guard` (which cleans up if a
 destructor in the closure panics), and before they wait for the entry. With it, the same three commands pass
-(1136 and 557 unit tests, two and one more than without it), and so do the 33 tests of the reproduction.
+(1137 and 558 unit tests, three and two more than without it), and so do the 107 tests of the reproduction.
 
-The crate's own tests don't tell a right version of this patch from a wrong one, so the reproduction is its
-regression test and should go into `tests/` with it. Three earlier versions were wrong, and all three passed
-the crate's test suite. The first dropped the limit at the end of the block that holds the map-wide mutex:
-the `ReplicaArc` isn't in an `EntryHandle` yet at that point, and a panic in a destructor of the closure
-would have left an entry without a value behind. The second let `_lock_entries_for_key_async` borrow the
-limit too. A `&mut` that lives across an `.await` is part of the future, and `&mut T` is never `UnwindSafe`,
-so the futures of `try_lock_async` and `try_lock_owned_async` lost `UnwindSafe`, and a
-`FutureExt::catch_unwind` on them stopped compiling. Now nothing borrows the limit across an `.await`, and
-the patch adds a test that checks `UnwindSafe` for these two futures at compile time. The third had the
-limit and the key in the value of the block that holds the map-wide mutex, in `async_lock` and
-`try_lock_async`. Rust doesn't drop the value of a block when a destructor of the block's variables panics,
-so these two calls leaked the closure and the key if unlocking the mutex panicked. Unlocking only panics
-when the invariant check of `slow_assertions` fails, so that took a map that was broken already. Now the
-limit and the key live outside of that block. And a variant of the third version that drops the limit
-before it unlocks the mutex when a method of the key panics passes the crate's tests and the first 29 tests
-of the reproduction. The four `key_panics` tests were added for that; two of them fail on it.
+The crate's own tests don't tell a right version of this patch from a wrong one, so the patch needs tests of
+its own: the reproduction, which should go into `tests/` with it, and the unit tests that it adds. Three
+earlier versions were wrong, and all three passed the crate's test suite. The first dropped the limit right
+after the block that holds the map-wide mutex: the `ReplicaArc` isn't in an `EntryHandle` yet at that point,
+and a panic in a destructor of the closure would have left an entry without a value behind. The second let
+`_lock_entries_for_key_async` borrow the limit too. A `&mut` that lives across an `.await` is part of the
+future, and `&mut T` is never `UnwindSafe`, so the futures of `try_lock_async` and `try_lock_owned_async`
+lost `UnwindSafe`, and a `FutureExt::catch_unwind` on them stopped compiling. Now nothing borrows the limit
+across an `.await`, and the patch adds a test that checks `UnwindSafe` for these two futures at compile
+time. The third had the limit and the key in the value of the block that holds the map-wide mutex, in
+`async_lock` and `try_lock_async`. Rust doesn't drop the value of a block when a destructor of the block's
+variables panics, so these two calls leaked the closure and the key if unlocking the mutex panicked.
+Unlocking only panics when the check of invariant 2 fails, which exists with `slow_assertions` and in the
+crate's unit tests. So that took a map that was broken already, and the tests on the public API don't get
+there. Now the limit and the key live outside of that block, and the patch adds a unit test,
+`limit_gets_dropped_if_unlocking_entries_panics`, that breaks invariant 2 from inside `K::hash` while the
+call holds the mutex, with a `ReplicaArc` that only code inside the crate can have.
+
+To see what these tests notice, 17 wrong variants of the patch were made, each a small change to the patched
+`src/lockable_map_impl.rs`. They aren't in this folder. The crate's own unit tests pass with every one of
+them (the second version doesn't compile with the `unwind_safe` tests of the patch; without them it passes
+too). "The unit test" below is the new one, and the numbers are tests of the reproduction that fail.
+
+| Wrong variant | Noticed by |
+|---|---|
+| The limit gets dropped while the map-wide mutex is locked, in all four calls | the unit test, 78 of the 107 |
+| The same, only in the four `_owned` calls | the unit test, 41 |
+| The same, only for a `LockableLruCache` | 8, all in `lru_cache` |
+| The same, only when `on_evict` returns an error | 8, all `on_evict_returns_an_error` |
+| The same, only when `on_evict` panics, in `blocking_lock` and `try_lock` | 4, all `on_evict_panics` |
+| The sync half of the patch is missing | the unit test, 38 |
+| The async half of the patch is missing | the unit test, 40 |
+| The limit gets dropped right after the block that holds the mutex, before the `EntryHandle` or `Guard` exists (the first version) | 12 |
+| The same, only for a key that has an entry, in `blocking_lock` and `async_lock` | 4 |
+| The same, only in the four `_owned` calls | 6 |
+| The same, only in `try_lock` | 2 |
+| `blocking_lock` and `async_lock` keep the limit until they have waited for the entry | 10 |
+| The same, only in the two `_owned` calls | 5 |
+| No drop where the call has the lock already: the limit goes out of scope after the `Guard` has become the return value | 12 |
+| The second version | the `unwind_safe` tests, which don't compile. All 107 pass. |
+| The third version | the unit test. All 107 pass. |
+| The third version with the limit declared after the lock on the mutex: a panic inside the block then drops it under the mutex | the unit test, 2 in `key_panics` |
 
 `auto-trait-probes/` asks the same kind of question 2113 times, each in a test target of its own: is the
 future of this call `Send`, `Sync`, `UnwindSafe`, `RefUnwindSafe`, `Unpin`, `'static`, and does it compile
@@ -92,16 +118,16 @@ One run takes about half a minute. With this version of the patch no probe diffe
 don't compile fail with the same first error. With the second version, 38 probes that compile at `5e4e2c2`
 didn't anymore, and 215 others failed with another first error, all 253 of them about `UnwindSafe` or
 `catch_unwind`. 144 of the probes that don't compile can't be moved by a change to the bodies of these
-calls: they pass an `async` closure that uses what it captures, which isn't an `FnMut` that returns a
-future, so the signature turns them down. And the probes only look at types.
+calls: they pass an `async move` closure that uses what it owns. The future of such a closure borrows from
+the closure, so it isn't an `FnMut` that returns a future, and the signature turns it down. And the probes
+only look at types.
 
 What they don't see is the stack. In a build without optimizations, the patch makes the async calls move
 the limit around more often. Counted in copies of what the closure owns, on the stack below the caller:
 `async_lock` 25 instead of 15, `try_lock_async` 24 instead of 15, `async_lock_owned` 17 instead of 7,
 `try_lock_owned_async` 16 instead of 7, `blocking_lock` 4 as before, `try_lock` 3 instead of 4. With a
 closure that owns 64 KiB, `async_lock` needs 1.64 MB of stack instead of 0.99 MB. With optimizations there
-is no such copy, with or without the patch. The futures are at most 8 bytes larger or smaller. (Measured
-once, with a test that isn't in this folder.)
+is no such copy, with or without the patch. (Measured once, with a test that isn't in this folder.)
 
 What the patch can't change: a new entry gets locked while the map-wide mutex is held, and `try_lock` and
 `try_lock_async` lock under it on purpose. On those paths the call holds the lock for its key when it drops
@@ -183,8 +209,9 @@ to return or evict such entries, and `entry_that_gets_locked_right_after_the_sca
   happens when a map call runs while its thread is unwinding from another panic (in a destructor that
   catches the second panic) and `K::hash` panics under `entries`: std doesn't poison the mutex then, and the
   map keeps working with an entry without a value that nobody references, with an LRU node that isn't in
-  its hash map, or with an entry that a limit only evicts if a scan finds it referenced and unlocked, in a
-  race with a call for its key. (If the hash table rehashes at that
+  its hash map, or with an entry that a limit only evicts while somebody else has a reference to it and it
+  isn't locked: a `blocking_lock` or `async_lock` for its key, or a `lock_all_entries` stream, that has
+  looked the entry up and hasn't locked it yet. (If the hash table rehashes at that
   moment, it is worse, see `repro/key_hash_panics_in_a_rehash_while_the_thread_unwinds.rs`.) One shows
   `K::drop` panicking while a waiting stream gets dropped, which leaves a key locked for good, and one shows
   that `slow_assertions` turns such a state into an abort of the process.
@@ -211,7 +238,7 @@ to return or evict such entries, and `entry_that_gets_locked_right_after_the_sca
 (`src/l8_hashmap_tests.rs`, `src/l8_api_tests.rs`, `src/l8_panic_in_key.rs`) and `tests/l8_limit_claims.rs`.
 Everything in it runs on one thread.
 
-- `cargo test --all-features --lib l8_ -- --nocapture`: 6 pass, in about 6 s. Three of them are randomized
+- `cargo test --all-features --lib l8_ -- --nocapture`: 6 pass, in about 6 s. Four of them are randomized
   comparisons with a small exact model: `HashMapWithInsertionOrder` and the `MapLike` implementation of
   `lru::LruCache` step by step (same entries at the same addresses, same order of the queue, same eviction
   order), and the locking API of both map types with and without limits (which entries a call hands to

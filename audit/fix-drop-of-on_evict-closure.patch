@@ -29,7 +29,7 @@ index 44abac0..26387b6 100644
          on_evict: OnEvictFn,
      },
 diff --git a/src/lockable_map_impl.rs b/src/lockable_map_impl.rs
-index 0442bc9..41a24e3 100644
+index 0442bc9..2db7c52 100644
 --- a/src/lockable_map_impl.rs
 +++ b/src/lockable_map_impl.rs
 @@ -200,11 +200,24 @@ where
@@ -267,6 +267,180 @@ index 0442bc9..41a24e3 100644
      }
  
      /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
+@@ -1458,4 +1516,173 @@ mod tests {
+         assert!(message.contains("Invariant 2 violated"), "{message}");
+         assert!(map.entries.is_poisoned());
+     }
++
++    /// A locking call still drops its limit if unlocking `entries` panics: once, and after `entries` got unlocked.
++    /// Unlocking can panic in tests and with the `slow_assertions` feature, when the check of invariant 2 fails.
++    /// `on_evict` and what it owns are the user's, so the call must not lose them then either.
++    ///
++    /// Rust doesn't drop the value of a block when a destructor of the block's variables panics. So the limit
++    /// must not be part of the value of the block that holds `entries`, and this test fails if it is.
++    #[test]
++    fn limit_gets_dropped_if_unlocking_entries_panics() {
++        use crate::{AsyncLimit, SyncLimit};
++        use futures::executor::block_on;
++        use std::cell::RefCell;
++        use std::hash::Hasher;
++        use std::num::NonZeroUsize;
++        use std::panic::{AssertUnwindSafe, catch_unwind};
++        use std::sync::{Arc, Mutex, TryLockError};
++
++        thread_local! {
++            /// The next call of `K::hash` on this thread runs this first
++            static HOOK_IN_HASH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
++        }
++
++        #[derive(PartialEq, Eq, Clone)]
++        struct Key(i64);
++
++        impl Hash for Key {
++            fn hash<H: Hasher>(&self, state: &mut H) {
++                let hook = HOOK_IN_HASH.with(|hook| hook.borrow_mut().take());
++                if let Some(hook) = hook {
++                    hook();
++                }
++                self.0.hash(state);
++            }
++        }
++
++        type Map = LockableMapImpl<Key, String, LockableHashMapConfig>;
++
++        /// Something that `on_evict` owns. When it gets dropped, it writes down what state `entries` is in.
++        struct LooksAtEntriesWhenDropped {
++            map: Arc<Map>,
++            seen: Arc<Mutex<Vec<&'static str>>>,
++        }
++
++        impl Drop for LooksAtEntriesWhenDropped {
++            fn drop(&mut self) {
++                let state = match self.map.entries.try_lock() {
++                    Ok(_) => "unlocked",
++                    Err(TryLockError::Poisoned(_)) => "unlocked and poisoned",
++                    Err(TryLockError::WouldBlock) => "locked",
++                };
++                self.seen.lock().unwrap().push(state);
++            }
++        }
++
++        fn max_entries() -> NonZeroUsize {
++            NonZeroUsize::new(100).unwrap()
++        }
++
++        macro_rules! sync_limit {
++            ($owned:ident) => {
++                SyncLimit::SoftLimit {
++                    max_entries: max_entries(),
++                    on_evict: move |_evicted| {
++                        let _owned_by_the_closure = &$owned;
++                        Ok::<(), ()>(())
++                    },
++                }
++            };
++        }
++        macro_rules! async_limit {
++            ($owned:ident) => {
++                AsyncLimit::SoftLimit {
++                    max_entries: max_entries(),
++                    on_evict: move |_evicted| {
++                        let _owned_by_the_closure = &$owned;
++                        async { Ok::<(), ()>(()) }
++                    },
++                }
++            };
++        }
++
++        // Each of the four calls that take a limit, for a map that is borrowed and for one in an `Arc`
++        type Call = fn(&Arc<Map>, LooksAtEntriesWhenDropped);
++        let calls: [(&str, Call); 8] = [
++            ("blocking_lock", |map, owned| {
++                std::mem::drop(Map::blocking_lock(&**map, Key(1), sync_limit!(owned)));
++            }),
++            ("blocking_lock, Arc", |map, owned| {
++                std::mem::drop(Map::blocking_lock(
++                    Arc::clone(map),
++                    Key(1),
++                    sync_limit!(owned),
++                ));
++            }),
++            ("try_lock", |map, owned| {
++                std::mem::drop(Map::try_lock(&**map, Key(1), sync_limit!(owned)));
++            }),
++            ("try_lock, Arc", |map, owned| {
++                std::mem::drop(Map::try_lock(Arc::clone(map), Key(1), sync_limit!(owned)));
++            }),
++            ("async_lock", |map, owned| {
++                std::mem::drop(block_on(Map::async_lock(
++                    &**map,
++                    Key(1),
++                    async_limit!(owned),
++                )));
++            }),
++            ("async_lock, Arc", |map, owned| {
++                std::mem::drop(block_on(Map::async_lock(
++                    Arc::clone(map),
++                    Key(1),
++                    async_limit!(owned),
++                )));
++            }),
++            ("try_lock_async", |map, owned| {
++                std::mem::drop(block_on(Map::try_lock_async(
++                    &**map,
++                    Key(1),
++                    async_limit!(owned),
++                )));
++            }),
++            ("try_lock_async, Arc", |map, owned| {
++                std::mem::drop(block_on(Map::try_lock_async(
++                    Arc::clone(map),
++                    Key(1),
++                    async_limit!(owned),
++                )));
++            }),
++        ];
++
++        for (name, call) in calls {
++            let map = Arc::new(Map::new(LockableHashMapConfig));
++            // An entry without a value, and a [ReplicaArc] for it that isn't in an [EntryHandle]
++            let replica = match map.entries.lock().unwrap().get_or_insert_none(&Key(2)) {
++                GetOrInsertNoneResult::Existing(entry) | GetOrInsertNoneResult::Inserted(entry) => {
++                    PrimaryArc::clone(entry)
++                }
++            };
++            // The call hashes its key while it holds `entries`. That is where the [ReplicaArc] goes away, without
++            // the cleanup of invariant 2C. So when the call unlocks `entries`, invariant 2 is broken: there is an
++            // entry without a value that nobody has a [ReplicaArc] for.
++            HOOK_IN_HASH.with(|hook| {
++                *hook.borrow_mut() = Some(Box::new(move || std::mem::drop(replica)));
++            });
++            let seen = Arc::new(Mutex::new(Vec::new()));
++            let owned = LooksAtEntriesWhenDropped {
++                map: Arc::clone(&map),
++                seen: Arc::clone(&seen),
++            };
++
++            let result = catch_unwind(AssertUnwindSafe(|| call(&map, owned)));
++
++            assert!(
++                HOOK_IN_HASH.with(|hook| hook.borrow().is_none()),
++                "{name}: the call didn't hash its key"
++            );
++            let payload = result.expect_err("The call didn't panic");
++            let message = payload.downcast_ref::<&str>().copied().unwrap_or_default();
++            assert!(
++                message.contains("Invariant 2 violated"),
++                "{name}: {message}"
++            );
++            assert_eq!(
++                vec!["unlocked and poisoned"],
++                *seen.lock().unwrap(),
++                "{name}: the state of `entries` each time the limit got dropped",
++            );
++        }
++    }
+ }
 diff --git a/src/tests.rs b/src/tests.rs
 index f611b41..3552522 100644
 --- a/src/tests.rs
