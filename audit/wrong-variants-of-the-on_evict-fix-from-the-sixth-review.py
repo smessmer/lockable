@@ -104,7 +104,7 @@ FAST_PATH = """                // Fast path: if nobody holds the entry, we don't
 # ---------------------------------------------------------------------------------------------------------
 
 def tail_of(body):
-    start = body.index("        match mutex {\n")
+    start = k.position(body, "        match mutex {\n")
     assert body.endswith("        }\n    }\n\n"), body[-60:]
     return start, len(body) - len("    }\n\n")
 
@@ -280,7 +280,9 @@ def y05(t):
     """ARTIFICIAL. Only for a LockableLruCache: when `on_evict` panics in `blocking_lock` or `try_lock`, or
     when the future of `on_evict` panics in `async_lock` or `try_lock_async`, the call catches the panic,
     locks `entries`, drops the limit while it holds that lock, and resumes the panic (m16 and a18, only for
-    the LRU cache).
+    the LRU cache). (Its handler in the async calls is the one of a18 and locks with `_entries()`, which
+    panics on a poisoned map. key_panics_lru_cache::async_lock and key_panics_lru_cache::try_lock_async fail
+    for that reason, and not because they see the limit dropped under the mutex.)
     Breaks (2) on the path 'on_evict or its future panics' for LockableLruCache, all eight calls."""
     t = replace(t, k.SYNC_LOCK_ENTRIES, f"""            let locked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
                 Self::_lock_entries_for_key_sync(&this, &key, &mut limit)
@@ -582,7 +584,7 @@ def y15(t):
 def y16(t):
     """ARTIFICIAL. Only for a LockableLruCache, and only when `on_evict` returns an error in its first call,
     all eight calls: the limit is dropped while `entries` is locked (m14, for the LRU cache and the first
-    call; a08 does it for the second call).
+    call; a08 does it from the second call on).
     Breaks (2) on the path 'on_evict returns an error', first call, for LockableLruCache."""
     t = g.a08(t)
     return replace(t, "if num_calls >= 2 {\n", f"if {k.IS_LRU} && num_calls == 1 {{\n", 3)
@@ -881,5 +883,5 @@ if __name__ == "__main__":
     text = k.read_input(patched)
     mutated = VARIANTS[name](text)
     assert mutated != text
-    open(out, "w").write(mutated)
+    k.write_file(out, mutated)
     print(" ".join(VARIANTS[name].__doc__.split()))

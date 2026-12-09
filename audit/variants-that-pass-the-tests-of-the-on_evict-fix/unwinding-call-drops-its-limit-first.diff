@@ -1,0 +1,66 @@
+A decision, not a slip, of the kind of q02 (wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py): a
+locking call that is made while its thread unwinds from a panic drops its limit before it does anything else,
+and goes on without a limit, so that neither `on_evict` nor a destructor of the closure runs later in the call.
+(In the four async calls it is the thread that polls the future for the first time.)
+
+The limit gets dropped once, while the mutex around all entries isn't locked, and before the call has a
+reference to an entry, so there is nothing to clean up if the drop panics. What changes: `on_evict` never gets
+called in such a call, so the map goes over its limit where there is something to evict. No test notices that:
+the tests that make a call while its thread unwinds have a limit of 10 entries and two entries in the map at
+most, so the call never has to evict.
+
+Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
+unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
+
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -474,6 +474,10 @@
+         S: Borrow<Self> + Clone,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
+     {
++        if std::thread::panicking() {
++            // MUTANT
++            std::mem::drop(std::mem::replace(&mut limit, SyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }));
++        }
+         let mutex = {
+             let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
+             Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+@@ -514,6 +518,13 @@
+         F: Future<Output = Result<(), E>>,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
++        let limit = if std::thread::panicking() {
++            // MUTANT
++            std::mem::drop(limit);
++            AsyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }
++        } else {
++            limit
++        };
+         let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+         let mutex = {
+             // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+@@ -558,6 +569,10 @@
+         S: Borrow<Self> + Clone,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
+     {
++        if std::thread::panicking() {
++            // MUTANT
++            std::mem::drop(std::mem::replace(&mut limit, SyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }));
++        }
+         let guard = {
+             let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
+             Self::_try_lock_mutex_for_key(&mut entries, &key)
+@@ -583,6 +598,13 @@
+         F: Future<Output = Result<(), E>>,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
++        let limit = if std::thread::panicking() {
++            // MUTANT
++            std::mem::drop(limit);
++            AsyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }
++        } else {
++            limit
++        };
+         let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+         let guard = {
+             // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before

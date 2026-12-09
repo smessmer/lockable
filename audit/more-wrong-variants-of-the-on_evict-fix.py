@@ -662,9 +662,10 @@ def nothing_to_evict(t, async_lock):
 
 def a15(t):
     """ARTIFICIAL. Only when the map, with an entry for the key of the call, is over the limit of the call and
-    the scan finds nothing to evict (all other entries are locked, the branch
+    the scan finds nothing to evict (no other entry is unlocked and has a value, the branch
     `if locked.is_empty() { break entries; }`), all eight calls: the limit is dropped inside the block that
-    holds `entries`.
+    holds `entries`. (The variant marks this case with the value 1000 in its count of the calls of
+    `on_evict`. So it does the same in a locking call that has called `on_evict` 1000 times or more.)
     Breaks (2) on the path 'over the limit, nothing to evict'."""
     return nothing_to_evict(t, async_lock=True)
 
@@ -799,7 +800,8 @@ def a18(t):
     other_paths::*::future_of_on_evict_panics failed on no other variant. (Like m15, its handler locks with
     `_entries()`, which panics on a poisoned map: when a method of the key panics under the mutex inside the
     future of `on_evict`, the call comes out with the panic about the poisoned mutex and not with the one of
-    the key. key_panics::async_lock and key_panics::try_lock_async fail for that reason.)"""
+    the key. key_panics::async_lock, key_panics::try_lock_async and the same two tests of
+    key_panics_lru_cache fail for that reason.)"""
     return in_function(t, k.ASYNC_HELPER, lambda body: replace(body, "                    evicting.await?;\n", """                    let evicted =
                         futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(evicting)).await;
                     let evicted = match evicted {
@@ -858,5 +860,5 @@ if __name__ == "__main__":
     text = k.read_input(patched)
     mutated = VARIANTS[name](text)
     assert mutated != text
-    open(out, "w").write(mutated)
+    k.write_file(out, mutated)
     print(" ".join(VARIANTS[name].__doc__.split()))

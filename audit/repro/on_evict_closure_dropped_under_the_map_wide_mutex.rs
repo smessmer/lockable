@@ -1124,13 +1124,14 @@ macro_rules! tests_with_a_key_whose_methods_panic {
                             }
                         }
                         // Measured with Rust 1.100. For a `LockableHashMap`: 20 or 21 runs for `K::hash`, 9 to 12
-                        // for `K::eq`, 25 for `K::clone`. For a `LockableLruCache`: 21 runs for `K::hash`, 7 to 9
-                        // for `K::eq`, 8 for `K::clone`. The numbers that vary depend on the random seed of the
-                        // hasher of the map. With either kind of map, the hash table now and then compares two
-                        // different keys. And with a `LockableHashMap`, in the setup "key with a value, over the
-                        // limit", the scan for an entry to evict looks up one more key when it comes to the entry
-                        // of the key of the call first. If a method stopped panicking inside of the call, the
-                        // test wouldn't test anything for it anymore.
+                        // for `K::eq`, 25 for `K::clone`. For a `LockableLruCache`: 21 runs for `K::hash`, 8 for
+                        // `K::clone`, and for `K::eq` 7 in most runs and more in a few (8 to 26 in 118 of 4800
+                        // measurements). The numbers that vary depend on the random seed of the hasher of the
+                        // map. With either kind of map, the hash table now and then compares two different keys.
+                        // And with a `LockableHashMap`, in the setup "key with a value, over the limit", the scan
+                        // for an entry to evict looks up one more key when it comes to the entry of the key of
+                        // the call first. If a method stopped panicking inside of the call, the test wouldn't
+                        // test anything for it anymore.
                         let expected_at_least = match method {
                             Method::Hash => $runs_of_hash,
                             Method::Eq => $runs_of_eq,

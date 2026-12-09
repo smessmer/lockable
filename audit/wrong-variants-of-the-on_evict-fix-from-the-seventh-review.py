@@ -100,11 +100,19 @@ def q01(t):
     lock on `entries`: the lookup is the scrutinee of the `match`, and the lock is a temporary in it. A
     temporary of a `match` scrutinee lives until the end of the `match`, so both arms run while `entries` is
     locked: the limit gets dropped under `entries`, and for a key that has an entry the call waits for the
-    entry under `entries`, which whoever holds the entry needs in order to unlock it. (p02 has such a
-    temporary in an `if let` of `try_lock`.) The crate's own tests notice it too: tests of its unit tests and
-    of tests/blocking_lock_in_async_context.rs deadlock, so these two test programs don't end, and a test of
-    tests/lockpool.rs fails after the 60 seconds that it waits.
-    Breaks (2) in blocking_lock and blocking_lock_owned, on every path that gets to the `match`."""
+    entry under `entries`. Nobody else can use the map while it waits. Whoever holds the entry can still
+    unlock it: a [Guard] unlocks its entry without `entries` when somebody else has a reference to the entry,
+    and the waiting call has one. But the call never gets the entry if the holder makes another call on the
+    map before it unlocks, or if the holder had begun to unlock before the call looked the entry up (the
+    holder then locks `entries` for the unlock). And if the wait panics because the call is made in an async
+    context, the cleanup of the [EntryHandle] locks `entries` a second time on the same thread and never
+    comes back. (p02 has such a temporary in an `if let` of `try_lock`.) The crate's own tests notice it too:
+    tests of its unit tests and of tests/blocking_lock_in_async_context.rs deadlock, so these two test
+    programs don't end, and a test of tests/lockpool.rs fails after the 60 seconds that it waits. If unlocking
+    `entries` panics at the end of the `match`, the [Guard] that the arm made is lost, and the key of the
+    call in it never gets dropped.
+    Breaks (2) in blocking_lock and blocking_lock_owned, in both arms of the `match`, so whenever the lookup
+    returns. (If a method of the key panics in the lookup, the temporary gets dropped before the limit.)"""
     def edit(body):
         body = replace(body, "        let mutex = {\n" + k.SYNC_BLOCK_LOAD + "        };\n" + k.MATCH,
                        """        match Self::_load_or_insert_mutex_for_key(
@@ -136,8 +144,11 @@ def q03(t):
     the lock afterwards. The lock is in a variable that is declared before the handle. If a destructor in
     the closure panics, the handle gets dropped first, while the entry is still locked through that
     variable: its cleanup finds a second reference and leaves the entry in the map. For a new key, an entry
-    without a value that nobody has a reference to stays behind.
-    Breaks (3) for a new key: try_lock, try_lock_owned, try_lock_async, try_lock_owned_async."""
+    without a value that nobody has a reference to stays behind, and that is what the tests notice. For a key
+    that has a value, the entry gets unlocked without `on_unlock`, so a LockableLruCache keeps the old time of
+    the entry's last unlock.
+    Breaks (3) in try_lock, try_lock_owned, try_lock_async and try_lock_owned_async whenever they get the
+    lock."""
     new = """        let Some((mutex, guard)) = guard else {
             // Somebody else holds the entry. Dropping `on_evict` is user code.
             std::mem::drop(limit);
@@ -155,12 +166,15 @@ def q03(t):
 
 def q04(t):
     """PLAUSIBLE (the borrow checker asks for the `this.clone()`). `try_lock` is one expression, with the lock
-    on `entries` as a temporary of it: no block, no variable, no explicit drop of the limit. In the 2024
-    edition the temporaries of the tail expression get dropped first, so `entries` is unlocked when the
-    limit goes out of scope. But the [Guard] is the return value by then (as with m10, here in `try_lock`
-    only and without a block), and it is lost if a destructor in the closure panics. It is lost too if
-    unlocking `entries` panics: Rust doesn't drop the value of an expression when a destructor of its
-    temporaries panics. The [Guard] and the key in it then never get dropped, so the key stays locked.
+    on `entries` as a temporary of it: no block, no variable, no explicit drop of the limit. The limit is a
+    parameter of the function, and the temporaries of the last expression of a function get dropped before
+    its parameters, so `entries` is unlocked when the limit goes out of scope. But the [Guard] is the return
+    value by then (as with m10, here in `try_lock` only and without a block), and it is lost if a destructor
+    in the closure panics. It is lost too if unlocking `entries` panics: Rust doesn't drop the value of an
+    expression when a destructor of its temporaries panics. The [Guard] and the key in it then never get
+    dropped. (With the patch the lock on the entry is lost in that case too, because it is in the value of
+    the block that holds `entries`. What this variant loses on top of that is the key of the call, and that
+    is what the unit tests notice.)
     Breaks (3) in try_lock and try_lock_owned whenever they get the lock."""
     def edit(body):
         return replace(body, "        let guard = {\n" + k.SYNC_BLOCK_TRY + "        };\n" + TRY_TAIL,
@@ -374,9 +388,9 @@ def e03(t):
 
 def e04(t):
     """ARTIFICIAL. Only in `blocking_lock`, for a key that has an entry, when the call is made in an async
-    context (inside `block_on` of a tokio runtime, where waiting for the entry panics): the limit is never
-    dropped. The variant finds out with a probe: `blocking_lock` of a new tokio mutex panics in an async
-    context.
+    context (on a thread that runs tokio tasks, for example inside `block_on` or in a spawned task, where
+    waiting for the entry panics): the limit is never dropped. The variant finds out with a probe:
+    `blocking_lock` of a new tokio mutex panics in an async context.
     Breaks (1) on the path 'blocking_lock panics because it is called in an async context':
     blocking_lock, blocking_lock_owned."""
     def edit(body):
@@ -397,9 +411,11 @@ def e04(t):
 def e05(t):
     """ARTIFICIAL. a15, but not in the first round of the eviction loop: only when the call has called
     `on_evict` at least once and the scan of a later round finds nothing to evict (the map, with an entry
-    for the key of the call, is still over the limit, and all other entries are locked by then, for example
-    because `on_evict` kept the guards that it got), all eight calls: the limit is dropped inside the block
-    that holds `entries`.
+    for the key of the call, is still over the limit, and no other entry is unlocked and has a value by
+    then, for example because `on_evict` kept the guards that it got), all eight calls: the limit is dropped
+    inside the block that holds `entries`. (Like a15, the variant marks this case with the value 1000 in its
+    count of the calls of `on_evict`. So it does the same in a locking call that has called `on_evict` 1000
+    times or more.)
     Breaks (2) on the path 'over the limit, nothing to evict', after a call of on_evict."""
     t = g.under_mutex_if(t, "num_calls >= 1000")
     t = g.count_on_evict_calls(t, sync_arg="limit.as_mut().unwrap()")
@@ -432,5 +448,5 @@ if __name__ == "__main__":
     text = k.read_input(patched)
     mutated = VARIANTS[name](text)
     assert mutated != text
-    open(out, "w").write(mutated)
+    k.write_file(out, mutated)
     print(" ".join(VARIANTS[name].__doc__.split()))

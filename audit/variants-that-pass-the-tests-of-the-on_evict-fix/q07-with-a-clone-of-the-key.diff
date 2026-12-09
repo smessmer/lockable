@@ -1,0 +1,52 @@
+Artificial. The variant q07 of wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py with a clone: in
+`async_lock`, `try_lock_async` and their `_owned` variants, a clone of the key is in the value of the block that
+holds the mutex around all entries, and becomes the key of the `EntryHandle` or `Guard`. The key of the call
+stays outside of the block and gets dropped. If unlocking the mutex panics at the end of the block, the clone
+never gets dropped. The unit tests of the patch count how often the key of the call gets dropped, and not what
+happens to its clones.
+
+Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
+unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
+
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -515,14 +515,17 @@
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
+         let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+-        let mutex = {
++        let (key_of_the_handle, mutex) = {
+             // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+             // `limit` gets dropped if the following panics. And `limit` and `key` still get dropped if unlocking
+             // panics, which it can with the checks of `slow_assertions`: Rust doesn't drop the value of a block
+             // when a destructor of the block's variables panics, so they must not be part of it.
+             let mut entries = entries;
+-            Self::_load_or_insert_mutex_for_key(&mut entries, &key)
++            let mutex = Self::_load_or_insert_mutex_for_key(&mut entries, &key);
++            (key.clone(), mutex)
+         };
++        let _key_of_the_call = key;
++        let key = key_of_the_handle;
+         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
+ 
+         match mutex {
+@@ -584,14 +587,17 @@
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
+         let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+-        let guard = {
++        let (key_of_the_handle, guard) = {
+             // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+             // `limit` gets dropped if the following panics. And `limit` and `key` still get dropped if unlocking
+             // panics, which it can with the checks of `slow_assertions`: Rust doesn't drop the value of a block
+             // when a destructor of the block's variables panics, so they must not be part of it.
+             let mut entries = entries;
+-            Self::_try_lock_mutex_for_key(&mut entries, &key)
++            let guard = Self::_try_lock_mutex_for_key(&mut entries, &key);
++            (key.clone(), guard)
+         };
++        let _key_of_the_call = key;
++        let key = key_of_the_handle;
+         // Now the global mutex is unlocked again so other threads can access the cache.
+         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.

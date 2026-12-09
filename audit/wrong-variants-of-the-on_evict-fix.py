@@ -16,8 +16,10 @@ and repro/on_evict_closure_dropped_in_more_combinations.rs, in tests/, and run t
 
 Each variant is the patched file with a few exact text replacements, so this only works on the version of the
 patch that is in this folder. The generators check their input first: it has to have every change that the
-patch of this folder makes to the code in front of the unit tests, or they stop with a message. A replacement
-whose old text isn't found exactly once (or the stated number of times) is an error too.
+patch of this folder makes to the code in front of the unit tests, or they stop with a message. They compare
+the lines in the hunks of the patch and not the rest of the file. So don't run a generator on a file that has
+other changes or that already is a variant: it can pass the check. A replacement whose old text isn't found
+exactly once (or the stated number of times), or a function that isn't found, is an error too.
 
 This file writes 19 variants. m13 is not a wrong variant, and m15 is one that the crate's own tests notice.
 The 17 others are the ones in the first table of the README. more-wrong-variants-of-the-on_evict-fix.py
@@ -32,17 +34,36 @@ PATCH = "fix-drop-of-on_evict-closure.patch"
 UNIT_TESTS = "#[cfg(test)]\nmod tests {\n"
 
 
+def read_file(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            return file.read()
+    except OSError as error:
+        sys.exit(f"Can't read {path}: {error.strerror}")
+    except UnicodeDecodeError:
+        sys.exit(f"Can't read {path}: it isn't UTF-8 text")
+
+
+def write_file(path, text):
+    try:
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(text)
+    except OSError as error:
+        sys.exit(f"Can't write {path}: {error.strerror}")
+
+
 def read_input(path, patched=True):
     """Reads `path` and makes sure that it has the changes that the patch of this folder makes to the code of
     src/lockable_map_impl.rs in front of the unit tests (with `patched=False`: that it doesn't have them yet).
     Each hunk of the patch for that part of the file has to be in it, the way the patch leaves it (with
     `patched=False`: the way the patch finds it). The unit tests of the file can be other ones: a hunk is left
-    out if it starts behind the code of the file and has the heading of the module of the unit tests."""
-    try:
-        text = open(path).read()
-        patch = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), PATCH)).read()
-    except OSError as error:
-        sys.exit(f"Can't read {error.filename}: {error.strerror}")
+    out if it starts behind the code of the file and has the heading of the module of the unit tests.
+
+    Only the lines in the hunks of the patch are compared: the changed lines and the context lines around
+    them. A change in another line of the code isn't noticed. A file that already is a variant passes if the
+    variant left these lines alone (a11, e03 and y21 do). The unit tests aren't compared."""
+    text = read_file(path)
+    patch = read_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), PATCH))
     code = text.split(UNIT_TESTS)[0]
     num_lines = code.count("\n") if UNIT_TESTS in text else 0
     hunks, in_file, old_left, new_left, line_number, too_short = [], False, 0, 0, 0, False
@@ -81,9 +102,16 @@ def replace(text, old, new, count=1):
     return text.replace(old, new)
 
 
+def position(text, marker, start=0):
+    found = text.find(marker, start)
+    if found < 0:
+        sys.exit(f"not found in the input: {marker[:90]!r}")
+    return found
+
+
 def function(text, start_marker, end_marker):
-    start = text.index(start_marker)
-    end = text.index(end_marker, start)
+    start = position(text, start_marker)
+    end = position(text, end_marker, start)
     return start, end
 
 
@@ -496,5 +524,5 @@ if __name__ == "__main__":
     base_text = read_input(base, patched=False)
     mutated = MUTANTS[name](text, base_text)
     assert mutated != text
-    open(out, "w").write(mutated)
+    write_file(out, mutated)
     print(MUTANTS[name].__doc__)

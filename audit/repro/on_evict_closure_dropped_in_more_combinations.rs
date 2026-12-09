@@ -8,15 +8,17 @@
 //! runs; a call that is made while its thread unwinds from a panic; and `blocking_lock` inside a tokio
 //! runtime.
 //!
-//! They were written in two reviews of the tests of the fix, next to wrong variants of the fix that the
-//! tests of that time didn't notice. `wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py` writes the
-//! variants of the first of these reviews (y01 to y21, y17b, z04, z05, z07, z08 and z13), and
-//! `wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py` those of the second (q02, q07, q02x, q02k
-//! and e01 to e06). The comment of each scenario names the ones that it notices. Eight of them aren't named
-//! here. y11, y12, y20, y21, e01 and e02 are about a lock or an unlock of the mutex around all entries that
-//! panics, and q07 never drops the key of the call when such an unlock panics: unit tests of the fix notice
-//! these seven. e03 is about a key of a `LockableLruCache` whose method panics, and `key_panics_lru_cache` in
-//! the first file notices it.
+//! They were written in two reviews of the tests of the fix, next to wrong variants of the fix. The ones
+//! that matter here are y01 to y21, y17b, z04, z05, z07, z08 and z13 of the first of these reviews, which
+//! `wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py` writes, and q02, q07, q02x, q02k and e01 to
+//! e06 of the second, which `wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py` writes. All of
+//! them but z13 passed the tests of the fix of that time: with z13 the run of the second file never ended.
+//! (Two unit tests of the crate failed with y17.) The comment of each scenario names the ones that it
+//! notices. (The first file notices y05, y13 and y15 by now, in its tests `key_panics_lru_cache`.) Eight of
+//! them aren't named here. y11, y12, y20, y21, e01 and e02 are about a lock or an unlock of the mutex around
+//! all entries that panics, and q07 never drops the key of the call when such an unlock panics: unit tests
+//! of the fix notice these seven. e03 is about a key of a `LockableLruCache` whose method panics, and
+//! `key_panics_lru_cache` in the first file notices it.
 //!
 //! (1) to (4) are the four things that a locking call has to make sure of for its limit, as the second
 //! file lists them.
@@ -625,6 +627,8 @@ fn on_evict_returns_an_error_in_its_third_call<M: TestMap>(call: Call<M>) {
 /// eviction loop. The closure owns the guard for key 3, key 5 has a value, and the limit is two entries.
 /// `on_evict` gets the guard for key 5 and keeps it, so in the second round all other entries are locked.
 /// The closure then owns two guards when it gets dropped. Afterwards the map has key 5 and nothing else.
+/// The scenario doesn't look at how often `on_evict` got called: what it compares would be the same in a
+/// call that never calls `on_evict`.
 /// Notices e05.
 fn nothing_to_evict_in_the_second_round<M: TestMap>(call: Call<M>) {
     let outcome = outcome_of(move || {
@@ -706,6 +710,8 @@ fn call_is_made_while_the_thread_unwinds<M: TestMap>(
 /// (3) when the call is made while its thread unwinds from a panic, for a new key: the destructor of something
 /// that the closure owns panics. The call has to have its reference to the new entry, and the lock on it, in a
 /// guard when that panic comes, so that the entry goes away again.
+/// The panic has to come out of the call, as it does when the thread isn't unwinding: a call that catches
+/// it and goes on fails this test too.
 /// Notices q02, with which the destructor never runs, and q02k.
 fn call_is_made_while_the_thread_unwinds_and_the_destructor_panics<M: TestMap>(call: Call<M>) {
     let outcome = outcome_of(move || {
@@ -994,8 +1000,9 @@ tests_for_a_map!(lru_cache, lockable::LockableLruCache<i64, String>);
 ///    then panics when it locks the mutex around all entries again. Notices y06.
 ///  - `key_hash_panics_inside_the_call`: (1) and (2) when `Key::hash` panics in its first call inside the
 ///    locking call, in its second call and so on, for a key that has a value, far from the limit.
-///    (One setup and one method of `key_panics` of `on_evict_closure_dropped_under_the_map_wide_mutex.rs`,
-///    which exists for the `LockableHashMap` only.) Notices y13 on the `LockableLruCache`.
+///    (One setup and one method of `key_panics` and `key_panics_lru_cache` of
+///    `on_evict_closure_dropped_under_the_map_wide_mutex.rs`. When this scenario was written, that file had
+///    `key_panics` for the `LockableHashMap` only.) Notices y13 on the `LockableLruCache`.
 ///
 /// Like every other scenario, each call under test runs on a thread of its own, so that a call that doesn't
 /// come back fails the test and doesn't stop the whole run.

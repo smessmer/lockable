@@ -334,7 +334,7 @@ index 0442bc9..5bff9a7 100644
 +
 +    /// The six tests above, for the map of a [LockableLruCache](crate::LockableLruCache). Both kinds of maps
 +    /// make their locking calls with the same code, and this test notices if that stops being true for what
-+    /// happens to the limit in these six places.
++    /// happens to the limit in these six cases.
 +    #[cfg(feature = "lru")]
 +    #[test]
 +    fn limit_gets_dropped_if_locking_or_unlocking_entries_of_a_cache_panics() {

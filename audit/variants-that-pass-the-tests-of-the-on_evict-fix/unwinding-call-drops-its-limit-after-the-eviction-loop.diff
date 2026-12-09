@@ -1,0 +1,85 @@
+A decision, not a slip, of the kind of q02 (wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py): a
+locking call whose thread unwinds from a panic unlocks the mutex around all entries when its eviction loop is
+done, drops its limit, and locks the mutex again to look up its entry. Unlike the variant that drops the limit
+first, it does call `on_evict`.
+
+The limit gets dropped once, while the mutex isn't locked, and before the call has a reference to an entry, so
+there is nothing to clean up if the drop panics. What changes: another thread can take the room that the
+eviction made, between the two locks. The same change in every call, and not only while a thread unwinds, fails
+the first, the sixth and the seventh of the unit tests `limit_gets_dropped_if_...` and the 16 tests
+`key_hash_panics_inside_the_call` of repro/on_evict_closure_dropped_in_more_combinations.rs: they expect a call
+to look up its entry before it unlocks the mutex and drops the limit.
+
+Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
+unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
+
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -476,6 +476,12 @@
+     {
+         let mutex = {
+             let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
++            if std::thread::panicking() {
++                // MUTANT
++                std::mem::drop(entries);
++                std::mem::drop(std::mem::replace(&mut limit, SyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }));
++                entries = <S as Borrow<Self>>::borrow(&this)._entries();
++            }
+             Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+         };
+         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
+@@ -514,13 +520,19 @@
+         F: Future<Output = Result<(), E>>,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
+-        let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
++        let (key, mut limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+         let mutex = {
+             // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+             // `limit` gets dropped if the following panics. And `limit` and `key` still get dropped if unlocking
+             // panics, which it can with the checks of `slow_assertions`: Rust doesn't drop the value of a block
+             // when a destructor of the block's variables panics, so they must not be part of it.
+             let mut entries = entries;
++            if std::thread::panicking() {
++                // MUTANT
++                std::mem::drop(entries);
++                std::mem::drop(std::mem::replace(&mut limit, AsyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }));
++                entries = <S as Borrow<Self>>::borrow(&this)._entries();
++            }
+             Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+         };
+         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
+@@ -560,6 +572,12 @@
+     {
+         let guard = {
+             let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
++            if std::thread::panicking() {
++                // MUTANT
++                std::mem::drop(entries);
++                std::mem::drop(std::mem::replace(&mut limit, SyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }));
++                entries = <S as Borrow<Self>>::borrow(&this)._entries();
++            }
+             Self::_try_lock_mutex_for_key(&mut entries, &key)
+         };
+         // Now the global mutex is unlocked again so other threads can access the cache.
+@@ -583,13 +601,19 @@
+         F: Future<Output = Result<(), E>>,
+         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
+     {
+-        let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
++        let (key, mut limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+         let guard = {
+             // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+             // `limit` gets dropped if the following panics. And `limit` and `key` still get dropped if unlocking
+             // panics, which it can with the checks of `slow_assertions`: Rust doesn't drop the value of a block
+             // when a destructor of the block's variables panics, so they must not be part of it.
+             let mut entries = entries;
++            if std::thread::panicking() {
++                // MUTANT
++                std::mem::drop(entries);
++                std::mem::drop(std::mem::replace(&mut limit, AsyncLimit::NoLimit { _k: PhantomData, _v: PhantomData, _c: PhantomData, _p: PhantomData }));
++                entries = <S as Borrow<Self>>::borrow(&this)._entries();
++            }
+             Self::_try_lock_mutex_for_key(&mut entries, &key)
+         };
+         // Now the global mutex is unlocked again so other threads can access the cache.

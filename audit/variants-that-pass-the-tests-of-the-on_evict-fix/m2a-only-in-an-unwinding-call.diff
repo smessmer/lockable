@@ -1,0 +1,34 @@
+Artificial. The variant m2a of wrong-variants-of-the-on_evict-fix.py, only in a call that is made while its
+thread unwinds from a panic: for a key that has an entry, `blocking_lock`, `async_lock` and their `_owned`
+variants drop the limit before the `EntryHandle` exists. If a destructor in the closure panics then, nothing
+cleans up the call's reference to the entry.
+
+Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
+unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
+
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -484,6 +484,11 @@
+             LoadOrInsertMutexResult::Existing { mutex } => {
+                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                 // It cleans up if we don't get the lock, i.e. if the following panics because we're in an async context.
++                // MUTANT
++                let mut limit = Some(limit);
++                if std::thread::panicking() {
++                    std::mem::drop(limit.take());
++                }
+                 let handle = EntryHandle::new(this, key, mutex);
+                 // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [EntryHandle]
+                 // cleans up if it panics, and before we wait for the entry, which something that it owns may have locked.
+@@ -529,6 +534,11 @@
+             LoadOrInsertMutexResult::Existing { mutex } => {
+                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
+                 // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
++                // MUTANT
++                let mut limit = Some(limit);
++                if std::thread::panicking() {
++                    std::mem::drop(limit.take());
++                }
+                 let handle = EntryHandle::new(this, key, mutex);
+                 // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [EntryHandle]
+                 // cleans up if it panics, and before we wait for the entry, which something that it owns may have locked.
