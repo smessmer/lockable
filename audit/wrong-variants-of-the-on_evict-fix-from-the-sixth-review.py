@@ -26,14 +26,16 @@ repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs and repro/on_evict_cl
    only for a `LockableLruCache`, or only after a call of `on_evict`. The patched code has no branch in these
    places, so nobody would write them by accident. All of them passed the tests of that time. y17 is the only
    one that the crate's own tests notice.
- - z04, z05, z07, z08 and z13 are artificial too, from the second reviewer, whose other variants were the
-   same as y01, y02, y07 and y08. z04 to z08 passed the tests of that time. With z13 the call never comes
-   back on a poisoned map, and the 8 tests of that time for a poisoned map made the call on the thread of
-   the test, so the run of their file never ended.
+ - z04, z05, z07, z08 and z13 are artificial too, from the second reviewer, whose five other variants were
+   the same as y01, y02, y07 and y08, and the fast path that y17 has in `blocking_lock` and `async_lock`.
+   z04 to z08 passed the tests of that time. With z13 the call never comes back on a poisoned map, and the
+   8 tests of that time for a poisoned map made the call on the thread of the test, so the run of their
+   file never ended.
 
 The tests that came out of this review are more unit tests in the patch (`limit_gets_dropped_if_...`) and the
 file repro/on_evict_closure_dropped_in_more_combinations.rs. The README says which tests notice which
-variant now.
+variant now. wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py writes 15 more variants, from the
+review after this one.
 """
 import importlib.util
 import os
@@ -64,8 +66,9 @@ LOCK_IN_LOOP = "                        let mut entries = this.borrow()._entries
 # ---------------------------------------------------------------------------------------------------------
 
 def set_flag_when_nothing_to_evict(t):
-    """`num_calls` becomes 1000 in the branch `if locked.is_empty()` of both helpers: the map is over the
-    limit of the call and the scan found nothing to evict (as in a15). Needs g.count_on_evict_calls."""
+    """`num_calls` becomes 1000 in the branch `if locked.is_empty()` of both helpers: the map, with an entry
+    for the key of the call, is over the limit of the call and the scan found nothing to evict (as in a15).
+    Needs g.count_on_evict_calls."""
     t = in_function(t, k.SYNC_HELPER, lambda body: replace(
         body, g.NOTHING_TO_EVICT, g.NOTHING_TO_EVICT + "                            *num_calls = 1000;\n"))
     t = in_function(t, k.ASYNC_HELPER, lambda body: replace(
@@ -346,9 +349,9 @@ def y06(t):
 
 
 def y07(t):
-    """ARTIFICIAL. Only when the map is over the limit of the call and the scan finds nothing to evict, all
-    eight calls: the limit is dropped right after the block that holds `entries`, before the EntryHandle or
-    the Guard exists (a01 and a04 do that in other situations).
+    """ARTIFICIAL. Only when the map, with an entry for the key of the call, is over the limit of the call and
+    the scan finds nothing to evict, all eight calls: the limit is dropped right after the block that holds
+    `entries`, before the EntryHandle or the Guard exists (a01 and a04 do that in other situations).
     Breaks (3) on the path 'over the limit, nothing to evict'."""
     t = g.count_on_evict_calls(t)
     t = set_flag_when_nothing_to_evict(t)
@@ -558,8 +561,8 @@ def y14(t):
     first call of `on_evict` on a LockableHashMap). Unlike a17, it compiles with the unit tests of the patch:
     the result of `catch_unwind` is a variable of a block that ends before the `.await`, so it is no part of
     the future.
-    Breaks (2) on the path 'on_evict panics' for the async calls, for LockableLruCache and in the second
-    call."""
+    Breaks (2) on the path 'on_evict panics' for the async calls: for LockableLruCache in every call of
+    `on_evict`, for LockableHashMap from the second call on."""
     t = in_function(t, k.ASYNC_HELPER, lambda body: replace(
         body, g.ON_EVICT_CALL, ON_EVICT_PANICS.replace("CONDITION", f"{k.IS_LRU} || num_calls >= 1")))
     return g.count_on_evict_calls(t)
@@ -752,12 +755,14 @@ def y20(t):
 
 
 def y21(t):
-    """ARTIFICIAL. Only when locking `entries` in the eviction loop panics on a map that wasn't poisoned
-    before that lock, all eight calls with a `SoftLimit`: the limit is never dropped. That panic is the check
-    of invariant 2 that `EntriesGuard::new` makes when `entries` gets locked, in the unit tests of the crate
-    and with the `slow_assertions` feature. (a13 and y10 are about a lock that panics because the map is
-    poisoned already; m4, n01, a12, y11, y12 and y20 are about the unlock.)
-    Breaks (1) on the path 'locking `entries` panics in the check of invariant 2'."""
+    """ARTIFICIAL. Only when a call with a `SoftLimit` locks `entries` and that panics on a map that wasn't
+    poisoned before that lock, all eight calls: the limit is never dropped. With a `SoftLimit` the helpers
+    lock `entries` in one place only, at the start of each round of the eviction loop, so the first lock of
+    the call is one of them. Such a panic comes from the checks that `EntriesGuard::new` makes when `entries`
+    gets locked, in the unit tests of the crate and with the `slow_assertions` feature: the map's own
+    `assert_invariant` and the check of invariant 2. (a13 and y10 are about a lock that panics because the
+    map is poisoned already; m4, n01, a12, y11, y12 and y20 are about the unlock.)
+    Breaks (1) on the path 'locking `entries` panics in one of its checks'."""
     caught = """                        let was_poisoned = this.borrow().entries.is_poisoned();
                         let mut entries = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             this.borrow()._entries()
@@ -850,7 +855,7 @@ def z13(t):
     starts, all eight calls: the limit is dropped while `entries` is locked, and the call then locks
     `entries` again while it still holds it, so the thread waits for itself.
     Breaks (2) on the path 'locking `entries` panics because the map is poisoned', and the call never comes
-    back. A test that makes the call on its own thread never ends."""
+    back. A test that makes the call on the thread of the test never ends."""
     early = """        if this.borrow().entries.is_poisoned() {
             let _entries = this.borrow().entries.lock();
             std::mem::drop(limit);
@@ -873,7 +878,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 4 or sys.argv[1] not in VARIANTS:
         sys.exit(__doc__)
     name, patched, out = sys.argv[1:4]
-    text = open(patched).read()
+    text = k.read_input(patched)
     mutated = VARIANTS[name](text)
     assert mutated != text
     open(out, "w").write(mutated)

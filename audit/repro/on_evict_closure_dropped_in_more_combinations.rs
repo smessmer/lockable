@@ -4,20 +4,25 @@
 //! that exist for a `LockableHashMap` only, here for a `LockableLruCache` too; a third call of `on_evict`; an
 //! `on_evict` or a future of `on_evict` that panics in its second call, or after it was pending; a future of
 //! `on_evict` that is pending and then returns an error; a key that has an entry, after a call of `on_evict`;
-//! more of what can go wrong when there is nothing to evict; and a map that gets poisoned while `on_evict`
-//! runs.
+//! more of what can go wrong when there is nothing to evict; a map that gets poisoned while `on_evict`
+//! runs; a call that is made while its thread unwinds from a panic; and `blocking_lock` inside a tokio
+//! runtime.
 //!
-//! They were written in a review of the tests of the fix, next to wrong variants of the fix that the tests
-//! of the two other files didn't notice. `wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py` writes
-//! these variants (y01 to y21, y17b, z04, z05, z07, z08 and z13), and the comment of each scenario names the
-//! ones that it notices. Four of them aren't named here: y11, y12, y20 and y21 are about a lock or an unlock
-//! of the mutex around all entries that panics, and unit tests of the fix notice them.
+//! They were written in two reviews of the tests of the fix, next to wrong variants of the fix that the
+//! tests of that time didn't notice. `wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py` writes the
+//! variants of the first of these reviews (y01 to y21, y17b, z04, z05, z07, z08 and z13), and
+//! `wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py` those of the second (q02, q07, q02x, q02k
+//! and e01 to e06). The comment of each scenario names the ones that it notices. Eight of them aren't named
+//! here. y11, y12, y20, y21, e01 and e02 are about a lock or an unlock of the mutex around all entries that
+//! panics, and q07 never drops the key of the call when such an unlock panics: unit tests of the fix notice
+//! these seven. e03 is about a key of a `LockableLruCache` whose method panics, and `key_panics_lru_cache` in
+//! the first file notices it.
 //!
 //! (1) to (4) are the four things that a locking call has to make sure of for its limit, as the second
 //! file lists them.
 //!
-//! At `5e4e2c2`, 128 of the 248 tests fail: 112 with `Hangs`, and the 16 `key_hash_panics_inside_the_call`
-//! tests because the closure got dropped while the mutex around all entries was locked. The 120 that pass
+//! At `5e4e2c2`, 212 of the 348 tests fail: 196 with `Hangs`, and the 16 `key_hash_panics_inside_the_call`
+//! tests because the closure got dropped while the mutex around all entries was locked. The 136 that pass
 //! are the scenarios in which `on_evict` or its future returns an error or panics, in which the future of
 //! the call gets dropped, and in which the map is or gets poisoned: the code at `5e4e2c2` is right on these
 //! paths, and the tests are there for a fix that gets them wrong.
@@ -61,6 +66,9 @@ enum Step {
     KeepsTheEntries,
     /// It leaves the entries that it got in the map and returns an error
     ReturnsAnError,
+    /// It keeps the guards that it got. The closure owns them from then on, so the entries stay locked
+    /// until the closure gets dropped.
+    KeepsTheGuards,
     /// The closure panics. In the async calls that is before it has returned its future.
     Panics,
     /// Only the async calls: the future that the closure returned panics
@@ -126,6 +134,7 @@ macro_rules! sync_call {
             plan: &'static [Step],
         ) -> Result<(), &'static str> {
             let mut num_calls = 0;
+            let mut kept = Vec::new();
             map.$call(
                 key,
                 SyncLimit::SoftLimit {
@@ -133,6 +142,10 @@ macro_rules! sync_call {
                     on_evict: move |evicted: Vec<_>| {
                         let _owned_by_the_closure = &owned;
                         match step(plan, &mut num_calls) {
+                            Step::KeepsTheGuards => {
+                                kept.extend(evicted);
+                                Ok(())
+                            }
                             Step::Removes => {
                                 for mut entry in evicted {
                                     entry.remove();
@@ -176,6 +189,7 @@ macro_rules! async_call {
             plan: &'static [Step],
         ) -> FutureOfCall<'a> {
             let mut num_calls = 0;
+            let mut kept = Vec::new();
             Box::pin(
                 map.$call(
                     key,
@@ -188,8 +202,15 @@ macro_rules! async_call {
                                 drop(evicted);
                                 panic!("{ON_EVICT_PANIC_MESSAGE}");
                             }
+                            let evicted = if matches!(step, Step::KeepsTheGuards) {
+                                kept.extend(evicted);
+                                Vec::new()
+                            } else {
+                                evicted
+                            };
                             async move {
                                 match step {
+                                    Step::KeepsTheGuards => Ok(()),
                                     Step::Removes => {
                                         for mut entry in evicted {
                                             entry.remove();
@@ -315,7 +336,11 @@ fn came_out(result: std::thread::Result<Result<(), &'static str>>) -> String {
         Ok(Ok(())) => String::from("the call returned without an error"),
         Ok(Err(error)) => format!("error: {error}"),
         Err(payload) => {
-            let message = payload.downcast_ref::<String>().cloned();
+            let message = payload.downcast_ref::<String>().cloned().or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|message| message.to_string())
+            });
             format!("panic: {}", message.unwrap_or_default())
         }
     }
@@ -418,13 +443,16 @@ fn on_evict_gets_called_three_times<M: TestMap>(call: Call<M>) {
 /// the guard for key 3, key 5 has a value, and the limit is two entries. Afterwards the map has key 5 and
 /// nothing else.
 /// With a plan of one step: `other_paths::*::on_evict_panics` and `future_of_on_evict_panics` of the first
-/// file, which exist for the `LockableHashMap` only. Notices y05 on the `LockableLruCache`, and y15 there when
-/// it is the future of `on_evict` that panics.
+/// file, which exist for the `LockableHashMap` only. Notices y15 on the `LockableLruCache` when it is the
+/// future of `on_evict` that panics.
 /// With a plan of two steps, the panic comes in the second call of `on_evict`. Notices y09, and z05, which is
 /// y09 for the sync calls only.
 /// When the closure itself panics in an async call (`Step::Panics`), that notices y14, on the `LockableLruCache`
 /// with a plan of one step and on both kinds of maps with a plan of two steps.
-/// When the future of `on_evict` is pending once and then panics (`Step::IsPendingOnceAndPanics`), that notices y19.
+/// When the future of `on_evict` is pending once and then panics (`Step::IsPendingOnceAndPanics`), that notices
+/// y19, and y15 on the `LockableLruCache`.
+/// Every one of these plans notices y05 on the `LockableLruCache`, except when the closure itself panics in an
+/// async call.
 fn on_evict_panics<M: TestMap>(call: Call<M>, plan: &'static [Step]) {
     let outcome = outcome_of(move || {
         let map = M::new_map();
@@ -493,9 +521,12 @@ fn future_of_on_evict_is_pending_once_and_returns_an_error<M: TestMap>(call: Cal
         let guard_for_key_3 = M::guard_for(&map, 3);
         let plan = &[Step::IsPendingOnceAndReturnsAnError];
         let result = call(&map, 1, 2, guard_for_key_3, plan);
-        (result, map.num_entries())
+        (result, map.num_entries(), map.value_of(5))
     });
-    assert_eq!(Outcome::Returned((Err(ERROR), 1)), outcome);
+    assert_eq!(
+        Outcome::Returned((Err(ERROR), 1, Some(Some(String::from("Value"))))),
+        outcome
+    );
 }
 
 /// (2) when `on_evict` returns an error in its first call. The closure owns the guard for key 3, key 5 has a
@@ -568,6 +599,174 @@ fn future_gets_dropped_inside_on_evict<M: TestMap>(future_of: AsyncCall<M>) {
     );
 }
 
+/// (2) when `on_evict` returns an error in its third call. The closure owns the guard for key 3, key 5 has a
+/// value, and the limit is two entries. Afterwards the map has key 5 and nothing else.
+/// Notices e06.
+fn on_evict_returns_an_error_in_its_third_call<M: TestMap>(call: Call<M>) {
+    let outcome = outcome_of(move || {
+        let map = M::new_map();
+        map.insert(5);
+        let guard_for_key_3 = M::guard_for(&map, 3);
+        let plan = &[
+            Step::KeepsTheEntries,
+            Step::KeepsTheEntries,
+            Step::ReturnsAnError,
+        ];
+        let result = call(&map, 1, 2, guard_for_key_3, plan);
+        (result, map.num_entries(), map.value_of(5))
+    });
+    assert_eq!(
+        Outcome::Returned((Err(ERROR), 1, Some(Some(String::from("Value"))))),
+        outcome
+    );
+}
+
+/// (2) when the map is over its limit and there is nothing to evict anymore in the second round of the
+/// eviction loop. The closure owns the guard for key 3, key 5 has a value, and the limit is two entries.
+/// `on_evict` gets the guard for key 5 and keeps it, so in the second round all other entries are locked.
+/// The closure then owns two guards when it gets dropped. Afterwards the map has key 5 and nothing else.
+/// Notices e05.
+fn nothing_to_evict_in_the_second_round<M: TestMap>(call: Call<M>) {
+    let outcome = outcome_of(move || {
+        let map = M::new_map();
+        map.insert(5);
+        let guard_for_key_3 = M::guard_for(&map, 3);
+        let result = call(&map, 1, 2, guard_for_key_3, &[Step::KeepsTheGuards]);
+        (result, map.num_entries(), map.value_of(5))
+    });
+    assert_eq!(
+        Outcome::Returned((Ok(()), 1, Some(Some(String::from("Value"))))),
+        outcome
+    );
+}
+
+/// Makes the call in a destructor while the thread unwinds from a panic. Returns whether the thread was
+/// unwinding when the call was made, and what came out of the call. The destructor catches a panic that comes
+/// out of the call: a panic that leaves a destructor while the thread unwinds aborts the process, and that
+/// would end the whole run.
+fn make_the_call_while_the_thread_unwinds(
+    call: impl FnOnce() -> Result<(), &'static str>,
+) -> (bool, String) {
+    struct CallsWhenDropped<F: FnOnce()>(Option<F>);
+
+    impl<F: FnOnce()> Drop for CallsWhenDropped<F> {
+        fn drop(&mut self) {
+            if let Some(function) = self.0.take() {
+                function()
+            }
+        }
+    }
+
+    let mut seen = (false, String::from("the call wasn't made"));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _calls_when_dropped = CallsWhenDropped(Some(|| {
+            let is_unwinding = std::thread::panicking();
+            seen = (is_unwinding, came_out(catch_unwind(AssertUnwindSafe(call))));
+        }));
+        panic!("Panic on purpose");
+    }));
+    seen
+}
+
+/// (1), (2) and (4) when the call is made while its thread unwinds from a panic, in a destructor. The closure
+/// owns the guard for key 3. Key 1, the key of the call, is new, or it has a value, or it has a value and the
+/// closure owns the guard for it too: the call then has to drop the closure before it waits for key 1.
+/// Afterwards nobody holds a key anymore: the map has key 1 if that had a value, and nothing else.
+/// Notices q02 and q02k, and q02x for a key that has a value (the last two only in `blocking_lock`,
+/// `async_lock` and their `_owned` variants; q02k only when the closure owns the guard for the same key).
+fn call_is_made_while_the_thread_unwinds<M: TestMap>(
+    call: Call<M>,
+    key_has_a_value: bool,
+    closure_owns_the_guard_for_the_same_key: bool,
+) {
+    let outcome = outcome_of(move || {
+        let map = M::new_map();
+        if key_has_a_value {
+            map.insert(1);
+        }
+        let guard_for_key_3 = M::guard_for(&map, 3);
+        let owned: Box<dyn Owned> = if closure_owns_the_guard_for_the_same_key {
+            Box::new((M::guard_for(&map, 1), guard_for_key_3))
+        } else {
+            guard_for_key_3
+        };
+        let seen = make_the_call_while_the_thread_unwinds(|| call(&map, 1, 10, owned, &[]));
+        (seen, map.num_entries())
+    });
+    assert_eq!(
+        Outcome::Returned((
+            (true, String::from("the call returned without an error")),
+            usize::from(key_has_a_value)
+        )),
+        outcome,
+        "((the thread was unwinding when the call was made, what came out of the call), the number of entries afterwards)"
+    );
+}
+
+/// (3) when the call is made while its thread unwinds from a panic, for a new key: the destructor of something
+/// that the closure owns panics. The call has to have its reference to the new entry, and the lock on it, in a
+/// guard when that panic comes, so that the entry goes away again.
+/// Notices q02, with which the destructor never runs, and q02k.
+fn call_is_made_while_the_thread_unwinds_and_the_destructor_panics<M: TestMap>(call: Call<M>) {
+    let outcome = outcome_of(move || {
+        let map = M::new_map();
+        let seen = make_the_call_while_the_thread_unwinds(|| {
+            call(&map, 1, 10, Box::new(PanicsWhenDropped), &[])
+        });
+        (seen, map.num_entries(), map.value_of(1))
+    });
+    assert_eq!(
+        Outcome::Returned(((true, format!("panic: {PANIC_MESSAGE}")), 0, Some(None))),
+        outcome,
+        "((the thread was unwinding when the call was made, what came out of the call), the number of entries afterwards, the value of key 1 if nobody holds it)"
+    );
+}
+
+/// (1) and (2) when `blocking_lock` panics because it is called inside a tokio runtime, which it does when
+/// the key has an entry. The closure owns the guard for key 3, and key 1, the key of the call, has a value.
+/// The call has to panic like a `blocking_lock` of a tokio mutex does in that place. Afterwards the map has
+/// key 1 and nothing else.
+/// Notices e04, and y17 on the `LockableLruCache`, whose fast path returns here where the call has to panic.
+fn blocking_lock_panics_in_an_async_context<M: TestMap>(call: Call<M>) {
+    let outcome = outcome_of(move || {
+        let map = M::new_map();
+        map.insert(1);
+        let guard_for_key_3 = M::guard_for(&map, 3);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (came_out_of_the_call, came_out_of_tokio) = runtime.block_on(async {
+            let of_the_call =
+                catch_unwind(AssertUnwindSafe(|| call(&map, 1, 10, guard_for_key_3, &[])));
+            let of_tokio = catch_unwind(|| {
+                drop(tokio::sync::Mutex::new(()).blocking_lock());
+                Ok(())
+            });
+            (came_out(of_the_call), came_out(of_tokio))
+        });
+        (
+            came_out_of_the_call,
+            came_out_of_tokio,
+            map.num_entries(),
+            map.value_of(1),
+        )
+    });
+    let Outcome::Returned((came_out_of_the_call, came_out_of_tokio, num_entries, value_of_key_1)) =
+        outcome
+    else {
+        panic!("The scenario didn't come back: {outcome:?}");
+    };
+    assert!(
+        came_out_of_tokio.starts_with("panic: ") && came_out_of_tokio != "panic: ",
+        "A `blocking_lock` of a tokio mutex was expected to panic inside a runtime. What came out of it: {came_out_of_tokio}",
+    );
+    assert_eq!(
+        (came_out_of_tokio, 1, Some(Some(String::from("Value")))),
+        (came_out_of_the_call, num_entries, value_of_key_1),
+        "(what came out of the call, the number of entries afterwards, the value of key 1 if nobody holds it)",
+    );
+}
+
 macro_rules! tests_for {
     ($map:ty, $call:ident) => {
         mod $call {
@@ -578,6 +777,38 @@ macro_rules! tests_for {
             #[test]
             fn on_evict_returns_an_error() {
                 super::super::on_evict_returns_an_error::<$map>(call);
+            }
+
+            #[test]
+            fn on_evict_returns_an_error_in_its_third_call() {
+                super::super::on_evict_returns_an_error_in_its_third_call::<$map>(call);
+            }
+
+            #[test]
+            fn nothing_to_evict_in_the_second_round() {
+                super::super::nothing_to_evict_in_the_second_round::<$map>(call);
+            }
+
+            #[test]
+            fn call_is_made_while_the_thread_unwinds_for_a_new_key() {
+                super::super::call_is_made_while_the_thread_unwinds::<$map>(call, false, false);
+            }
+
+            #[test]
+            fn call_is_made_while_the_thread_unwinds_for_a_key_with_a_value() {
+                super::super::call_is_made_while_the_thread_unwinds::<$map>(call, true, false);
+            }
+
+            #[test]
+            fn call_is_made_while_the_thread_unwinds_and_the_closure_owns_the_guard_for_the_same_key() {
+                super::super::call_is_made_while_the_thread_unwinds::<$map>(call, true, true);
+            }
+
+            #[test]
+            fn call_is_made_while_the_thread_unwinds_and_the_destructor_panics() {
+                super::super::call_is_made_while_the_thread_unwinds_and_the_destructor_panics::<
+                    $map,
+                >(call);
             }
 
             #[test]
@@ -697,6 +928,25 @@ macro_rules! tests_for_a_map {
             async_call!(async_lock_owned, future_of_async_lock_owned, $map);
             async_call!(try_lock_async, future_of_try_lock_async, $map);
             async_call!(try_lock_owned_async, future_of_try_lock_owned_async, $map);
+
+            mod in_an_async_context {
+                #[allow(unused_imports)]
+                use super::super::*;
+
+                #[test]
+                fn blocking_lock() {
+                    super::super::blocking_lock_panics_in_an_async_context::<$map>(
+                        super::blocking_lock,
+                    );
+                }
+
+                #[test]
+                fn blocking_lock_owned() {
+                    super::super::blocking_lock_panics_in_an_async_context::<$map>(
+                        super::blocking_lock_owned,
+                    );
+                }
+            }
 
             tests_for!($map, blocking_lock);
             tests_for!($map, blocking_lock_owned);
@@ -830,7 +1080,7 @@ macro_rules! tests_with_a_key_that_panics {
                 assert!(result.is_err(), "Key::hash didn't panic in the call");
                 let is_poisoned =
                     catch_unwind(AssertUnwindSafe(|| map.num_entries_or_locked())).is_err();
-                assert!(is_poisoned, "The map isn't poisoned");
+                assert!(is_poisoned, "Key::hash panicked in the call, but the map still works");
             }
 
             fn insert(map: &Map, key: i64) {
@@ -1011,12 +1261,17 @@ macro_rules! tests_with_a_key_that_panics {
                         message.as_ref().is_none_or(|message| message == KEY_PANIC_MESSAGE),
                         "Key::hash panics after {calls_before_the_panic} calls. The panic that came out of the call: {message:?}",
                     );
-                    assert!(
-                        matches!(
-                            seen[..],
-                            [MapWideMutex::Free | MapWideMutex::FreeAndPoisoned]
-                        ),
-                        "Key::hash panics after {calls_before_the_panic} calls (it panicked in the call: {}). What the closure saw of the mutex around all entries, each time it got dropped: {seen:?}",
+                    // `Key::hash` only gets called while the mutex around all entries is locked, so its panic
+                    // poisons the mutex
+                    let expected = if message.is_some() {
+                        MapWideMutex::FreeAndPoisoned
+                    } else {
+                        MapWideMutex::Free
+                    };
+                    assert_eq!(
+                        vec![expected],
+                        seen,
+                        "Key::hash panics after {calls_before_the_panic} calls (it panicked in the call: {}). What the closure saw of the mutex around all entries, each time it got dropped",
                         message.is_some(),
                     );
                     if message.is_none() {

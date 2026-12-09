@@ -7,7 +7,8 @@
 It works like wrong-variants-of-the-on_evict-fix.py, which has to be in the same folder, because this file uses
 its texts. It writes the variant to the output file and prints what the variant does. Each variant is the
 patched file with exact text replacements, so this only works on the version of the patch that is in this
-folder. wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py writes 31 more variants.
+folder. wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py writes 31 more variants, and
+wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py 15 more.
 
 The descriptions name the four things that the patch makes sure of for the limit of a locking call:
  (1) it gets dropped exactly once, on every path;
@@ -76,8 +77,9 @@ def sync_helper_by_value(t, result):
 def count_on_evict_calls(t, sync_arg="&mut limit"):
     """`num_calls` in the four functions: how often the call has called `on_evict`. The count goes up right
     before `on_evict` gets called in the sync calls, and in the async calls when `on_evict` has returned its
-    future, before that future gets awaited. So inside the helpers it includes the call of `on_evict` that is
-    running."""
+    future, before that future gets awaited. So in the sync calls it includes the call of `on_evict` that is
+    running. In the async calls it includes that call while its future runs, and not yet while the closure
+    itself runs (y14 uses that)."""
     def edit_sync_helper(body):
         body = replace(body, "        limit: &mut SyncLimit<K, V, C, S, E, OnEvictFn>,\n",
                        "        limit: &mut SyncLimit<K, V, C, S, E, OnEvictFn>,\n        num_calls: &mut usize,\n")
@@ -305,7 +307,11 @@ def n04(t):
     value, and if a destructor in the closure panics, the Guard is lost and the key stays locked. (Variant
     m10 does this where the patch has the lock already; this is a path that the patch doesn't have.)
     Breaks (3) as m10 does, only for a key that has an entry which nobody holds: blocking_lock,
-    blocking_lock_owned, async_lock, async_lock_owned."""
+    blocking_lock_owned, async_lock, async_lock_owned.
+    The crate's own unit tests notice this variant too: with the fast path, `blocking_lock` doesn't panic
+    anymore in an async context when nobody holds the entry, and four unit tests expect that panic (two for
+    each kind of map). The four `in_an_async_context` tests of
+    repro/on_evict_closure_dropped_in_more_combinations.rs fail for the same reason."""
     new = k.HANDLE + """                // Fast path: if nobody holds the entry, we don't have to wait for it
                 let handle = match handle.try_lock() {
                     Ok(guard) => return Ok(guard),
@@ -321,7 +327,8 @@ def n05(t):
     """PLAUSIBLE (somebody who wants full control over when the limit gets dropped). `blocking_lock` and
     `try_lock` put the limit into a `ManuallyDrop` and drop it where the patch drops it. On every path that
     leaves the function earlier (`on_evict` returns an error or panics, a method of the key panics, locking
-    `entries` panics because the map is poisoned, unlocking `entries` panics) the limit is never dropped.
+    `entries` panics, on a poisoned map or in one of the checks that run then, unlocking `entries` panics)
+    the limit is never dropped.
     Breaks (1) on these paths, in blocking_lock, blocking_lock_owned, try_lock, try_lock_owned."""
     for markers, head in [(k.BLOCKING_LOCK, "        let mutex = {\n"), (k.TRY_LOCK, "        let guard = {\n")]:
         def edit(body, head=head):
@@ -654,18 +661,19 @@ def nothing_to_evict(t, async_lock):
 
 
 def a15(t):
-    """ARTIFICIAL. Only when the map is over the limit of the call and the scan finds nothing to evict (all
-    other entries are locked, the branch `if locked.is_empty() { break entries; }`), all eight calls: the
-    limit is dropped inside the block that holds `entries`.
+    """ARTIFICIAL. Only when the map, with an entry for the key of the call, is over the limit of the call and
+    the scan finds nothing to evict (all other entries are locked, the branch
+    `if locked.is_empty() { break entries; }`), all eight calls: the limit is dropped inside the block that
+    holds `entries`.
     Breaks (2) on the path 'over the limit, nothing to evict'."""
     return nothing_to_evict(t, async_lock=True)
 
 
 def a15s(t):
-    """ARTIFICIAL. Like a15, but not in `async_lock` and `async_lock_owned`: only when the map is over the
-    limit of the call and the scan finds nothing to evict, in blocking_lock, blocking_lock_owned, try_lock,
-    try_lock_owned, try_lock_async, try_lock_owned_async, the limit is dropped inside the block that holds
-    `entries`.
+    """ARTIFICIAL. Like a15, but not in `async_lock` and `async_lock_owned`: only when the map, with an entry
+    for the key of the call, is over the limit of the call and the scan finds nothing to evict, in
+    blocking_lock, blocking_lock_owned, try_lock, try_lock_owned, try_lock_async, try_lock_owned_async, the
+    limit is dropped inside the block that holds `entries`.
     Breaks (2) on the path 'over the limit, nothing to evict', six of the eight calls."""
     return nothing_to_evict(t, async_lock=False)
 
@@ -733,8 +741,9 @@ def n08(t):
     every path the limit gets dropped after the Guard has become the return value. In behaviour this is the
     known variants m3 and m10 together, and one thing more, which n04 does on its fast path: for a key that
     has an entry, in blocking_lock and async_lock, the Guard is the return value already when the limit gets
-    dropped. The same tests fail as with m3, m10 and n04 together. It is here because it is an easy mistake
-    to make."""
+    dropped. The same tests fail as with m3, m10 and n04 together, apart from the four tests that fail with
+    n04 because its fast path keeps `blocking_lock` from panicking in an async context: n08 has no fast path
+    and passes them. It is here because it is an easy mistake to make."""
     return replace(t, "std::mem::drop(limit);", "let _ = limit;", count=6)
 
 
@@ -846,7 +855,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 4 or sys.argv[1] not in VARIANTS:
         sys.exit(__doc__)
     name, patched, out = sys.argv[1:4]
-    text = open(patched).read()
+    text = k.read_input(patched)
     mutated = VARIANTS[name](text)
     assert mutated != text
     open(out, "w").write(mutated)

@@ -15,14 +15,63 @@ and repro/on_evict_closure_dropped_in_more_combinations.rs, in tests/, and run t
     cargo test --test on_evict_closure_dropped_in_more_combinations
 
 Each variant is the patched file with a few exact text replacements, so this only works on the version of the
-patch that is in this folder. A replacement whose old text isn't found exactly once (or the stated number of
-times) is an error.
+patch that is in this folder. The generators check their input first: it has to have every change that the
+patch of this folder makes to the code in front of the unit tests, or they stop with a message. A replacement
+whose old text isn't found exactly once (or the stated number of times) is an error too.
 
 This file writes 19 variants. m13 is not a wrong variant, and m15 is one that the crate's own tests notice.
 The 17 others are the ones in the first table of the README. more-wrong-variants-of-the-on_evict-fix.py
-writes 28 more, and wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py 31 more.
+writes 28 more, wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py 31 more, and
+wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py 15 more.
 """
+import os
+import re
 import sys
+
+PATCH = "fix-drop-of-on_evict-closure.patch"
+UNIT_TESTS = "#[cfg(test)]\nmod tests {\n"
+
+
+def read_input(path, patched=True):
+    """Reads `path` and makes sure that it has the changes that the patch of this folder makes to the code of
+    src/lockable_map_impl.rs in front of the unit tests (with `patched=False`: that it doesn't have them yet).
+    Each hunk of the patch for that part of the file has to be in it, the way the patch leaves it (with
+    `patched=False`: the way the patch finds it). The unit tests of the file can be other ones: a hunk is left
+    out if it starts behind the code of the file and has the heading of the module of the unit tests."""
+    try:
+        text = open(path).read()
+        patch = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), PATCH)).read()
+    except OSError as error:
+        sys.exit(f"Can't read {error.filename}: {error.strerror}")
+    code = text.split(UNIT_TESTS)[0]
+    num_lines = code.count("\n") if UNIT_TESTS in text else 0
+    hunks, in_file, old_left, new_left, line_number, too_short = [], False, 0, 0, 0, False
+    for line in patch.splitlines(keepends=True):
+        if old_left > 0 or new_left > 0:
+            # A line of a hunk: " " is in the file before and after the patch, "-" before, "+" after
+            kind = " " if line == "\n" else line[0]
+            old_left -= kind in " -"
+            new_left -= kind in " +"
+            if kind in (" +" if patched else " -"):
+                if in_file and line_number <= num_lines:
+                    hunks[-1] += line[1:] or line
+                line_number += 1
+            continue
+        header = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if line.startswith("diff --git "):
+            in_file = line.split()[-1] == "b/src/lockable_map_impl.rs"
+        elif header:
+            old_start, old_left, new_start, new_left = (1 if n is None else int(n) for n in header.groups())
+            line_number = new_start if patched else old_start
+            if in_file and line_number <= num_lines:
+                hunks.append("")
+            elif in_file and not line.rstrip("\n").endswith("@@ " + UNIT_TESTS.split("\n")[1]):
+                # A hunk for the code in front of the unit tests, and the file doesn't have that many lines
+                too_short = True
+    if too_short or not hunks or not all(hunk in code for hunk in hunks):
+        sys.exit(f"{path} is not src/lockable_map_impl.rs of 5e4e2c2 {'with' if patched else 'without'} {PATCH} "
+                 "of this folder. The variants are exact text replacements, so they need exactly that code.")
+    return text
 
 
 def replace(text, old, new, count=1):
@@ -443,8 +492,8 @@ if __name__ == "__main__":
     if len(sys.argv) != 5 or sys.argv[1] not in MUTANTS:
         sys.exit(__doc__)
     name, patched, base, out = sys.argv[1:5]
-    text = open(patched).read()
-    base_text = open(base).read()
+    text = read_input(patched)
+    base_text = read_input(base, patched=False)
     mutated = MUTANTS[name](text, base_text)
     assert mutated != text
     open(out, "w").write(mutated)

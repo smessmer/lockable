@@ -1,6 +1,7 @@
 //! More tests for the drop of the `on_evict` closure of a locking call, for what the tests of
-//! `on_evict_closure_dropped_under_the_map_wide_mutex.rs` don't notice: a fix that is wrong on one of the
-//! paths below only, or only for a `LockableLruCache`. That file says what the defect is.
+//! `on_evict_closure_dropped_under_the_map_wide_mutex.rs` (below: the first file) don't notice: a fix that is
+//! wrong on one of the paths below only, or only for a `LockableLruCache`. The first file says what the defect
+//! is.
 //!
 //! What a locking call has to make sure of for its limit, which owns the closure:
 //!  1. The limit gets dropped exactly once, on every path.
@@ -20,7 +21,9 @@
 //! `LockableHashMap`.
 //!
 //! The comment of each scenario names wrong variants of the fix that it notices and that the tests of the
-//! other file don't. `more-wrong-variants-of-the-on_evict-fix.py` writes these variants.
+//! first file didn't notice when this file was written. `more-wrong-variants-of-the-on_evict-fix.py` writes
+//! these variants, except for z13, which `wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py`
+//! writes. (The first file notices a06 by now, in its tests `key_panics_lru_cache`.)
 //!
 //! At `5e4e2c2`, 120 of the 152 tests fail, all of them with `Hangs`. The 32 that pass are the scenarios
 //! `on_evict_returns_an_error_in_its_second_call`, `future_gets_dropped_inside_the_second_call_of_on_evict`
@@ -370,7 +373,7 @@ fn on_evict_returns_an_error_in_its_second_call<M: TestMap>(call: Call<M>) {
 /// (2) when the new key of the call takes the map over its limit and there is nothing to evict: the only
 /// other entry is key 3, and the closure owns the guard for it. The limit is one entry. `on_evict` doesn't
 /// get called.
-/// Notices a15s (the tests of the other file take this path only with `async_lock` and `async_lock_owned`).
+/// Notices a15s (the tests of the first file take this path only with `async_lock` and `async_lock_owned`).
 fn map_is_over_its_limit_and_there_is_nothing_to_evict<M: TestMap>(call: Call<M>) {
     let outcome = outcome_of(move || {
         let map = M::new_map();
@@ -382,7 +385,7 @@ fn map_is_over_its_limit_and_there_is_nothing_to_evict<M: TestMap>(call: Call<M>
 }
 
 /// (3) far from the limit, for a new key: the destructor of something that the closure owns panics.
-/// (`destructor_of_what_the_closure_owns_panics_for_a_new_key` of the other file, which exists for the
+/// (`destructor_of_what_the_closure_owns_panics_for_a_new_key` of the first file, which exists for the
 /// `LockableHashMap` only.)
 /// Notices a04 on the `LockableLruCache`.
 fn destructor_panics_for_a_new_key<M: TestMap>(call: Call<M>) {
@@ -402,7 +405,7 @@ fn destructor_panics_for_a_new_key<M: TestMap>(call: Call<M>) {
 
 /// (4) far from the limit: the closure owns the guard for the key of the call. For the four `try_lock` calls,
 /// which return `None` here, it is a check of (2).
-/// (`closure_owns_the_guard_for_the_same_key` of the other file, which exists for the `LockableHashMap` only.)
+/// (`closure_owns_the_guard_for_the_same_key` of the first file, which exists for the `LockableHashMap` only.)
 /// Notices a05 (`blocking_lock`, `async_lock` and their `_owned` variants) and a06 on the `LockableLruCache`.
 fn closure_owns_the_guard_for_the_same_key<M: TestMap>(call: Call<M>) {
     let outcome = outcome_of(move || {
@@ -599,7 +602,7 @@ tests_for_a_map!(lru_cache, lockable::LockableLruCache<i64, String>);
 /// (2) on a map that is poisoned when the call starts: a method of a key has panicked in an earlier call while
 /// that call held the mutex around all entries. Locking that mutex panics then, and the closure has to get
 /// dropped once, while the mutex is free.
-/// Notices a13.
+/// Notices a13, and z13, with which the call never comes back: the test then fails after 10 seconds.
 mod map_is_poisoned {
     use futures::executor::block_on;
     use lockable::{AsyncLimit, LockableHashMap, SyncLimit};
