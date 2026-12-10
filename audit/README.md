@@ -309,9 +309,9 @@ the mutex after a call of `on_evict`; `y12` from the third round of the eviction
 call of `on_evict`; and `q07` with a clone of the key in the place of the key (the unit tests count how often
 the key of the call gets dropped, and not what happens to its clones). (The first four get through for these
 reasons. In the tests that make a call while its thread unwinds, a destructor panics only for a new key, and
-`on_evict` never gets called. No test lets a check fail in a third round of the eviction loop. And the tests
-of the third file in which `blocking_lock` panics inside a tokio runtime have a limit of 10 entries, so
-`on_evict` doesn't get called there either.)
+`on_evict` never gets called. No test lets a check fail in a third round of the eviction loop. And of the
+tests in which `blocking_lock` panics inside a tokio runtime, the crate's own have no limit and those of the
+third file have a limit of 10 entries, so `on_evict` doesn't get called there either.)
 
 Two are decisions of the kind of `q02`, for a call that is made while its thread unwinds. With the first,
 such a call drops its limit before it does anything else and goes on without one. With the second, it unlocks
@@ -363,9 +363,9 @@ of them were tried in files outside of it: each fails with its variant and passe
   the call comes back and that the evicted key is gone.
 - `y12` from the third round on: a unit test in which unlocking the mutex panics in the third round of the
   eviction loop, and the same case in the unit test for the `LockableLruCache`.
-- `e04` after a call of `on_evict`: let `blocking_lock` panic inside a tokio runtime with a limit that makes
-  it evict first, and with a closure that owns the guard for another key. Expect that this key has no entry
-  afterwards.
+- `e04` after a call of `on_evict`: call `blocking_lock` inside a tokio runtime for a key that has an entry,
+  so that it panics, with a limit that makes it evict first and with a closure that owns the guard for
+  another key, one that has no value. Expect that this other key has no entry afterwards.
 - `q07` with a clone of the key: in the unit tests, count the keys that exist, clones included, and expect
   none when the map is gone.
 - The two decisions: make a call while its thread unwinds, for a new key, with a closure that owns something

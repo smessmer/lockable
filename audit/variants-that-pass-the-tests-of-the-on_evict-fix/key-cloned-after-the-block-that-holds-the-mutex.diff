@@ -3,18 +3,20 @@ A slip. The eighth review wrote it as a change that isn't wrong, and the ninth r
 all entries, the call clones its key, drops the key and goes on with the clone. `K::clone` and the destructor of
 the key are user code, and at that point the call's reference to the entry, and its lock on the entry if it has
 that already, are not in an `EntryHandle` or a `Guard` yet. If one of the two panics for a new key, an entry
-without a value that nobody has a reference to stays in the map. (In `async_lock` and `async_lock_owned` the
-entry of a key that isn't new stays too, if it has no value and nobody else has a reference to it when the panic
-comes: for example when somebody else had it locked and unlocks it after the call has looked it up.) That is the
-mistake of the first version of the patch, with a method of the key in the place of a destructor of the closure.
+without a value that nobody has a reference to stays in the map. (The entry of a key that isn't new stays too,
+if it has no value and nobody else has a reference to it when the panic comes. For example: in `async_lock` and
+`async_lock_owned`, when somebody else had it locked and unlocks it after the call has looked it up; in
+`try_lock_async` and `try_lock_owned_async`, when another call had looked it up and not locked it yet, and gives
+up after the call has locked it.) That is the mistake of the first version of the patch, with a method of the
+key in the place of a destructor of the closure.
 
-The map isn't poisoned. With `slow_assertions`, the next call on the map panics in the check of invariant 2. If
-that call is the unlock of a guard that gets dropped while the panic unwinds, the process aborts: that happens
-right away when the closure of the call owns a guard of the map, because the unwinding drops the limit. Without
-`slow_assertions`, the entry stays until somebody locks that key (a `lock_all_entries` stream does, and returns
-no guard for it). In the meantime it counts as an entry of the map, a scan for entries to evict that comes to it
-panics with 'Invariant violated' and poisons the map, and `into_entries_unordered` panics with 'Invariant 2
-violated'.
+The panic doesn't poison the map. With `slow_assertions`, the next call on the map panics in the check of
+invariant 2, and that poisons the map. If that call is the unlock of a guard that gets dropped while the first
+panic unwinds, the process aborts: that happens right away when the closure of the call owns a guard of the map,
+because the unwinding drops the limit. Without `slow_assertions`, the entry stays until somebody locks that key
+(a `lock_all_entries` stream does, and returns no guard for it). In the meantime it counts as an entry of the
+map, a scan for entries to evict that comes to it panics with 'Invariant violated' and poisons the map, and
+`into_entries_unordered` panics with 'Invariant 2 violated'.
 
 Where nothing panics, the limit gets dropped where the patch drops it. Where one of the two panics, the
 unwinding drops it: once, while the mutex isn't locked, and after the call's reference to the entry is gone. So

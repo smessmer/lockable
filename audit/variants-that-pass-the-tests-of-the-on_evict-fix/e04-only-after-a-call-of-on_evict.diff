@@ -1,8 +1,9 @@
 Artificial. The variant e04 of wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py, only after a call
 of `on_evict`: when `blocking_lock` or `blocking_lock_owned` is called in an async context for a key that has an
 entry, and has called `on_evict` at least once, it panics and its limit never gets dropped. No test notices
-that: the tests of repro/on_evict_closure_dropped_in_more_combinations.rs in which `blocking_lock` panics inside
-a tokio runtime have a limit of 10 entries, so `on_evict` doesn't get called there.
+that: of the tests in which `blocking_lock` panics inside a tokio runtime, the crate's own have no limit, and
+those of repro/on_evict_closure_dropped_in_more_combinations.rs have a limit of 10 entries, so `on_evict`
+doesn't get called in any of them.
 
 The count of the variant is not per call. It is the number of calls of `on_evict` on the thread since a locking
 call last started on that thread. For example, when `on_evict` got called once and made a `try_lock` without a
