@@ -19,7 +19,8 @@ patch that is in this folder. The generators check their input first: it has to 
 patch of this folder makes to the code in front of the unit tests, or they stop with a message. They compare
 the lines in the hunks of the patch and not the rest of the file. So don't run a generator on a file that has
 other changes or that already is a variant: it can pass the check. A replacement whose old text isn't found
-exactly once (or the stated number of times), or a function that isn't found, is an error too.
+exactly once (or the stated number of times), a function that isn't found, or a function that doesn't end the
+way a variant expects, is an error too.
 
 This file writes 19 variants. m13 is not a wrong variant, and m15 is one that the crate's own tests notice.
 The 17 others are the ones in the first table of the README. more-wrong-variants-of-the-on_evict-fix.py
@@ -46,10 +47,14 @@ def read_file(path):
 
 def write_file(path, text):
     try:
-        with open(path, "w", encoding="utf-8") as file:
-            file.write(text)
+        file = open(path, "w", encoding="utf-8")
     except OSError as error:
         sys.exit(f"Can't write {path}: {error.strerror}")
+    try:
+        with file:
+            file.write(text)
+    except OSError as error:
+        sys.exit(f"Can't write {path}: {error.strerror}. A part of the variant may be in that file now.")
 
 
 def read_input(path, patched=True):
@@ -102,16 +107,16 @@ def replace(text, old, new, count=1):
     return text.replace(old, new)
 
 
-def position(text, marker, start=0):
+def position(text, marker, start=0, where="the patched file"):
     found = text.find(marker, start)
     if found < 0:
-        sys.exit(f"not found in the input: {marker[:90]!r}")
+        sys.exit(f"not found in {where}: {marker[:90]!r}")
     return found
 
 
-def function(text, start_marker, end_marker):
-    start = position(text, start_marker)
-    end = position(text, end_marker, start)
+def function(text, start_marker, end_marker, where="the patched file"):
+    start = position(text, start_marker, 0, where)
+    end = position(text, end_marker, start, where)
     return start, end
 
 
@@ -270,7 +275,7 @@ TRY_LOCK_ASYNC = (TRY_LOCK[1], "    /// Goes through the entries in the iteratio
 def from_base(t, base, functions):
     for markers in functions:
         s, e = function(t, *markers)
-        bs, be = function(base, *markers)
+        bs, be = function(base, *markers, where="the file of 5e4e2c2")
         t = t[:s] + base[bs:be] + t[e:]
     return t
 

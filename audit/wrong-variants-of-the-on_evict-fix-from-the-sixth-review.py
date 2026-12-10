@@ -103,9 +103,12 @@ FAST_PATH = """                // Fast path: if nobody holds the entry, we don't
 # Mistakes that a maintainer could make
 # ---------------------------------------------------------------------------------------------------------
 
-def tail_of(body):
-    start = k.position(body, "        match mutex {\n")
-    assert body.endswith("        }\n    }\n\n"), body[-60:]
+def tail_of(body, name):
+    where = f"`{name}` of the patched file"
+    start = k.position(body, "        match mutex {\n", where=where)
+    end = "        }\n    }\n\n"
+    if not body.endswith(end):
+        sys.exit(f"{where} doesn't end with {end!r} but with {body[-60:]!r}")
     return start, len(body) - len("    }\n\n")
 
 
@@ -140,11 +143,11 @@ def p01(t):
 """
 
     def edit_sync(body):
-        s, e = tail_of(body)
+        s, e = tail_of(body, "blocking_lock")
         return body[:s] + new_sync + body[e:]
 
     def edit_async(body):
-        s, e = tail_of(body)
+        s, e = tail_of(body, "async_lock")
         new = new_sync.replace("blocks the thread", "blocks the task").replace(
             "handle.mutex().blocking_lock_owned()", "handle.mutex().lock_owned().await")
         assert new != new_sync
@@ -354,6 +357,8 @@ def y07(t):
     """ARTIFICIAL. Only when the map, with an entry for the key of the call, is over the limit of the call and
     the scan finds nothing to evict, all eight calls: the limit is dropped right after the block that holds
     `entries`, before the EntryHandle or the Guard exists (a01 and a04 do that in other situations).
+    (Like a15, the variant marks this case with the value 1000 in its count of the calls of `on_evict`. So it
+    does the same in a locking call that has called `on_evict` 1000 times or more.)
     Breaks (3) on the path 'over the limit, nothing to evict'."""
     t = g.count_on_evict_calls(t)
     t = set_flag_when_nothing_to_evict(t)
@@ -364,6 +369,8 @@ def y08(t):
     """ARTIFICIAL. Only when the map is over the limit of the call and the scan finds nothing to evict, and
     only in `blocking_lock`: it keeps the limit until it has waited for the entry. `async_lock` is as in the
     patch.
+    (Like a15, the variant marks this case with the value 1000 in its count of the calls of `on_evict`. So it
+    does the same in a locking call that has called `on_evict` 1000 times or more.)
     Breaks (4) on the path 'over the limit, nothing to evict': blocking_lock, blocking_lock_owned."""
     t = g.count_on_evict_calls(t)
     t = set_flag_when_nothing_to_evict(t)
@@ -393,7 +400,7 @@ def y09(t):
     error. a10 drops the limit under the mutex in the second or a later call when the future of the locking
     call gets dropped and also when the future of `on_evict` panics, in the async calls; the tests of the
     time of the review noticed a10 through the dropped future only).
-    Breaks (2) on the path 'on_evict or its future panics', second call, all eight calls."""
+    Breaks (2) on the path 'on_evict or its future panics', from the second call on, all eight calls."""
     t = g.count_on_evict_calls(t)
     t = replace(t, "            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit, &mut num_calls)?;\n",
                 """            let locked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -423,8 +430,8 @@ def y09(t):
                         Ok(evicted) => evicted,
                         Err(payload) => {
                             if num_calls >= 2 {
-                                // VARIANT y09: the future of `on_evict` panicked in its second call. Drop the
-                                // limit while `entries` is locked.
+                                // VARIANT y09: the future of `on_evict` panicked in its second or a later
+                                // call. Drop the limit while `entries` is locked.
                                 let entries = this.borrow()._entries();
                                 std::mem::drop(limit);
                                 std::mem::drop(entries);
@@ -653,6 +660,8 @@ def y18(t):
     """ARTIFICIAL. Only when the map is over the limit of the call and the scan finds nothing to evict, and
     only when `try_lock` or `try_lock_async` finds that somebody else holds the key: the limit is dropped
     inside the block that holds `entries` (n03, only on the path 'nothing to evict').
+    (Like a15, the variant marks this case with the value 1000 in its count of the calls of `on_evict`. So it
+    does the same in a locking call that has called `on_evict` 1000 times or more.)
     Breaks (2) on the path 'over the limit, nothing to evict', when the call returns `None`: try_lock,
     try_lock_owned, try_lock_async, try_lock_owned_async."""
     early = """            match Self::_try_lock_mutex_for_key(&mut entries, &key) {
@@ -794,6 +803,8 @@ def z04(t):
     """ARTIFICIAL. Only when the map is over the limit of the call, the scan finds nothing to evict and the
     key of the call has an entry already, in the six calls other than `async_lock` and `async_lock_owned`:
     the limit is dropped inside the block that holds `entries` (a15s, but not for a new key).
+    (Like a15, the variant marks this case with the value 1000 in its count of the calls of `on_evict`. So it
+    does the same in a locking call that has called `on_evict` 1000 times or more.)
     Breaks (2) on the path 'over the limit, nothing to evict', for a key that has an entry."""
     t = g.under_mutex_if(t, "num_calls >= 1000 && entries.peek(&key).is_some()", async_lock=False)
     t = g.count_on_evict_calls(t, sync_arg="limit.as_mut().unwrap()")
@@ -805,8 +816,8 @@ def z05(t):
     `blocking_lock` and `try_lock`: the call catches the panic, locks `entries`, drops the limit while it
     holds that lock, and resumes the panic (m16, but not for the first call of `on_evict`; the sync half of
     y09).
-    Breaks (2) on the path 'on_evict panics', second call: blocking_lock, blocking_lock_owned, try_lock,
-    try_lock_owned."""
+    Breaks (2) on the path 'on_evict panics', from the second call on: blocking_lock, blocking_lock_owned,
+    try_lock, try_lock_owned."""
     t = g.count_on_evict_calls(t)
     return replace(t, "            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit, &mut num_calls)?;\n",
                    """            let locked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -14,11 +14,13 @@
 //! e06 of the second, which `wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py` writes. All of
 //! them but z13 passed the tests of the fix of that time: with z13 the run of the second file never ended.
 //! (Two unit tests of the crate failed with y17.) The comment of each scenario names the ones that it
-//! notices. (The first file notices y05, y13 and y15 by now, in its tests `key_panics_lru_cache`.) Eight of
-//! them aren't named here. y11, y12, y20, y21, e01 and e02 are about a lock or an unlock of the mutex around
-//! all entries that panics, and q07 never drops the key of the call when such an unlock panics: unit tests
-//! of the fix notice these seven. e03 is about a key of a `LockableLruCache` whose method panics, and
-//! `key_panics_lru_cache` in the first file notices it.
+//! notices. (Tests of the first file fail with y05, y13 and y15 by now, in `key_panics_lru_cache`: with y13
+//! and y15 because the closure gets dropped while the mutex around all entries is locked, with y05 because
+//! the handler of the variant in the async calls panics on a poisoned map.) Eight of them aren't named
+//! here. y11, y12, y20, y21, e01 and e02 are about a lock or an unlock of the mutex around all entries that
+//! panics, and q07 never drops the key of the call when such an unlock panics: unit tests of the fix notice
+//! these seven. e03 is about a key of a `LockableLruCache` whose method panics, and `key_panics_lru_cache`
+//! in the first file notices it.
 //!
 //! (1) to (4) are the four things that a locking call has to make sure of for its limit, as the second
 //! file lists them.
@@ -627,8 +629,8 @@ fn on_evict_returns_an_error_in_its_third_call<M: TestMap>(call: Call<M>) {
 /// eviction loop. The closure owns the guard for key 3, key 5 has a value, and the limit is two entries.
 /// `on_evict` gets the guard for key 5 and keeps it, so in the second round all other entries are locked.
 /// The closure then owns two guards when it gets dropped. Afterwards the map has key 5 and nothing else.
-/// The scenario doesn't look at how often `on_evict` got called: what it compares would be the same in a
-/// call that never calls `on_evict`.
+/// The scenario doesn't notice a call that never calls `on_evict`: what it compares would be the same.
+/// (It does notice a second call of `on_evict`: the plan has one step, and a call beyond the plan panics.)
 /// Notices e05.
 fn nothing_to_evict_in_the_second_round<M: TestMap>(call: Call<M>) {
     let outcome = outcome_of(move || {
@@ -708,8 +710,11 @@ fn call_is_made_while_the_thread_unwinds<M: TestMap>(
 }
 
 /// (3) when the call is made while its thread unwinds from a panic, for a new key: the destructor of something
-/// that the closure owns panics. The call has to have its reference to the new entry, and the lock on it, in a
-/// guard when that panic comes, so that the entry goes away again.
+/// that the closure owns panics. If the call has made its entry when that panic comes, it has to have its
+/// reference to the entry, and the lock on it, in a guard, so that the entry goes away again. The test sees
+/// that the map is empty afterwards. It doesn't see whether the call had made its entry when the closure got
+/// dropped: the two decisions in `variants-that-pass-the-tests-of-the-on_evict-fix/` drop the closure before
+/// the call has made its entry, and they pass.
 /// The panic has to come out of the call, as it does when the thread isn't unwinding: a call that catches
 /// it and goes on fails this test too.
 /// Notices q02, with which the destructor never runs, and q02k.

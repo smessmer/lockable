@@ -335,7 +335,8 @@ def n05(t):
             body = replace(body, "        mut limit: SyncLimit<K, V, C, S, E, OnEvictFn>,\n", "        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,\n")
             body = replace(body, head, "        let mut limit = std::mem::ManuallyDrop::new(limit);\n" + head)
             n = body.count("std::mem::drop(limit);")
-            assert n in (1, 2), n
+            if n not in (1, 2):
+                sys.exit(f"expected 1 or 2 occurrence(s), found {n}: 'std::mem::drop(limit);'")
             body = body.replace("std::mem::drop(limit);", "std::mem::drop(std::mem::ManuallyDrop::into_inner(limit));")
             return body
         t = in_function(t, markers, edit)
@@ -404,7 +405,7 @@ def a08(t):
     """ARTIFICIAL. Only when `on_evict` returns an error in its second or a later call within one locking
     call, all eight calls: the limit is dropped while `entries` is locked (variant m14, but not for the
     first call of `on_evict`).
-    Breaks (2) on the path 'on_evict returns an error', second call."""
+    Breaks (2) on the path 'on_evict returns an error', from the second call on."""
     t = count_on_evict_calls(t)
     t = replace(t, "            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit, &mut num_calls)?;\n",
                 """            let mut entries = match Self::_lock_entries_for_key_sync(&this, &key, &mut limit, &mut num_calls) {
@@ -518,7 +519,7 @@ def a10(t):
     """ARTIFICIAL. Only in the four async calls, and only in the second or a later call of `on_evict`
     within one locking call: if the future of the locking call gets dropped while it waits for the future of
     `on_evict` (or if that future panics), the limit is dropped while `entries` is locked.
-    Breaks (2) on the path 'the future of the call gets dropped inside on_evict', second call."""
+    Breaks (2) on the path 'the future of the call gets dropped inside on_evict', from the second call on."""
     def edit_async_helper(body):
         body = replace(body, "        let max_entries = match &limit {\n", "        let mut num_calls = 0usize;\n        let max_entries = match &limit {\n")
         body = replace(body, "                    evicting.await?;\n", """                    num_calls += 1;
@@ -674,7 +675,9 @@ def a15s(t):
     """ARTIFICIAL. Like a15, but not in `async_lock` and `async_lock_owned`: only when the map, with an entry
     for the key of the call, is over the limit of the call and the scan finds nothing to evict, in
     blocking_lock, blocking_lock_owned, try_lock, try_lock_owned, try_lock_async, try_lock_owned_async, the
-    limit is dropped inside the block that holds `entries`.
+    limit is dropped inside the block that holds `entries`. (As a15 does, the variant marks this case with
+    the value 1000 in its count of the calls of `on_evict`. So it does the same in one of these six calls
+    that has called `on_evict` 1000 times or more.)
     Breaks (2) on the path 'over the limit, nothing to evict', six of the eight calls."""
     return nothing_to_evict(t, async_lock=False)
 

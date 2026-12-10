@@ -15,7 +15,7 @@ to keep it out of the published crate.
 | `fix-lock_all_unlocked.patch`, `fix-drop-of-on_evict-closure.patch` | Candidate fixes for two of the hangs that were found. |
 | `auto-trait-probes/` | 2113 compile probes for the auto traits of the futures that the async locking calls return, to see whether a change to these calls changes any of them. |
 | `wrong-variants-of-the-on_evict-fix.py`, `more-wrong-variants-of-the-on_evict-fix.py`, `wrong-variants-of-the-on_evict-fix-from-the-sixth-review.py`, `wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py` | Write 17, 28, 31 and 15 wrong variants of `fix-drop-of-on_evict-closure.patch`, to see whether the tests of the fix notice them. (The first writes two more that aren't in these numbers: `m13`, which is an experiment and not a wrong variant, and `m15`, which the crate's own tests notice.) |
-| `variants-that-pass-the-tests-of-the-on_evict-fix/` | Seven more variants of the patched `src/lockable_map_impl.rs`, as diffs with a description on top: two decisions about a call that is made while its thread unwinds, and five artificial variants. The tests of the fix and the crate's own tests pass with each of them. |
+| `variants-that-pass-the-tests-of-the-on_evict-fix/` | Eight more variants of the patched `src/lockable_map_impl.rs`, as diffs with a description on top: two decisions about a call that is made while its thread unwinds, five artificial variants, and one slip. The tests of the fix and the crate's own tests pass with each of them. |
 | `stack_and_future_sizes.rs` | A measurement of the stack that the locking calls use for a large `on_evict` closure, and of the sizes of the futures of the async calls, to compare before and after a change to these calls. |
 | `tests-*.patch`, `stress-test.patch`, `fault-injection-sweep.py` | Tests that look at one area each: what the crate assumes about tokio and `futures`, cancellation and streams, panics in user code, the two map backends and the limits, and a stress test. |
 | `model/` | An abstract model of the locking protocol, checked exhaustively with stateright. |
@@ -24,7 +24,7 @@ to keep it out of the published crate.
 | `experiment-scans-skip-referenced-entries.patch` | An experiment about the TODO of invariant 3. Not a fix. |
 | `kani-probe/` | What Kani does with the crate. |
 
-All patches apply to `5e4e2c2` with `git apply`. (The seven `.diff` files apply to a tree that has
+All patches apply to `5e4e2c2` with `git apply`. (The eight `.diff` files apply to a tree that has
 `fix-drop-of-on_evict-closure.patch`.) `Cargo.lock` is not part of them; cargo adds the new
 dev-dependencies on the first build. Several of the test patches contain tests that **fail on purpose**: each
 of them states what a reader of the docs or comments would expect, and fails because the crate does something
@@ -207,7 +207,7 @@ unit test, the one for the `LockableLruCache` (the seventh in the list above) an
 | `y02` | For a `LockableLruCache` and a key that has an entry, in `blocking_lock` and `async_lock`: the limit gets dropped before the `EntryHandle` exists | – | – | – | 8 |
 | `y03` | After three calls of `on_evict`: the limit gets dropped under the mutex | – | – | – | 16 |
 | `y04` | A future of `on_evict` was pending and then returns an error: the limit gets dropped under the mutex | – | – | – | 8 |
-| `y05` | For a `LockableLruCache`: `on_evict` panics in `blocking_lock` or `try_lock`, or its future panics in an async call, and the limit gets dropped under the mutex | – | 2 (of `key_panics_lru_cache`, because the handler of the variant panics on a poisoned map) | – | 20 |
+| `y05` | For a `LockableLruCache`: `on_evict` panics in `blocking_lock` or `try_lock`, or its future panics in an async call, and the limit gets dropped under the mutex | – | 2 (of `key_panics_lru_cache`, because the handler of the variant in the async calls panics on a poisoned map) | – | 20 |
 | `y06` | The map gets poisoned while `on_evict` runs: the limit gets dropped under the mutex | – | – | – | 16 |
 | `y07` | The map, with an entry for the key of the call, is over its limit and there is nothing to evict: the limit gets dropped before the `EntryHandle` or `Guard` exists | – | – | – | 16 |
 | `y08` | The map is over its limit and there is nothing to evict: `blocking_lock` keeps the limit until it has waited for the entry | – | – | – | 4 |
@@ -295,32 +295,87 @@ panics: `key_panics` and `key_panics_lru_cache` in the first file and `key_hash_
 the third. (`a17` keeps the `unwind_safe` tests from compiling too, because of the way it is written: it
 holds a caught panic.)
 
-The eighth review looked at the tests as they are now, and it too wrote variants that pass them. Its
-variants are files of their own and not in the generators, and no test was written for them. Eight are
-slips that somebody could make: the mistake of `q07` made in `blocking_lock` and `try_lock`, each of the six
-drops of the limit left out, one at a time, and `try_lock_async` without the block around the lock on the
-mutex. All eight fail tests of the patch (the crate's own tests pass with all eight). Seven others pass
-every test of the patch and the crate's own tests too. They are in
-`variants-that-pass-the-tests-of-the-on_evict-fix/`, as diffs against the patched file. Five of the seven
-are artificial: `m2a` only in a call that is made while its thread unwinds; a limit that such a call drops
-under the mutex after a call of `on_evict`; `y12` from the third round of the eviction loop on; `e04` only
-after a call of `on_evict`; and `q07` with a clone of the key in the place of the key (the unit tests count
-how often the key of the call gets dropped, and not what happens to its clones). The two others are
-decisions of the kind of `q02`, for a call that is made while its thread unwinds. With the first, such a
-call drops its limit before it does anything else and goes on without one. With the second, it unlocks the
-mutex when the eviction loop is done, drops its limit and locks the mutex again to look up its entry. Both
-keep what the patch is for: the limit doesn't get dropped under the mutex, and the call has no reference to
-an entry yet when it drops the limit, so there is nothing to clean up if that panics. But with the first,
-`on_evict` never gets called in such a call, so the map goes over its limit where there is something to
-evict. No test notices that: the tests that make a call while its thread unwinds have a limit of 10 entries
-and two entries in the map at most. With the second, another thread can take the room that the eviction
-made. Two more variants of the review are decisions too, and they fail tests. One is the second decision
-made in every call, and not only while a thread unwinds: it fails the first, the sixth and the seventh unit
-test and the 16 tests `key_hash_panics_inside_the_call` of the third file, which expect a call to look up
-its entry before it unlocks the mutex and drops the limit. The other is a call that is made while its thread
-unwinds and catches a panic that comes out of the drop of its limit: it fails the 16 tests
-`call_is_made_while_the_thread_unwinds_and_the_destructor_panics` of the third file, and nothing else. (The
-review wrote 24 more variants: 21 fail tests of the patch, one doesn't compile, and two aren't wrong.)
+The eighth review looked at the tests as they are now, and it too wrote variants that pass them. Its variants
+are not in the generators, and no test for them was added to this folder. Of its 41 variants, nine pass every
+test. Eight of the nine are in this folder; the ninth isn't wrong (see below). Eight of the 41 are slips that
+somebody could make: the mistake of `q07` made in `blocking_lock` and `try_lock`, each of the six drops of
+the limit left out, one at a time, and `try_lock_async` without the block around the lock on the mutex. All
+eight fail tests of the patch (the crate's own tests pass with all eight).
+
+Eight others pass every test of the patch and the crate's own tests too. They are in
+`variants-that-pass-the-tests-of-the-on_evict-fix/`, as diffs against the patched file. Five of the eight are
+artificial: `m2a` only in a call that is made while its thread unwinds; a limit that such a call drops under
+the mutex after a call of `on_evict`; `y12` from the third round of the eviction loop on; `e04` only after a
+call of `on_evict`; and `q07` with a clone of the key in the place of the key (the unit tests count how often
+the key of the call gets dropped, and not what happens to its clones). (The first four get through for these
+reasons. In the tests that make a call while its thread unwinds, a destructor panics only for a new key, and
+`on_evict` never gets called. No test lets a check fail in a third round of the eviction loop. And the tests
+of the third file in which `blocking_lock` panics inside a tokio runtime have a limit of 10 entries, so
+`on_evict` doesn't get called there either.)
+
+Two are decisions of the kind of `q02`, for a call that is made while its thread unwinds. With the first,
+such a call drops its limit before it does anything else and goes on without one. With the second, it unlocks
+the mutex when the eviction loop is done, drops its limit and locks the mutex again to look up its entry.
+Both keep what the patch is for: the limit doesn't get dropped under the mutex (with the first, except in a
+call that user code makes under the mutex, which hangs with the patch too), and the call has no reference to
+an entry yet when it drops the limit, so there is nothing to clean up if that panics. (The test files say
+that a call has its reference to the entry when it drops the limit. No test checks that for a call that is
+made while its thread unwinds.) But with the first, `on_evict` never gets called in such a call, so the map
+goes over its limit where there is something to evict. No test notices that: the tests that make a call while
+its thread unwinds have a limit of 10 entries and two entries in the map at most. With the second, another
+thread can take the room that the eviction made. No test notices that either. The tests that fail when every
+call does this make no call while a thread unwinds, and the tests that make such a call don't look at the map
+when the closure gets dropped. And with both, `try_lock`, `try_lock_async` and their `_owned` variants get
+the key in such a call when the closure owns the guard for that key, because the guard is gone before they
+look for the entry. With the patch they return `None`. The scenario of the third file that has such a closure
+doesn't see that: its calls don't report whether they got the key.
+
+The last of the eight is a slip too. The review wrote it as a change that isn't wrong, and the next review
+found that it is: in `async_lock` and `try_lock_async`, the call clones its key and drops the key right after
+the block that holds the mutex. The `ReplicaArc` isn't in an `EntryHandle` or a `Guard` yet at that point, so
+if that `K::clone` or the destructor of the key panics for a new key, an entry without a value that nobody
+has a reference to stays in the map. That is the mistake of the first version of this patch, with a method of
+the key in the place of a destructor of the closure. `key_panics` and `key_panics_lru_cache` let that
+`K::clone` panic, but they look at the closure and not at the entries of the map. So a slip passes today's
+tests, as `q07` passed the tests of its time, and it too repeats a mistake that this patch had made before.
+
+Two more variants of the review are decisions too, and they fail tests. One is the second decision made in
+every call, and not only while a thread unwinds: it fails the first, the sixth and the seventh unit test and
+the 16 tests `key_hash_panics_inside_the_call` of the third file, which expect a call to look up its entry
+before it unlocks the mutex and drops the limit. The other is a call that is made while its thread unwinds
+and catches a panic that comes out of the drop of its limit: it fails the 16 tests
+`call_is_made_while_the_thread_unwinds_and_the_destructor_panics` of the third file, and nothing else. The
+review wrote 23 more variants: 21 fail tests of the patch, one doesn't compile, and one isn't wrong. That one
+awaits the future of `on_evict` inside the `match` that borrows the limit. The borrow isn't used after the
+call of `on_evict`, so the compiler doesn't keep it in the future. (With one more use of it behind the
+`.await`, the futures of `try_lock_async` and `try_lock_owned_async` lose `UnwindSafe`, as they did with the
+second version of the patch.) The limit gets dropped where the patch drops it, every test passes, and none of
+the 2113 probes of `auto-trait-probes/` changes.
+
+Here is what a test would have to do to notice each of the eight. None of these tests is in this folder. All
+of them were tried in files outside of it: each fails with its variant and passes with the patch.
+
+- `m2a` in a call that is made while its thread unwinds: make such a call for a key that has an entry without
+  a value, with a closure that owns the guard for that key and something whose destructor panics. Expect that
+  the key has no entry afterwards.
+- The limit dropped under the mutex after a call of `on_evict`, and the first decision: make a call while its
+  thread unwinds, with a limit that makes it evict and a closure that owns a guard of the map. Expect that
+  the call comes back and that the evicted key is gone.
+- `y12` from the third round on: a unit test in which unlocking the mutex panics in the third round of the
+  eviction loop, and the same case in the unit test for the `LockableLruCache`.
+- `e04` after a call of `on_evict`: let `blocking_lock` panic inside a tokio runtime with a limit that makes
+  it evict first, and with a closure that owns the guard for another key. Expect that this key has no entry
+  afterwards.
+- `q07` with a clone of the key: in the unit tests, count the keys that exist, clones included, and expect
+  none when the map is gone.
+- The two decisions: make a call while its thread unwinds, for a new key, with a closure that owns something
+  that counts the entries of the map when it gets dropped. Expect that it counts one entry, the one of the
+  call.
+- The key cloned after the block: in `key_panics` and `key_panics_lru_cache`, look at the map after each run,
+  and expect that it is poisoned or that each of its entries has a value and isn't locked. With
+  `slow_assertions` that isn't enough: the check of invariant 2 panics in the call on the map that gets made
+  when the closure gets dropped, and that poisons the map. So also expect that, when this call panics, it is
+  the panic about the poisoned mutex.
 
 `auto-trait-probes/` asks the same kind of question 2113 times, each in a test target of its own: is the
 future of this call `Send`, `Sync`, `UnwindSafe`, `RefUnwindSafe`, `Unpin`, `'static`, and does it compile

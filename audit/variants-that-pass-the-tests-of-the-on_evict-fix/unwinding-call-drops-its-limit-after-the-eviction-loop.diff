@@ -1,14 +1,21 @@
 A decision, not a slip, of the kind of q02 (wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py): a
 locking call whose thread unwinds from a panic unlocks the mutex around all entries when its eviction loop is
 done, drops its limit, and locks the mutex again to look up its entry. Unlike the variant that drops the limit
-first, it does call `on_evict`.
+first, it does call `on_evict`. (In the four async calls it is the thread that polls the future when the
+eviction loop is done.)
 
 The limit gets dropped once, while the mutex isn't locked, and before the call has a reference to an entry, so
 there is nothing to clean up if the drop panics. What changes: another thread can take the room that the
 eviction made, between the two locks. The same change in every call, and not only while a thread unwinds, fails
 the first, the sixth and the seventh of the unit tests `limit_gets_dropped_if_...` and the 16 tests
 `key_hash_panics_inside_the_call` of repro/on_evict_closure_dropped_in_more_combinations.rs: they expect a call
-to look up its entry before it unlocks the mutex and drops the limit.
+to look up its entry before it unlocks the mutex and drops the limit. No test notices it in a call that is made
+while its thread unwinds: the tests that make such a call don't look at the map when the closure gets dropped.
+
+A second change: when the closure owns the guard for the key of the call, `try_lock`, `try_lock_async` and their
+`_owned` variants get the key in such a call, because that guard is gone before they look for the entry. With
+the patch they return `None`. No test notices that either: the calls of
+repro/on_evict_closure_dropped_in_more_combinations.rs don't report whether they got the key.
 
 Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
 unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.

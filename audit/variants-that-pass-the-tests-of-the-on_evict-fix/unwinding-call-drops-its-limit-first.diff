@@ -4,10 +4,17 @@ and goes on without a limit, so that neither `on_evict` nor a destructor of the 
 (In the four async calls it is the thread that polls the future for the first time.)
 
 The limit gets dropped once, while the mutex around all entries isn't locked, and before the call has a
-reference to an entry, so there is nothing to clean up if the drop panics. What changes: `on_evict` never gets
-called in such a call, so the map goes over its limit where there is something to evict. No test notices that:
-the tests that make a call while its thread unwinds have a limit of 10 entries and two entries in the map at
-most, so the call never has to evict.
+reference to an entry, so there is nothing to clean up if the drop panics. (One exception: a call that user code
+makes under that mutex, for example in the destructor of a key that the map drops when a guard gets dropped
+while the thread unwinds. Such a call drops its limit under the mutex and then hangs. With the patch it hangs
+too, and never drops its limit.) What changes: `on_evict` never gets called in such a call, so the map goes over
+its limit where there is something to evict. No test notices that: the tests that make a call while its thread
+unwinds have a limit of 10 entries and two entries in the map at most, so the call never has to evict.
+
+A second change: when the closure owns the guard for the key of the call, `try_lock`, `try_lock_async` and their
+`_owned` variants get the key in such a call, because that guard is gone before they look for the entry. With
+the patch they return `None`. No test notices that either: the calls of
+repro/on_evict_closure_dropped_in_more_combinations.rs don't report whether they got the key.
 
 Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
 unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.

@@ -1,37 +1,37 @@
 Artificial. The variant e04 of wrong-variants-of-the-on_evict-fix-from-the-seventh-review.py, only after a call
 of `on_evict`: when `blocking_lock` or `blocking_lock_owned` is called in an async context for a key that has an
-entry, and has called `on_evict` at least once, it panics and its limit never gets dropped.
+entry, and has called `on_evict` at least once, it panics and its limit never gets dropped. No test notices
+that: the tests of repro/on_evict_closure_dropped_in_more_combinations.rs in which `blocking_lock` panics inside
+a tokio runtime have a limit of 10 entries, so `on_evict` doesn't get called there.
+
+The count of the variant is not per call. It is the number of calls of `on_evict` on the thread since a locking
+call last started on that thread. For example, when `on_evict` got called once and made a `try_lock` without a
+limit, the count is zero, and the limit gets dropped as in the patch.
 
 Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
 unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
 
 --- a/src/lockable_map_impl.rs
 +++ b/src/lockable_map_impl.rs
-@@ -15,6 +15,23 @@
+@@ -15,6 +15,17 @@
  
  // TODO Does it make sense to make the inner Mutex (i.e. tokio::sync::Mutex) a template parameter with a Mutex trait? It could allow user code to select std::sync::Mutex if they don't need the async_lock functions, or maybe even use their own mutex type if we make the trait public.
  
-+#[allow(dead_code)]
 +mod mutant {
 +    use std::cell::Cell;
 +    thread_local! {
-+        /// How often the locking call that runs on this thread has called `on_evict`
++        /// How often `on_evict` got called on this thread since a locking call last started on it
 +        pub static ON_EVICT_CALLS: Cell<usize> = const { Cell::new(0) };
-+        /// Set by the sync helper when the call is to leak its key
-+        pub static LEAK_KEY: Cell<bool> = const { Cell::new(false) };
 +    }
 +    pub fn calls() -> usize {
 +        ON_EVICT_CALLS.get()
-+    }
-+    pub fn is_lru<C>() -> bool {
-+        std::any::type_name::<C>().contains("Lru")
 +    }
 +}
 +
  pub trait LockableMapConfig {
      type MapImpl<K, V>: MapLike<K, Entry<Self::WrappedV<V>>>
      where
-@@ -232,6 +249,7 @@
+@@ -232,6 +243,7 @@
          // [Self::async_lock] isn't `UnwindSafe` to begin with.) And we don't move anything out of the limit, so
          // that it gets dropped as a whole: by the caller, or, if this returns an error or panics, here, after
          // `entries` got unlocked.
@@ -39,7 +39,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          let max_entries = match &limit {
              AsyncLimit::NoLimit { .. } => None,
              AsyncLimit::SoftLimit { max_entries, .. } => Some(*max_entries),
-@@ -297,6 +315,7 @@
+@@ -297,6 +309,7 @@
                          std::mem::drop(entries);
                          locked
                      };
@@ -47,7 +47,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
                      let evicting = match &mut limit {
                          AsyncLimit::SoftLimit { on_evict, .. } => on_evict(locked),
                          AsyncLimit::NoLimit { .. } => {
-@@ -330,6 +349,7 @@
+@@ -330,6 +343,7 @@
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
      {
          // Note: this logic is duplicated in _lock_entries_for_key_async with some .await calls
@@ -55,7 +55,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          let entries = match limit {
              SyncLimit::NoLimit { .. } => {
                  // do nothing
-@@ -393,6 +413,7 @@
+@@ -393,6 +407,7 @@
                          std::mem::drop(entries);
                          locked
                      };
@@ -63,7 +63,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
                      on_evict(locked)?;
                  }
              }
-@@ -485,6 +506,16 @@
+@@ -485,6 +500,16 @@
                  // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
                  // It cleans up if we don't get the lock, i.e. if the following panics because we're in an async context.
                  let handle = EntryHandle::new(this, key, mutex);

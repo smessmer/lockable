@@ -1,37 +1,39 @@
 Artificial. Only in a call that is made while its thread unwinds from a panic and that has called `on_evict` at
 least once, in all eight calls: the limit gets dropped inside the block that holds the mutex around all entries,
-so while that mutex is locked.
+so while that mutex is locked. The call has its reference to the entry by then, and not yet in an `EntryHandle`
+or a `Guard`: if a destructor in the closure panics and the key is a new one, an entry without a value stays in
+the map. (In the four async calls it is the thread that polls the future when the call gets to that block.) No
+test notices that: in the tests that make a call while its thread unwinds, `on_evict` never gets called.
+
+The count of the variant is not per call. It is the number of calls of `on_evict` on the thread since a locking
+call last started on that thread. For example, when `on_evict` got called once and made a `try_lock` without a
+limit, or when the thread made such a `try_lock` between two polls of an async call, the count is zero, and the
+variant drops the limit where the patch drops it.
 
 Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
 unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
 
 --- a/src/lockable_map_impl.rs
 +++ b/src/lockable_map_impl.rs
-@@ -15,6 +15,23 @@
+@@ -15,6 +15,17 @@
  
  // TODO Does it make sense to make the inner Mutex (i.e. tokio::sync::Mutex) a template parameter with a Mutex trait? It could allow user code to select std::sync::Mutex if they don't need the async_lock functions, or maybe even use their own mutex type if we make the trait public.
  
-+#[allow(dead_code)]
 +mod mutant {
 +    use std::cell::Cell;
 +    thread_local! {
-+        /// How often the locking call that runs on this thread has called `on_evict`
++        /// How often `on_evict` got called on this thread since a locking call last started on it
 +        pub static ON_EVICT_CALLS: Cell<usize> = const { Cell::new(0) };
-+        /// Set by the sync helper when the call is to leak its key
-+        pub static LEAK_KEY: Cell<bool> = const { Cell::new(false) };
 +    }
 +    pub fn calls() -> usize {
 +        ON_EVICT_CALLS.get()
-+    }
-+    pub fn is_lru<C>() -> bool {
-+        std::any::type_name::<C>().contains("Lru")
 +    }
 +}
 +
  pub trait LockableMapConfig {
      type MapImpl<K, V>: MapLike<K, Entry<Self::WrappedV<V>>>
      where
-@@ -232,6 +249,7 @@
+@@ -232,6 +243,7 @@
          // [Self::async_lock] isn't `UnwindSafe` to begin with.) And we don't move anything out of the limit, so
          // that it gets dropped as a whole: by the caller, or, if this returns an error or panics, here, after
          // `entries` got unlocked.
@@ -39,7 +41,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          let max_entries = match &limit {
              AsyncLimit::NoLimit { .. } => None,
              AsyncLimit::SoftLimit { max_entries, .. } => Some(*max_entries),
-@@ -297,6 +315,7 @@
+@@ -297,6 +309,7 @@
                          std::mem::drop(entries);
                          locked
                      };
@@ -47,7 +49,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
                      let evicting = match &mut limit {
                          AsyncLimit::SoftLimit { on_evict, .. } => on_evict(locked),
                          AsyncLimit::NoLimit { .. } => {
-@@ -330,6 +349,7 @@
+@@ -330,6 +343,7 @@
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
      {
          // Note: this logic is duplicated in _lock_entries_for_key_async with some .await calls
@@ -55,7 +57,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          let entries = match limit {
              SyncLimit::NoLimit { .. } => {
                  // do nothing
-@@ -393,6 +413,7 @@
+@@ -393,6 +407,7 @@
                          std::mem::drop(entries);
                          locked
                      };
@@ -63,7 +65,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
                      on_evict(locked)?;
                  }
              }
-@@ -476,7 +497,12 @@
+@@ -476,7 +491,12 @@
      {
          let mutex = {
              let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
@@ -77,7 +79,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          };
          // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
  
-@@ -515,13 +541,19 @@
+@@ -515,13 +535,19 @@
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
      {
          let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
@@ -98,7 +100,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          };
          // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
  
-@@ -560,7 +592,12 @@
+@@ -560,7 +586,12 @@
      {
          let guard = {
              let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
@@ -112,7 +114,7 @@ unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crat
          };
          // Now the global mutex is unlocked again so other threads can access the cache.
          // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
-@@ -584,13 +621,19 @@
+@@ -584,13 +615,19 @@
          OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
      {
          let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;

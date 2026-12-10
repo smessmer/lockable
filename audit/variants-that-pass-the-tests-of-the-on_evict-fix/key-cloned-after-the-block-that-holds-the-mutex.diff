@@ -1,0 +1,55 @@
+A slip. The eighth review wrote it as a change that isn't wrong, and the ninth review found that it is wrong. In
+`async_lock`, `try_lock_async` and their `_owned` variants, right after the block that holds the mutex around
+all entries, the call clones its key, drops the key and goes on with the clone. `K::clone` and the destructor of
+the key are user code, and at that point the call's reference to the entry, and its lock on the entry if it has
+that already, are not in an `EntryHandle` or a `Guard` yet. If one of the two panics for a new key, an entry
+without a value that nobody has a reference to stays in the map. (In `async_lock` and `async_lock_owned` the
+entry of a key that isn't new stays too, if it has no value and nobody else has a reference to it when the panic
+comes: for example when somebody else had it locked and unlocks it after the call has looked it up.) That is the
+mistake of the first version of the patch, with a method of the key in the place of a destructor of the closure.
+
+The map isn't poisoned. With `slow_assertions`, the next call on the map panics in the check of invariant 2. If
+that call is the unlock of a guard that gets dropped while the panic unwinds, the process aborts: that happens
+right away when the closure of the call owns a guard of the map, because the unwinding drops the limit. Without
+`slow_assertions`, the entry stays until somebody locks that key (a `lock_all_entries` stream does, and returns
+no guard for it). In the meantime it counts as an entry of the map, a scan for entries to evict that comes to it
+panics with 'Invariant violated' and poisons the map, and `into_entries_unordered` panics with 'Invariant 2
+violated'.
+
+Where nothing panics, the limit gets dropped where the patch drops it. Where one of the two panics, the
+unwinding drops it: once, while the mutex isn't locked, and after the call's reference to the entry is gone. So
+(1), (2) and (4) hold, and (3) has nothing left to protect on that path. What the variant breaks is the rule
+behind (3): while user code runs outside of the mutex around all entries, each reference to an entry is in an
+`EntryHandle` or a `Guard` (R6 in proposed-invariants.md). No test notices that. `key_panics` and
+`key_panics_lru_cache` in repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs let that `K::clone` panic,
+but they look at the closure and not at the entries of the map.
+
+Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
+unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.
+
+--- a/src/lockable_map_impl.rs
++++ b/src/lockable_map_impl.rs
+@@ -523,6 +523,11 @@
+             let mut entries = entries;
+             Self::_load_or_insert_mutex_for_key(&mut entries, &key)
+         };
++        let key = {
++            let clone = key.clone();
++            std::mem::drop(key);
++            clone
++        };
+         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
+ 
+         match mutex {
+@@ -592,6 +597,11 @@
+             let mut entries = entries;
+             Self::_try_lock_mutex_for_key(&mut entries, &key)
+         };
++        let key = {
++            let clone = key.clone();
++            std::mem::drop(key);
++            clone
++        };
+         // Now the global mutex is unlocked again so other threads can access the cache.
+         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
+         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.

@@ -1,7 +1,11 @@
 Artificial. The variant m2a of wrong-variants-of-the-on_evict-fix.py, only in a call that is made while its
 thread unwinds from a panic: for a key that has an entry, `blocking_lock`, `async_lock` and their `_owned`
 variants drop the limit before the `EntryHandle` exists. If a destructor in the closure panics then, nothing
-cleans up the call's reference to the entry.
+cleans up the call's reference to the entry: if the entry has no value at that point and nobody else has a
+reference to it, it stays in the map. (For example, when the key has no value and the closure owns the guard for
+it: the guard gets dropped while the call still has its reference, so the entry stays.) In `async_lock` and
+`async_lock_owned` it is the thread that polls the future when the call gets to these lines. No test notices
+that: in the tests that make a call while its thread unwinds, a destructor panics only for a new key.
 
 Applies with `git apply` to a tree that has fix-drop-of-on_evict-closure.patch. The tests of that patch (its
 unit tests and the three files repro/on_evict_closure_dropped_*.rs) and the crate's own tests pass with it.

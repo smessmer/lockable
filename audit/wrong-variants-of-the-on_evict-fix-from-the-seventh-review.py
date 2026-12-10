@@ -173,8 +173,8 @@ def q04(t):
     in the closure panics. It is lost too if unlocking `entries` panics: Rust doesn't drop the value of an
     expression when a destructor of its temporaries panics. The [Guard] and the key in it then never get
     dropped. (With the patch the lock on the entry is lost in that case too, because it is in the value of
-    the block that holds `entries`. What this variant loses on top of that is the key of the call, and that
-    is what the unit tests notice.)
+    the block that holds `entries`. What this variant loses on top of that is the key of the call and the
+    clone of `this`, which is an `Arc` of the map in `try_lock_owned`. The unit tests notice the key.)
     Breaks (3) in try_lock and try_lock_owned whenever they get the lock."""
     def edit(body):
         return replace(body, "        let guard = {\n" + k.SYNC_BLOCK_TRY + "        };\n" + TRY_TAIL,
@@ -431,7 +431,7 @@ def e05(t):
 def e06(t):
     """ARTIFICIAL. a08 with three in the place of two: only when `on_evict` returns an error in its third or
     a later call within one locking call, all eight calls: the limit is dropped while `entries` is locked.
-    Breaks (2) on the path 'on_evict returns an error', third call."""
+    Breaks (2) on the path 'on_evict returns an error', from the third call on."""
     t = g.a08(t)
     return replace(t, "if num_calls >= 2 {\n", "if num_calls >= 3 {\n", 3)
 
