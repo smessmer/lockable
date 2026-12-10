@@ -12,6 +12,8 @@ use super::limit::{AsyncLimit, SyncLimit};
 use super::map_like::{GetOrInsertNoneResult, MapLike};
 use super::utils::primary_arc::PrimaryArc;
 use crate::utils::primary_arc::{ReplicaArc, ReplicaOwnedMutexGuard};
+// [tokio::sync::Mutex], [std::sync::Mutex] and [std::sync::MutexGuard], except in the loom model tests, see there
+use crate::utils::sync::{Mutex, StdMutex, StdMutexGuard};
 
 // TODO Does it make sense to make the inner Mutex (i.e. tokio::sync::Mutex) a template parameter with a Mutex trait? It could allow user code to select std::sync::Mutex if they don't need the async_lock functions, or maybe even use their own mutex type if we make the trait public.
 
@@ -43,10 +45,10 @@ pub struct EntryValue<V> {
     pub(super) value: Option<V>,
 }
 
-pub(super) type Entry<V> = PrimaryArc<tokio::sync::Mutex<EntryValue<V>>>;
+pub(super) type Entry<V> = PrimaryArc<Mutex<EntryValue<V>>>;
 
 /// A reference to an [Entry], see invariant 2 in [LockableMapImpl].
-type EntryReplica<V> = ReplicaArc<tokio::sync::Mutex<EntryValue<V>>>;
+type EntryReplica<V> = ReplicaArc<Mutex<EntryValue<V>>>;
 
 /// An [Entry] that we have locked.
 struct LockedEntry<V> {
@@ -100,7 +102,7 @@ where
     //           `entries`. A lock request that looked such an entry up before can start to wait for it in that moment, and its waker then runs under `entries`.
     //           The same happens to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::hash`, `K::eq` or `K::clone`
     //           panics in its loop.
-    entries: std::sync::Mutex<C::MapImpl<K, V>>,
+    entries: StdMutex<C::MapImpl<K, V>>,
 
     config: C,
     // The keys and values of the map only live in `entries`, so the map is `Send` and `Sync` if they are `Send` (and `C`
@@ -121,7 +123,7 @@ where
     #[inline]
     pub fn new(config: C) -> Self {
         Self {
-            entries: std::sync::Mutex::new(C::MapImpl::<K, V>::new()),
+            entries: StdMutex::new(C::MapImpl::<K, V>::new()),
             config,
         }
     }
@@ -753,7 +755,7 @@ where
         this: &S,
         entries: &mut EntriesGuard<'_, K, V, C>,
         num_entries: usize,
-        except_entry: Option<*const tokio::sync::Mutex<EntryValue<C::WrappedV<V>>>>,
+        except_entry: Option<*const Mutex<EntryValue<C::WrappedV<V>>>>,
     ) -> Vec<Guard<K, V, C, S>> {
         // User code runs in this loop: the iterator can call `K::hash` and `K::eq`, and we call `K::clone`. If it
         // panics, the entries we have locked so far get unlocked while we hold `entries`. A [Guard] would lock
@@ -1061,7 +1063,7 @@ where
     K: Eq + PartialEq + Hash + Clone,
     C: LockableMapConfig + Clone,
 {
-    entries: std::sync::MutexGuard<'a, C::MapImpl<K, V>>,
+    entries: StdMutexGuard<'a, C::MapImpl<K, V>>,
     _k: PhantomData<K>,
     _v: PhantomData<V>,
     _c: PhantomData<C>,
@@ -1073,7 +1075,7 @@ where
     C: LockableMapConfig + Clone,
 {
     #[track_caller]
-    fn new(entries: std::sync::MutexGuard<'a, C::MapImpl<K, V>>) -> Self {
+    fn new(entries: StdMutexGuard<'a, C::MapImpl<K, V>>) -> Self {
         #[cfg(any(test, feature = "slow_assertions"))]
         Self::assert_invariant(&entries);
 
@@ -1088,6 +1090,9 @@ where
     #[cfg(any(test, feature = "slow_assertions"))]
     #[track_caller]
     fn assert_invariant(entries: &C::MapImpl<K, V>) {
+        // In the loom model tests, this check isn't a step of the model. It looks at the map as it is at this moment.
+        #[cfg(lockable_loom)]
+        let _not_part_of_the_model = crate::utils::sync::not_part_of_the_model();
         MapLike::assert_invariant(entries);
         for (_key, entry) in entries.iter() {
             if entry.num_replicas() == 0 {

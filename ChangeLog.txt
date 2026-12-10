@@ -31,6 +31,7 @@ Bug fixes:
 Other changes:
 * Updated dependency versions
 * Remove dependency on the itertools crate (https://github.com/smessmer/lockable/pull/12)
+* Add model tests with loom, which go through the orders in which two or three threads can run their steps of the locking protocol, and run them on CI. They add the `loom` feature, which is only for these tests (https://github.com/smessmer/lockable/pull/39)
 * Internal code modernizations
 
 

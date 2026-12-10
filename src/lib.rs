@@ -109,6 +109,10 @@
 //!   This is useful to assert invariants and search for bugs within the `lockable` crate.
 //!   It is not helpful in finding bugs in user code. If you do enable this and encounter an
 //!   assertion failing, please report it in a GitHub issue.
+//! - `loom`: Only for the tests of the `lockable` crate itself. It adds a dependency on the
+//!   [loom](https://crates.io/crates/loom) crate for the model tests in `tests/loom.rs` and doesn't
+//!   do anything unless the crate is built with `RUSTFLAGS="--cfg lockable_loom"`. It is not part of
+//!   the public API and can change or go away in any release.
 //!
 // If a link label is defined twice, the first definition counts. So without the `lru` feature,
 // `LockableLruCache` links to the list of crate features above. The second definition must not be
@@ -151,3 +155,11 @@ pub use lockable_lru_cache::LockableLruCache;
 pub use lockable_trait::Lockable;
 pub use lockpool::{LockPool, LockPoolGuard};
 pub use utils::never::InfallibleUnwrap;
+
+/// What the loom model tests in `tests/loom.rs` need from the crate besides its public API.
+/// This only exists with `RUSTFLAGS="--cfg lockable_loom"`, which is only for these tests.
+#[cfg(lockable_loom)]
+#[doc(hidden)]
+pub mod loom_support {
+    pub use crate::utils::sync::support::*;
+}

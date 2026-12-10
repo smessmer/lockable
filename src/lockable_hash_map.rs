@@ -5,7 +5,6 @@ use std::collections::hash_map::{self, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 use super::guard::Guard;
 use super::limit::{AsyncLimit, SyncLimit};
@@ -15,11 +14,13 @@ use super::map_like::MapLike;
 use crate::lockable_map_impl::{Entry, EntryValue, LockableMapConfig};
 use crate::map_like::GetOrInsertNoneResult;
 use crate::utils::primary_arc::{PrimaryArc, WeakArc};
+// [tokio::sync::Mutex], except in the loom model tests, see there
+use crate::utils::sync::Mutex;
 
 /// The map behind a [LockableHashMap]: a [HashMap] that also knows in which order its entries were inserted,
 /// which is the order in which a limit evicts them.
 pub struct HashMapWithInsertionOrder<K, V> {
-    entries: HashMap<K, Entry<V>>,
+    entries: EntryMap<K, V>,
     /// `None` until the first call of [MapLike::track_eviction_order], so that a map that never gets locked with a
     /// limit doesn't pay for it.
     ///
@@ -37,6 +38,16 @@ pub struct HashMapWithInsertionOrder<K, V> {
 
 type InsertionOrder<K, V> = VecDeque<(K, WeakArc<Mutex<EntryValue<V>>>)>;
 
+#[cfg(not(lockable_loom))]
+type EntryMap<K, V> = HashMap<K, Entry<V>>;
+
+/// In the loom model tests, the map has a hasher without a random seed. loom runs a test many times and needs each
+/// run to do the same if the threads are scheduled the same way, and a [HashMap] with the default hasher has
+/// another iteration order each time.
+#[cfg(lockable_loom)]
+type EntryMap<K, V> =
+    HashMap<K, Entry<V>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
+
 /// So that a map with few entries doesn't go through its whole queue on every other [MapLike::remove]
 const MAX_EXTRA_STALE_ITEMS: usize = 16;
 
@@ -52,7 +63,7 @@ where
 
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: EntryMap::default(),
             insertion_order: None,
         }
     }
@@ -174,7 +185,7 @@ impl<K, V> IntoIterator for HashMapWithInsertionOrder<K, V> {
 /// without a lookup in the map. The other entries are locked, or somebody is about to lock them or has just
 /// unlocked them and hasn't done the cleanup yet. They come last, in the order of the [HashMap].
 struct InsertionOrderIter<'a, K, V> {
-    entries: &'a HashMap<K, Entry<V>>,
+    entries: &'a EntryMap<K, V>,
     insertion_order: &'a mut InsertionOrder<K, V>,
     /// The number of items at the front that the iterator hasn't taken yet
     num_unvisited: usize,

@@ -5,11 +5,12 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::iter::Rev;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
 use crate::lockable_map_impl::{Entry, EntryValue, LockableMapConfig};
 use crate::utils::primary_arc::PrimaryArc;
+// [tokio::sync::Mutex], except in the loom model tests, see there
+use crate::utils::sync::Mutex;
 
 use super::guard::Guard;
 use super::limit::{AsyncLimit, SyncLimit};

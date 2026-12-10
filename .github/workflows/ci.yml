@@ -110,6 +110,28 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --all-features --all-targets -- -D warnings
+  loom:
+    name: Model tests (loom)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Without this flag, tests/loom.rs is empty and the library is built as usual
+      RUSTFLAGS: --cfg lockable_loom
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --release --features slow_assertions,loom --test loom -- --test-threads=1
+        env:
+          RUST_BACKTRACE: '1'
+          # A failing run of a model prints its steps
+          LOCKABLE_LOOM_TRACE: '1'
+      # Fails if the step above didn't have any tests to run, i.e. if the flag didn't reach the build
+      - run: |
+          cargo test --release --features slow_assertions,loom --test loom -- --list | grep -c ': test$'
+      # The clippy job doesn't see the code behind the flag
+      - run: cargo clippy --features slow_assertions,loom --lib --test loom -- -D warnings
   code_format:
     name: Code Formatter (rustfmt)
     runs-on: ubuntu-latest
