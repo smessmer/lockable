@@ -165,6 +165,9 @@ pub(crate) fn assert_sync<T: Sync>(_: &T) {}
 /// Only compiles if the type of the argument is [Unpin].
 pub(crate) fn assert_unpin<T: Unpin>(_: &T) {}
 
+/// Only compiles if the type of the argument is [UnwindSafe](std::panic::UnwindSafe).
+pub(crate) fn assert_unwind_safe<T: std::panic::UnwindSafe>(_: &T) {}
+
 /// Only compiles if `$type` does *not* implement `$trait`.
 ///
 /// It names a function of a helper trait that has two impls: one for all types, and one for all types
@@ -5376,6 +5379,18 @@ macro_rules! instantiate_lockable_tests {
             std::mem::drop(guard);
             let guard = map.blocking_lock_owned(1, SyncLimit::no_limit()).infallible_unwrap();
             assert_unpin(&guard);
+        }
+
+        /// The futures of `try_lock_async` and `try_lock_owned_async` can be `UnwindSafe`, and are for the types
+        /// here, so that they can be used with `FutureExt::catch_unwind`. A `&mut` that lives across an `.await`
+        /// in them would take that away. This is checked at compile time, the futures don't get polled.
+        #[test]
+        fn futures_of_try_lock_async_are_unwind_safe() {
+            use $crate::tests::assert_unwind_safe;
+
+            let map = Arc::new($lockable_type::<i64, String>::new());
+            assert_unwind_safe(&map.try_lock_async(1, AsyncLimit::no_limit()));
+            assert_unwind_safe(&map.try_lock_owned_async(1, AsyncLimit::no_limit()));
         }
     }
 }
