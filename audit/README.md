@@ -334,10 +334,12 @@ The last of the eight is a slip too. The review wrote it as a change that isn't 
 found that it is: in `async_lock` and `try_lock_async`, the call clones its key and drops the key right after
 the block that holds the mutex. The `ReplicaArc` isn't in an `EntryHandle` or a `Guard` yet at that point, so
 if that `K::clone` or the destructor of the key panics for a new key, an entry without a value that nobody
-has a reference to stays in the map. That is the mistake of the first version of this patch, with a method of
-the key in the place of a destructor of the closure. `key_panics` and `key_panics_lru_cache` let that
-`K::clone` panic, but they look at the closure and not at the entries of the map. So a slip passes today's
-tests, as `q07` passed the tests of its time, and it too repeats a mistake that this patch had made before.
+has a reference to stays in the map (unless somebody else has looked the key up in the meantime and still has
+a reference to the entry when the unwinding drops the call's). That is the mistake of the first version of
+this patch, with a method of the key in the place of a destructor of the closure. `key_panics` and
+`key_panics_lru_cache` let that `K::clone` panic, but they look at the closure and not at the entries of the
+map. So a slip passes today's tests, as `q07` passed the tests of its time, and it too repeats a mistake that
+this patch had made before.
 
 Two more variants of the review are decisions too, and they fail tests. One is the second decision made in
 every call, and not only while a thread unwinds: it fails the first, the sixth and the seventh unit test and
