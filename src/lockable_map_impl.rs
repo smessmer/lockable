@@ -98,7 +98,8 @@ where
     //      lock request has a [ReplicaArc] and getting one needs `entries`. Unlocking the entry then doesn't wake anybody.
     //      TODO The scans, [Self::lock_all_unlocked] and [Self::_lock_up_to_n_first_unlocked_entries], still lock entries for a moment and unlock them while they hold
     //           `entries`. A lock request that looked such an entry up before can start to wait for it in that moment, and its waker then runs under `entries`.
-    //           The same happens to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::hash`, `K::eq` or `K::clone`
+    //           The same happens to the entry that [Self::lock_all_unlocked] has just locked if `K::clone` of its key panics, and
+    //           to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::hash`, `K::eq` or `K::clone`
     //           panics in its loop.
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
 
@@ -552,8 +553,15 @@ where
         this: S,
         take_while_condition: &impl Fn(&C::WrappedV<V>) -> bool,
     ) -> Vec<Guard<K, V, C, S>> {
-        let entries = this.borrow()._entries();
+        // The list of guards has to be declared before `entries`, so that it gets dropped after `entries` if this unwinds.
+        // `K::clone` below is user code and can panic. Dropping a [Guard] locks `entries`, so the guards we have made so far
+        // must not get dropped while this thread still holds `entries`. In this order, the unwinding unlocks `entries` first,
+        // which poisons it, and the guards then find it poisoned and unlock their entries without the cleanup,
+        // see [Self::_entries_for_drop].
+        // The entry whose key panics isn't in a [Guard] at that point. It gets unlocked while we still hold `entries`,
+        // see the TODO in invariant 3.
         let mut previously_unlocked_entries = Vec::new();
+        let entries = this.borrow()._entries();
         for (key, mutex) in entries.iter() {
             let mutex = PrimaryArc::clone(mutex);
             match mutex.try_lock_owned() {
