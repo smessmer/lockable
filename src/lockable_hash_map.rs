@@ -344,6 +344,17 @@ impl LockableMapConfig for LockableHashMapConfig {
 ///
 /// Under the hood, a [LockableHashMap] is a [std::collections::HashMap] of [Mutex](tokio::sync::Mutex)es, with some logic making sure that
 /// empty entries can also be locked and that there aren't any race conditions when adding or removing entries.
+///
+/// The [Hash], [PartialEq] and [Clone] implementations of the key type, and its destructor, must not panic. The
+/// map calls them while it holds an internal lock. For the same reason, they must not call into the map, which
+/// would deadlock or panic.
+///
+/// If one of them panics, the panic usually comes out of the function that the map called it in, for example a
+/// locking call or the destructor of a guard. What the map does after that is not specified, but it will not be
+/// undefined behavior. Normally it can't be used anymore: every later call on it panics, and so does dropping
+/// one of its guards. That isn't guaranteed: the map can also stay usable but lose entries with their values
+/// and let a key be locked a second time while it is still locked. It can also drop values while it holds the
+/// internal lock, and if the destructor of a value calls into the map then, that deadlocks or panics as well.
 pub struct LockableHashMap<K, V>
 where
     K: Eq + PartialEq + Hash + Clone,
