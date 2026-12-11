@@ -31,6 +31,20 @@ of them states what a reader of the docs or comments would expect, and fails bec
 else. The sections below say which. The `l5` to `l9` in file and test names are the numbers that the areas of
 the audit had and mean nothing else.
 
+## Pull requests
+
+Three pull requests came out of this folder. Each is against `master` at `f9ebcca`, so the code in them is
+ported from `5e4e2c2` to what #36 made of it.
+
+| | What it does | What it takes from this folder |
+|---|---|---|
+| [#37](https://github.com/smessmer/lockable/pull/37) | Fixes the hang of `lock_entries_unlocked_for_at_least` when `K::clone` panics. | The test is `repro/panic_in_key_clone_during_lock_entries_unlocked.rs` with stricter expectations: the panic comes out, the guards made before it are gone, and the cache is poisoned and not locked. The fix is **not** `fix-lock_all_unlocked.patch`. A review of the branch found a smaller one: the scan declares its list of guards before it locks `entries`, so unwinding unlocks `entries` first and drops the guards after that. That needs no second pass over the result, and the guards don't get dropped under the mutex. |
+| [#38](https://github.com/smessmer/lockable/pull/38) | Fixes the locking calls that drop the `on_evict` closure under the map-wide mutex. | `fix-drop-of-on_evict-closure.patch` with its unit tests, and `repro/on_evict_closure_dropped_under_the_map_wide_mutex.rs` as the test on the public API. There, the `key_panics` tests also look at the entries of the map after each run, which notices the slip among the variants that passed every test (`variants-that-pass-the-tests-of-the-on_evict-fix/key-cloned-after-the-block-that-holds-the-mutex.diff`). The two other reproductions about the closure are not in the pull request. |
+| [#39](https://github.com/smessmer/lockable/pull/39) | Adds the model tests with loom and the CI job. | `loom-prototype.patch`. What is different: loom is an optional dependency with a feature `loom`, so that it stays out of the lockfiles of crates that depend on this one; the test target names the features it needs; and the job has a step that fails if no test ran. |
+
+The other findings in the table below have no fix yet: the requests behind a dropped stream, the two about a
+panic of `K::hash` in a rehash, the key with interior mutability, and the TODO of invariant 3.
+
 ## Reproductions
 
 Each file in `repro/` is an integration test that uses only the public API. To run one, copy it into
