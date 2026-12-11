@@ -20,6 +20,7 @@ all-features = true
 default = ["lru"]
 lru = ["dep:lru"]
 slow_assertions = []
+loom = ["dep:loom"]
 
 [dependencies]
 futures = "^0.3"
@@ -27,9 +28,23 @@ lru = {version = "^0.19", optional = true}
 tokio = {version = "^1.45", features = ["sync", "time"]}
 derive_more = {version = "^2.0", features = ["display", "error"]}
 
+# For the model tests in tests/loom.rs. The library needs loom itself for them, for src/utils/sync_loom.rs,
+# but only when it is built with RUSTFLAGS="--cfg lockable_loom". Without that flag, cargo doesn't build
+# loom, with or without the `loom` feature. The dependency is optional so that it stays out of the
+# Cargo.lock of the crates that depend on this one.
+# The flag isn't the usual `--cfg loom`, because RUSTFLAGS reach every crate of a build: a crate that
+# depends on this one and tests its own code with loom would turn our model test mode on, and tokio
+# reacts to `loom` as well.
+[target.'cfg(lockable_loom)'.dependencies]
+loom = {version = "^0.7", optional = true}
+
 [dev-dependencies]
 tokio = {version = "^1.45", features = ["sync", "time", "macros", "rt-multi-thread"]}
 criterion = {version = "^0.8", features = ["async_tokio"]}
+
+[lints.rust]
+# `lockable_loom` isn't a cfg that rustc knows, see above
+unexpected_cfgs = {level = "warn", check-cfg = ['cfg(lockable_loom)']}
 
 [lib]
 # The library has no #[bench] functions. Without `bench = false`, `cargo bench` also runs the
@@ -40,3 +55,10 @@ bench = false
 [[bench]]
 name = "bench"
 harness = false
+
+[[test]]
+# The model tests, see the header of tests/loom.rs. `loom` is what they are built with, the checks of
+# `slow_assertions` are part of what they check, and they have scenarios for the LockableLruCache.
+# Without `--features loom`, cargo skips this target.
+name = "loom"
+required-features = ["loom", "slow_assertions", "lru"]

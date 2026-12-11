@@ -113,6 +113,10 @@ Be careful and apply common deadlock prevention strategies, e.g. always lock key
   This is useful to assert invariants and search for bugs within the `lockable` crate.
   It is not helpful in finding bugs in user code. If you do enable this and encounter an
   assertion failing, please report it in a GitHub issue.
+- `loom`: Only for the tests of the `lockable` crate itself. It adds a dependency on the
+  [loom](https://crates.io/crates/loom) crate for the model tests in `tests/loom.rs` and doesn't
+  do anything unless the crate is built with `RUSTFLAGS="--cfg lockable_loom"`. It is not part of
+  the public API and can change or go away in any release.
 
 [LockableLruCache]: https://docs.rs/lockable/latest/lockable/lockable_lru_cache/struct.LockableLruCache.html
 

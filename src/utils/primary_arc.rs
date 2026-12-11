@@ -1,6 +1,8 @@
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Weak};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+
+// [std::sync::Arc], [std::sync::Weak], [tokio::sync::Mutex] and [tokio::sync::OwnedMutexGuard],
+// except in the loom model tests, see there
+use crate::utils::sync::{Arc, Mutex, OwnedMutexGuard, Weak};
 
 /// A [PrimaryArc] is an [Arc] that can only be cloned from the [PrimaryArc] instance. Each clone will be a [ReplicaArc] that cannot be cloned further.
 pub struct PrimaryArc<T> {
