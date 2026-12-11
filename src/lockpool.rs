@@ -43,6 +43,20 @@ use super::utils::never::InfallibleUnwrap;
 /// # Ok::<(), !>(())}).unwrap();
 /// ```
 ///
+/// It is a logic error for a key to be modified in such a way that its hash, as determined by the [Hash] trait,
+/// or its equality, as determined by the [Eq] trait, changes while it is in the pool, in a guard, or in a
+/// locking call that hasn't finished. This is normally only possible through [Cell](std::cell::Cell),
+/// [RefCell](std::cell::RefCell), global state, I/O, or unsafe code. It is also a logic error for [Clone] to
+/// return a key that isn't equal to the one it was called on. Each guard has its own key, separate from the one
+/// in the pool: [LockPoolGuard::key] returns a reference to the guard's key, and what the guard does when it
+/// gets dropped depends on that key.
+///
+/// The behavior resulting from such a logic error is not specified, but it will not be undefined behavior.
+/// It isn't limited to the lock of that key: the pool can forget that another key is locked, and then let a
+/// second caller lock that key at the same time. This could also include panics, after which every call on
+/// the pool panics as well, incorrect results such as a key that is counted as locked but isn't, aborts,
+/// memory leaks, and non-termination.
+///
 /// Under the hood, a [LockPool] is a [LockableHashMap] with `()` as a value type, i.e. `LockPool<K>` is just a wrapper
 /// around `LockableHashMap<K, ()>` with a simpler API. If you need more complex functionalities, please look at
 /// [LockableHashMap].
@@ -486,6 +500,9 @@ where
     }
 
     /// Returns the key that was locked with this guard.
+    ///
+    /// This is the guard's own key, not the one in the pool. Modifying it through this reference in such a way
+    /// that its hash or its equality changes, which takes interior mutability, is a logic error, see [LockPool].
     ///
     /// Examples
     /// -----

@@ -342,6 +342,20 @@ impl LockableMapConfig for LockableHashMapConfig {
 /// # Ok::<(), !>(())}).unwrap();
 /// ```
 ///
+/// It is a logic error for a key to be modified in such a way that its hash, as determined by the [Hash] trait,
+/// or its equality, as determined by the [Eq] trait, changes while it is in the map, in a guard, or in a
+/// locking call that hasn't finished. This is normally only possible through [Cell](std::cell::Cell),
+/// [RefCell](std::cell::RefCell), global state, I/O, or unsafe code. It is also a logic error for [Clone] to
+/// return a key that isn't equal to the one it was called on. Each guard has its own key, separate from the one
+/// in the map: [Guard::key](crate::Guard::key) returns a reference to the guard's key, and what the guard does
+/// when it gets dropped depends on that key.
+///
+/// The behavior resulting from such a logic error is not specified, but it will not be undefined behavior.
+/// It isn't limited to the entry of that key: the map can remove the entry of another key, with its value and
+/// even while that key is locked, and then let a second caller lock that key at the same time. This could
+/// also include panics, after which every call on the map panics as well, incorrect results, aborts, memory
+/// leaks, and non-termination.
+///
 /// Under the hood, a [LockableHashMap] is a [std::collections::HashMap] of [Mutex](tokio::sync::Mutex)es, with some logic making sure that
 /// empty entries can also be locked and that there aren't any race conditions when adding or removing entries.
 pub struct LockableHashMap<K, V>
