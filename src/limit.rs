@@ -138,6 +138,12 @@ where
         ///
         /// Each of the guards is for an entry that has a value, [Guard::value] returns `Some` for all of them.
         ///
+        /// The locking call drops this callback, and with it what the callback owns, before its future completes
+        /// and before it waits for its key. So the callback may own guards of the same map. But the call can
+        /// already hold the lock for its key when it drops the callback, so a destructor of something that the
+        /// callback owns must not wait for that key: it must not lock it, wait for a `lock_all_entries` stream,
+        /// or wait for a thread or task that does.
+        ///
         #[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
         on_evict: OnEvictFn,
         // TODO Once Rust has async drop, user code should do this in V::drop and we should remove `on_evict`. But we need to be careful that the entry stays locked while drop is running, so that user code doing a cache writeback can rely that no other thread tries to read it while it's written back.
@@ -297,6 +303,12 @@ where
         /// [LockableLruCache][crate::LockableLruCache] using [Guard::remove]. This callback can also do any operations
         /// you need to clean up or flush data from those entries before you delete them. It is not `async`. If you need
         /// an `async` callback, take a look at the functions taking [AsyncLimit] instead of [SyncLimit].
+        ///
+        /// The locking call drops this callback, and with it what the callback owns, before it returns and before
+        /// it waits for its key. So the callback may own guards of the same map. But the call can already hold
+        /// the lock for its key when it drops the callback, so a destructor of something that the callback owns
+        /// must not wait for that key: it must not lock it, wait for a `lock_all_entries` stream, or wait for a
+        /// thread or task that does.
         ///
         #[cfg_attr(not(feature = "lru"), doc = include_str!("doc_links_without_lru.md"))]
         on_evict: OnEvictFn,
