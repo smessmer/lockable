@@ -15,8 +15,8 @@
 //! - P3: No assertion in the map fails.
 //! - P4: The threads don't deadlock. loom panics if they do.
 //! - P5: Invariant 3 of the map: no waker of a waiting lock request gets called by a thread that holds the mutex
-//!   around the map ([Model::check]). The scenarios with a scan in them only count the runs that break it, see
-//!   [Model::tolerate_wakers_under_map_mutex].
+//!   around the map ([Model::check]). The two scenarios with an eviction scan in them only count the runs that
+//!   break it, see [Model::tolerate_wakers_under_map_mutex].
 //! - P6: No value gets lost: a guard shows the value that the last guard for its key left ([acquire]), and
 //!   in the end the map has the values that the guards left ([World::assert_quiescent]).
 //!
@@ -94,8 +94,11 @@ impl Model {
 
     /// Don't check P5 in this model, only count the runs that break it.
     ///
-    /// This is for the scenarios with a scan in them. The scans of the map are known to break P5, see the TODO
-    /// in invariant 3 of the map and the tests at the end of this file.
+    /// This is for the two scenarios with an eviction scan in them, and for the test of what a waker can do to
+    /// a scan, whose runs have to go on after they broke P5. The scans of the map are known to break P5, see
+    /// the TODO in invariant 3 of the map and the tests at the end of this file. The other scenarios with a
+    /// scan in them check P5 like every other model: in them, nobody waits for an entry at the moment the scan
+    /// unlocks it.
     fn tolerate_wakers_under_map_mutex(mut self) -> Self {
         self.tolerate_wakers_under_map_mutex = true;
         self
@@ -1054,11 +1057,22 @@ fn the_check_of_p6_fails_if_a_guard_doesnt_show_the_last_value() {
 // A known problem of the map: the TODO in invariant 3. These tests pass because the map fails them. Once the
 // scans don't unlock entries under the mutex around the map anymore, these tests fail and can check for the
 // opposite, and the scenarios above don't need `tolerate_wakers_under_map_mutex` anymore.
+//
+// They then need a replacement for one more thing they do today. loom only tries the orders of the steps that it
+// gets told about, which `src/utils/sync_loom.rs` does with a `Probe` for the reference count and for the lock of
+// each entry. If these stopped being steps for loom, the three tests here would be the only ones to fail. All the
+// others would still pass, and fast, because loom would have hardly any orders left to try. A lower bound on the
+// number of runs of a small model would notice that too.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The scan that looks for entries to evict tells whether an entry is locked by locking it for a moment, while
-/// it holds the mutex around the map. A lock request that looked the entry up before can start to wait for it
-/// in that moment. Then the scan hands it the lock when it unlocks the entry, and calls its waker.
+/// The scan that looks for entries to evict unlocks entries while it holds the mutex around the map, in two
+/// places: it tells whether an entry is locked by locking it for a moment, and it lets go of an entry again
+/// that it has locked and found without a value. A lock request that looked the entry up before can start to
+/// wait for it in such a moment. Then the scan hands it the lock when it unlocks the entry, and calls its waker.
+///
+/// The run that this test stops at is of the second kind (`LOCKABLE_LOOM_TRACE=1` with `-- --nocapture` shows
+/// it): the value of key 1 got evicted, its entry is still in the map because the other thread has looked it
+/// up, and so the scan comes by a second time.
 #[test]
 #[should_panic(expected = "P5 violated")]
 fn eviction_scan_wakes_a_lock_request_under_the_map_mutex() {
