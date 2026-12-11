@@ -99,8 +99,10 @@ where
     //      TODO The scans, [Self::lock_all_unlocked] and [Self::_lock_up_to_n_first_unlocked_entries], still lock entries for a moment and unlock them while they hold
     //           `entries`. A lock request that looked such an entry up before can start to wait for it in that moment, and its waker then runs under `entries`.
     //           The same happens to the entry that [Self::lock_all_unlocked] has just locked if `K::clone` of its key panics, and
-    //           to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::hash`, `K::eq` or `K::clone`
-    //           panics in its loop.
+    //           to the entries that [Self::_lock_up_to_n_first_unlocked_entries] has locked for eviction if `K::clone` panics in its loop.
+    //           A panic of `K::hash` or `K::eq` in that loop doesn't wake anybody: they only run in the first part of [MapLike::eviction_order]
+    //           of a [LockableHashMap], which returns the entries that nobody else has a [ReplicaArc] for. So the exception above holds
+    //           for the entries that are locked at that point.
     entries: std::sync::Mutex<C::MapImpl<K, V>>,
 
     config: C,
