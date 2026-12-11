@@ -199,11 +199,24 @@ where
     /// captures its arguments into its future, so with a `&K` argument, this future would be `Send` only if `K` is
     /// `Sync`, whether or not the key is used after an `.await`. And so would the futures of [Self::async_lock] and
     /// [Self::try_lock_async], which hold this future while they await it.
+    ///
+    /// The caller gets the limit back, because `on_evict` and what it owns are the user's and dropping them is user
+    /// code. It must not run while `entries` is locked: if `on_evict` owns a [Guard] of this map, dropping it locks
+    /// `entries`. So the caller must not drop the limit before it has unlocked the `entries` that this returns. And if
+    /// it has a [ReplicaArc] at that point, that one must be in an [EntryHandle] or a [Guard] first, because dropping
+    /// the limit can panic (see invariant 2C).
     async fn _lock_entries_for_key_async<'s, S, E, F, OnEvictFn>(
         this: &'s S,
         key: K,
-        limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
-    ) -> Result<(K, EntriesGuard<'s, K, V, C>), E>
+        mut limit: AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
+    ) -> Result<
+        (
+            K,
+            AsyncLimit<K, V, C, S, E, F, OnEvictFn>,
+            EntriesGuard<'s, K, V, C>,
+        ),
+        E,
+    >
     where
         K: 's,
         V: 's,
@@ -213,15 +226,21 @@ where
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
         // Note: this logic is duplicated in _lock_entries_for_key_sync without the .await calls
-        let entries = match limit {
-            AsyncLimit::NoLimit { .. } => {
+        // We only borrow the limit for a moment and never across an `.await`: a `&mut` that lives in this future
+        // would make it, and the future of [Self::try_lock_async], which holds it, `!UnwindSafe`. (The future of
+        // [Self::async_lock] isn't `UnwindSafe` to begin with.) And we don't move anything out of the limit, so
+        // that it gets dropped as a whole: by the caller, or, if this returns an error or panics, here, after
+        // `entries` got unlocked.
+        let max_entries = match &limit {
+            AsyncLimit::NoLimit { .. } => None,
+            AsyncLimit::SoftLimit { max_entries, .. } => Some(*max_entries),
+        };
+        let entries = match max_entries {
+            None => {
                 // do nothing
                 this.borrow()._entries()
             }
-            AsyncLimit::SoftLimit {
-                max_entries,
-                mut on_evict,
-            } => {
+            Some(max_entries) => {
                 // free up space for the new entry if necessary
                 loop {
                     let locked = {
@@ -277,21 +296,30 @@ where
                         std::mem::drop(entries);
                         locked
                     };
-                    on_evict(locked).await?;
+                    let evicting = match &mut limit {
+                        AsyncLimit::SoftLimit { on_evict, .. } => on_evict(locked),
+                        AsyncLimit::NoLimit { .. } => {
+                            unreachable!("We only get here with a soft limit")
+                        }
+                    };
+                    evicting.await?;
                 }
             }
         };
-        Ok((key, entries))
+        Ok((key, limit, entries))
     }
 
     /// Locks `entries` for a locking call for `key`.
     ///
     /// With [SyncLimit::SoftLimit], it first evicts entries if the map, with an entry for `key`, has more than `max_entries` entries.
     /// `on_evict` runs while `entries` isn't locked, and the lock on `entries` that this returns is the one it got after that.
+    ///
+    /// The limit stays with the caller. See [Self::_lock_entries_for_key_async] for why, and for when the caller may
+    /// drop it.
     fn _lock_entries_for_key_sync<'s, S, E, OnEvictFn>(
         this: &'s S,
         key: &K,
-        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
+        limit: &mut SyncLimit<K, V, C, S, E, OnEvictFn>,
     ) -> Result<EntriesGuard<'s, K, V, C>, E>
     where
         K: 's,
@@ -308,7 +336,7 @@ where
             }
             SyncLimit::SoftLimit {
                 max_entries,
-                mut on_evict,
+                on_evict,
             } => {
                 // free up space for the new entry if necessary
                 loop {
@@ -437,14 +465,14 @@ where
     pub fn blocking_lock<S, E, OnEvictFn>(
         this: S,
         key: K,
-        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
+        mut limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
     ) -> Result<Guard<K, V, C, S>, E>
     where
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
         let mutex = {
-            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
+            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
             Self::_load_or_insert_mutex_for_key(&mut entries, &key)
         };
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
@@ -454,13 +482,20 @@ where
                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
                 // It cleans up if we don't get the lock, i.e. if the following panics because we're in an async context.
                 let handle = EntryHandle::new(this, key, mutex);
+                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [EntryHandle]
+                // cleans up if it panics, and before we wait for the entry, which something that it owns may have locked.
+                std::mem::drop(limit);
                 // The following blocks the thread until the mutex for this key is acquired.
                 let guard = handle.mutex().blocking_lock_owned();
                 Ok(handle.into_guard(guard))
             }
             LoadOrInsertMutexResult::Inserted(locked_entry) => {
                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
-                Ok(Self::_make_guard(this, key, locked_entry))
+                let guard = Self::_make_guard(this, key, locked_entry);
+                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
+                // cleans up if it panics.
+                std::mem::drop(limit);
+                Ok(guard)
             }
         }
     }
@@ -476,10 +511,14 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let (key, mutex) = {
-            let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
-            let mutex = Self::_load_or_insert_mutex_for_key(&mut entries, &key);
-            (key, mutex)
+        let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+        let mutex = {
+            // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+            // `limit` gets dropped if the following panics. And `limit` and `key` still get dropped if unlocking
+            // panics, which it can with the checks of `slow_assertions`: Rust doesn't drop the value of a block
+            // when a destructor of the block's variables panics, so they must not be part of it.
+            let mut entries = entries;
+            Self::_load_or_insert_mutex_for_key(&mut entries, &key)
         };
         // Now we have an Arc::clone of the mutex for this key, and the global mutex is already unlocked so other threads can access the cache.
 
@@ -488,13 +527,20 @@ where
                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into an [EntryHandle] object.
                 // It cleans up if we don't get the lock, i.e. if this future gets dropped while it is waiting.
                 let handle = EntryHandle::new(this, key, mutex);
+                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [EntryHandle]
+                // cleans up if it panics, and before we wait for the entry, which something that it owns may have locked.
+                std::mem::drop(limit);
                 // The following blocks the task until the mutex for this key is acquired.
                 let guard = handle.mutex().lock_owned().await;
                 Ok(handle.into_guard(guard))
             }
             LoadOrInsertMutexResult::Inserted(locked_entry) => {
                 // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
-                Ok(Self::_make_guard(this, key, locked_entry))
+                let guard = Self::_make_guard(this, key, locked_entry);
+                // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
+                // cleans up if it panics.
+                std::mem::drop(limit);
+                Ok(guard)
             }
         }
     }
@@ -503,20 +549,24 @@ where
     pub fn try_lock<S, E, OnEvictFn>(
         this: S,
         key: K,
-        limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
+        mut limit: SyncLimit<K, V, C, S, E, OnEvictFn>,
     ) -> Result<Option<Guard<K, V, C, S>>, E>
     where
         S: Borrow<Self> + Clone,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> Result<(), E>,
     {
         let locked_entry = {
-            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, limit)?;
+            let mut entries = Self::_lock_entries_for_key_sync(&this, &key, &mut limit)?;
             Self::_try_lock_mutex_for_key(&mut entries, &key)
         };
         // Now the global mutex is unlocked again so other threads can access the cache.
         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
-        Ok(locked_entry.map(|locked_entry| Self::_make_guard(this, key, locked_entry)))
+        let guard = locked_entry.map(|locked_entry| Self::_make_guard(this, key, locked_entry));
+        // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
+        // cleans up if it panics.
+        std::mem::drop(limit);
+        Ok(guard)
     }
 
     #[inline]
@@ -530,15 +580,23 @@ where
         F: Future<Output = Result<(), E>>,
         OnEvictFn: FnMut(Vec<Guard<K, V, C, S>>) -> F,
     {
-        let (key, locked_entry) = {
-            let (key, mut entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
-            let locked_entry = Self::_try_lock_mutex_for_key(&mut entries, &key);
-            (key, locked_entry)
+        let (key, limit, entries) = Self::_lock_entries_for_key_async(&this, key, limit).await?;
+        let locked_entry = {
+            // `entries` lives in this block, `limit` and `key` outside of it. So `entries` gets unlocked before
+            // `limit` gets dropped if the following panics. And `limit` and `key` still get dropped if unlocking
+            // panics, which it can with the checks of `slow_assertions`: Rust doesn't drop the value of a block
+            // when a destructor of the block's variables panics, so they must not be part of it.
+            let mut entries = entries;
+            Self::_try_lock_mutex_for_key(&mut entries, &key)
         };
         // Now the global mutex is unlocked again so other threads can access the cache.
         // To fulfill invariant 2C, we immediately put the [ReplicaArc] into a [Guard] object.
         // We couldn't do that before unlocking `entries`, because dropping a [Guard] locks `entries`.
-        Ok(locked_entry.map(|locked_entry| Self::_make_guard(this, key, locked_entry)))
+        let guard = locked_entry.map(|locked_entry| Self::_make_guard(this, key, locked_entry));
+        // Dropping `on_evict` is user code. We do it here, where `entries` isn't locked and the [Guard]
+        // cleans up if it panics.
+        std::mem::drop(limit);
+        Ok(guard)
     }
 
     /// Goes through the entries in the iteration order of the map and locks the ones that are currently unlocked,
@@ -1458,5 +1516,478 @@ mod tests {
         let message = payload.downcast_ref::<&str>().copied().unwrap_or_default();
         assert!(message.contains("Invariant 2 violated"), "{message}");
         assert!(map.entries.is_poisoned());
+    }
+
+    /// A locking call still drops its limit if unlocking `entries` panics: once, and after `entries` got unlocked.
+    /// Unlocking can panic in the unit tests of this crate and with the `slow_assertions` feature, when one of
+    /// the checks fails that run then: the check of invariant 2, which these tests break, or the map's own
+    /// `assert_invariant`. `on_evict` and what it owns are the user's, so the call must not lose them then
+    /// either. The same goes for the key of the call: each of these tests also counts how often it got dropped.
+    ///
+    /// A call unlocks `entries` in two places while it has its limit. This one is the end of the block in which
+    /// it looks up its entry.
+    ///
+    /// Rust doesn't drop the value of a block when a destructor of the block's variables panics. So the limit
+    /// must not be part of the value of the block that holds `entries`, and this test fails if it is.
+    #[test]
+    fn limit_gets_dropped_if_unlocking_entries_panics() {
+        use limit_and_a_panic_of_entries::{HashMap, Place, check};
+        check::<HashMap>(Place::EndOfTheBlock);
+    }
+
+    /// See [limit_gets_dropped_if_unlocking_entries_panics]. This is the other place: the map is at the limit of
+    /// the call (it has as many entries as the limit allows, and the key of the call is new) and has an entry to
+    /// evict, so the call unlocks `entries` in the eviction loop, before it calls `on_evict`.
+    #[test]
+    fn limit_gets_dropped_if_unlocking_entries_panics_in_the_eviction_loop() {
+        use limit_and_a_panic_of_entries::{HashMap, Place, check};
+        check::<HashMap>(Place::FirstRoundOfTheEvictionLoop);
+    }
+
+    /// As [limit_gets_dropped_if_unlocking_entries_panics_in_the_eviction_loop], but `on_evict` leaves the entry
+    /// that it got in the map. So the eviction loop has a second round, and it is the unlock of that round that
+    /// panics.
+    #[test]
+    fn limit_gets_dropped_if_unlocking_entries_panics_in_the_second_round_of_the_eviction_loop() {
+        use limit_and_a_panic_of_entries::{HashMap, Place, check};
+        check::<HashMap>(Place::SecondRoundOfTheEvictionLoop);
+    }
+
+    /// The checks of [limit_gets_dropped_if_unlocking_entries_panics] also run when `entries` gets locked. Here
+    /// invariant 2 is broken before the call starts, so the call panics when it locks `entries` for the first
+    /// time. It still has to drop its limit once, and after that panic has unlocked `entries`.
+    #[test]
+    fn limit_gets_dropped_if_locking_entries_panics() {
+        use limit_and_a_panic_of_entries::{HashMap, Place, check};
+        check::<HashMap>(Place::FirstLock);
+    }
+
+    /// As [limit_gets_dropped_if_locking_entries_panics], but it is the lock of the second round of the eviction
+    /// loop that panics: `on_evict` breaks invariant 2 while `entries` isn't locked.
+    #[test]
+    fn limit_gets_dropped_if_locking_entries_panics_in_the_second_round_of_the_eviction_loop() {
+        use limit_and_a_panic_of_entries::{HashMap, Place, check};
+        check::<HashMap>(Place::LockOfTheSecondRound);
+    }
+
+    /// As [limit_gets_dropped_if_unlocking_entries_panics], but the call has called `on_evict` before it gets
+    /// to the block in which it looks up its entry.
+    #[test]
+    fn limit_gets_dropped_if_unlocking_entries_panics_after_a_call_of_on_evict() {
+        use limit_and_a_panic_of_entries::{HashMap, Place, check};
+        check::<HashMap>(Place::EndOfTheBlockAfterOnEvict);
+    }
+
+    /// The six tests above, for the map of a [LockableLruCache](crate::LockableLruCache). Both kinds of maps
+    /// make their locking calls with the same code, and this test notices if that stops being true for what
+    /// happens to the limit in these six cases.
+    #[cfg(feature = "lru")]
+    #[test]
+    fn limit_gets_dropped_if_locking_or_unlocking_entries_of_a_cache_panics() {
+        use limit_and_a_panic_of_entries::{LruCache, Place, check};
+        check::<LruCache>(Place::EndOfTheBlock);
+        check::<LruCache>(Place::FirstRoundOfTheEvictionLoop);
+        check::<LruCache>(Place::SecondRoundOfTheEvictionLoop);
+        check::<LruCache>(Place::FirstLock);
+        check::<LruCache>(Place::LockOfTheSecondRound);
+        check::<LruCache>(Place::EndOfTheBlockAfterOnEvict);
+    }
+
+    /// What the `limit_gets_dropped_if_...` tests above share
+    mod limit_and_a_panic_of_entries {
+        use super::*;
+        use crate::{AsyncLimit, SyncLimit};
+        use futures::executor::block_on;
+        use std::cell::{Cell, RefCell};
+        use std::hash::Hasher;
+        use std::num::NonZeroUsize;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::{Arc, Mutex, TryLockError};
+
+        thread_local! {
+            /// The next call of `K::hash` on this thread runs this first
+            static HOOK_IN_HASH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+            /// The next call of `on_evict` on this thread puts this into [HOOK_IN_HASH] when it is done
+            static HOOK_IN_HASH_AFTER_ON_EVICT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+            /// The next call of `on_evict` on this thread runs this when it has let go of the entries that it got
+            static HOOK_IN_ON_EVICT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+            /// Whether `on_evict` removes the entries that it gets, on this thread
+            static ON_EVICT_REMOVES: Cell<bool> = const { Cell::new(false) };
+            /// The limit of the calls on this thread
+            static MAX_ENTRIES: Cell<usize> = const { Cell::new(0) };
+            static NUM_CALLS_OF_ON_EVICT: Cell<usize> = const { Cell::new(0) };
+            /// How many keys that a test made got dropped on this thread. Their clones don't count.
+            static KEYS_OF_THE_TEST_DROPPED: Cell<usize> = const { Cell::new(0) };
+        }
+
+        /// The second field says whether this is a clone. It is not part of the key.
+        pub(super) struct Key(i64, bool);
+
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+
+        impl Eq for Key {}
+
+        impl Clone for Key {
+            fn clone(&self) -> Self {
+                Key(self.0, true)
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                if !self.1 {
+                    KEYS_OF_THE_TEST_DROPPED.set(KEYS_OF_THE_TEST_DROPPED.get() + 1);
+                }
+            }
+        }
+
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                let hook = HOOK_IN_HASH.with(|hook| hook.borrow_mut().take());
+                if let Some(hook) = hook {
+                    hook();
+                }
+                self.0.hash(state);
+            }
+        }
+
+        type MapImpl<M> = LockableMapImpl<Key, String, <M as TestMap>::Config>;
+
+        /// A map of one of the two kinds, in an `Arc`
+        pub(super) trait TestMap: Borrow<MapImpl<Self>> + Clone + 'static {
+            type Config: LockableMapConfig + Clone + 'static;
+            fn new_map() -> Self;
+        }
+
+        /// The map of a [LockableHashMap](crate::LockableHashMap)
+        pub(super) type HashMap = Arc<LockableMapImpl<Key, String, LockableHashMapConfig>>;
+
+        impl TestMap for HashMap {
+            type Config = LockableHashMapConfig;
+
+            fn new_map() -> Self {
+                Arc::new(LockableMapImpl::new(LockableHashMapConfig))
+            }
+        }
+
+        #[cfg(feature = "lru")]
+        pub(super) type LruCache = Arc<crate::LockableLruCache<Key, String>>;
+
+        #[cfg(feature = "lru")]
+        impl TestMap for LruCache {
+            type Config =
+                crate::lockable_lru_cache::LockableLruCacheConfig<crate::utils::time::RealTime>;
+
+            fn new_map() -> Self {
+                Arc::new(crate::LockableLruCache::new())
+            }
+        }
+
+        fn map_impl<M: TestMap>(map: &M) -> &MapImpl<M> {
+            <M as Borrow<MapImpl<M>>>::borrow(map)
+        }
+
+        /// Something that `on_evict` owns. When it gets dropped, it writes down what state `entries` is in.
+        struct LooksAtEntriesWhenDropped<M: TestMap> {
+            map: M,
+            seen: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl<M: TestMap> Drop for LooksAtEntriesWhenDropped<M> {
+            fn drop(&mut self) {
+                let state = match map_impl(&self.map).entries.try_lock() {
+                    Ok(_) => "unlocked",
+                    Err(TryLockError::Poisoned(_)) => "unlocked and poisoned",
+                    Err(TryLockError::WouldBlock) => "locked",
+                };
+                self.seen.lock().unwrap().push(state);
+            }
+        }
+
+        /// One of the eight calls that take a limit. The `on_evict` of the limit owns the given object.
+        type Call<M> = fn(&M, LooksAtEntriesWhenDropped<M>);
+
+        fn max_entries() -> NonZeroUsize {
+            NonZeroUsize::new(MAX_ENTRIES.get()).unwrap()
+        }
+
+        /// What `on_evict` does when it has left the entries that it got in the map, or has removed them
+        fn on_evict_got_called<T>(evicted: Vec<T>) {
+            std::mem::drop(evicted);
+            NUM_CALLS_OF_ON_EVICT.set(NUM_CALLS_OF_ON_EVICT.get() + 1);
+            let hook = HOOK_IN_ON_EVICT.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+            let hook = HOOK_IN_HASH_AFTER_ON_EVICT.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                HOOK_IN_HASH.with(|hook_in_hash| *hook_in_hash.borrow_mut() = Some(hook));
+            }
+        }
+
+        macro_rules! sync_limit {
+            ($owned:ident) => {
+                SyncLimit::SoftLimit {
+                    max_entries: max_entries(),
+                    on_evict: move |mut evicted: Vec<_>| {
+                        let _owned_by_the_closure = &$owned;
+                        if ON_EVICT_REMOVES.get() {
+                            for entry in evicted.iter_mut() {
+                                entry.remove();
+                            }
+                        }
+                        on_evict_got_called(evicted);
+                        Ok::<(), ()>(())
+                    },
+                }
+            };
+        }
+        macro_rules! async_limit {
+            ($owned:ident) => {
+                AsyncLimit::SoftLimit {
+                    max_entries: max_entries(),
+                    on_evict: move |mut evicted: Vec<_>| {
+                        let _owned_by_the_closure = &$owned;
+                        if ON_EVICT_REMOVES.get() {
+                            for entry in evicted.iter_mut() {
+                                entry.remove();
+                            }
+                        }
+                        on_evict_got_called(evicted);
+                        async { Ok::<(), ()>(()) }
+                    },
+                }
+            };
+        }
+
+        /// Where the call locks or unlocks `entries` and that panics
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Place {
+            /// The map is far from the limit. It is the unlock at the end of the block in which the call looks
+            /// up its entry.
+            EndOfTheBlock,
+            /// The map is at the limit of the call and has an entry to evict. It is the unlock in the eviction
+            /// loop, before the call calls `on_evict` for the first time.
+            FirstRoundOfTheEvictionLoop,
+            /// As before, but `on_evict` leaves the entry in the map, so the loop has a second round, and it is
+            /// the unlock of that round.
+            SecondRoundOfTheEvictionLoop,
+            /// The map is far from the limit, and invariant 2 is broken before the call starts. It is the first
+            /// time that the call locks `entries`: the check of invariant 2 that runs then panics, and that
+            /// panic unlocks `entries`.
+            FirstLock,
+            /// The map is at the limit of the call and has an entry to evict. `on_evict` leaves the entry in the
+            /// map and breaks invariant 2, while `entries` isn't locked. It is the lock of the second round of
+            /// the eviction loop: the check of invariant 2 that runs then panics.
+            LockOfTheSecondRound,
+            /// The map is at the limit of the call and has an entry to evict, and `on_evict` removes it. It is
+            /// the unlock at the end of the block in which the call looks up its entry, after that call of
+            /// `on_evict`.
+            EndOfTheBlockAfterOnEvict,
+        }
+
+        pub(super) fn check<M: TestMap>(place: Place) {
+            // Each of the four calls that take a limit, for a map that is borrowed and for one in an `Arc`.
+            // The key of the call is not a clone, so [KEYS_OF_THE_TEST_DROPPED] counts it.
+            let calls: [(&str, Call<M>); 8] = [
+                ("blocking_lock", |map, owned| {
+                    std::mem::drop(MapImpl::<M>::blocking_lock(
+                        map_impl(map),
+                        Key(1, false),
+                        sync_limit!(owned),
+                    ));
+                }),
+                ("blocking_lock, Arc", |map, owned| {
+                    std::mem::drop(MapImpl::<M>::blocking_lock(
+                        M::clone(map),
+                        Key(1, false),
+                        sync_limit!(owned),
+                    ));
+                }),
+                ("try_lock", |map, owned| {
+                    std::mem::drop(MapImpl::<M>::try_lock(
+                        map_impl(map),
+                        Key(1, false),
+                        sync_limit!(owned),
+                    ));
+                }),
+                ("try_lock, Arc", |map, owned| {
+                    std::mem::drop(MapImpl::<M>::try_lock(
+                        M::clone(map),
+                        Key(1, false),
+                        sync_limit!(owned),
+                    ));
+                }),
+                ("async_lock", |map, owned| {
+                    std::mem::drop(block_on(MapImpl::<M>::async_lock(
+                        map_impl(map),
+                        Key(1, false),
+                        async_limit!(owned),
+                    )));
+                }),
+                ("async_lock, Arc", |map, owned| {
+                    std::mem::drop(block_on(MapImpl::<M>::async_lock(
+                        M::clone(map),
+                        Key(1, false),
+                        async_limit!(owned),
+                    )));
+                }),
+                ("try_lock_async", |map, owned| {
+                    std::mem::drop(block_on(MapImpl::<M>::try_lock_async(
+                        map_impl(map),
+                        Key(1, false),
+                        async_limit!(owned),
+                    )));
+                }),
+                ("try_lock_async, Arc", |map, owned| {
+                    std::mem::drop(block_on(MapImpl::<M>::try_lock_async(
+                        M::clone(map),
+                        Key(1, false),
+                        async_limit!(owned),
+                    )));
+                }),
+            ];
+
+            for (name, call) in calls {
+                let name = format!("{name}, {place:?}");
+                let map = M::new_map();
+                let in_the_loop = matches!(
+                    place,
+                    Place::FirstRoundOfTheEvictionLoop
+                        | Place::SecondRoundOfTheEvictionLoop
+                        | Place::LockOfTheSecondRound
+                        | Place::EndOfTheBlockAfterOnEvict
+                );
+                ON_EVICT_REMOVES.set(place == Place::EndOfTheBlockAfterOnEvict);
+                if in_the_loop {
+                    // Key 3 has a value, and its entry was made in a call with a limit. It is the first entry
+                    // that a limit evicts: a hash map keeps track of the order in which entries get inserted
+                    // from its first call with a limit on, so key 3 comes before key 2 below, and in a cache
+                    // key 3 is the entry that wasn't used for the longest time.
+                    MAX_ENTRIES.set(100);
+                    let mut guard = MapImpl::<M>::blocking_lock(
+                        map_impl(&map),
+                        Key(3, false),
+                        SyncLimit::SoftLimit {
+                            max_entries: max_entries(),
+                            on_evict: |_evicted| Ok::<(), ()>(()),
+                        },
+                    )
+                    .unwrap();
+                    guard.insert(String::from("Value"));
+                }
+                // In the loop: with the entry for key 2 below, the map has as many entries as this limit allows,
+                // so the new key of the call needs an eviction
+                MAX_ENTRIES.set(if in_the_loop { 2 } else { 100 });
+                NUM_CALLS_OF_ON_EVICT.set(0);
+                // An entry without a value, and a [ReplicaArc] for it that isn't in an [EntryHandle]
+                let replica = match map_impl(&map)
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_none(&Key(2, false))
+                {
+                    GetOrInsertNoneResult::Existing(entry)
+                    | GetOrInsertNoneResult::Inserted(entry) => PrimaryArc::clone(entry),
+                };
+                let num_entries_before_the_call = map_impl(&map).entries.lock().unwrap().len();
+                assert_eq!(
+                    if in_the_loop { 2 } else { 1 },
+                    num_entries_before_the_call,
+                    "{name}: the number of entries before the call"
+                );
+                // When the [ReplicaArc] goes away without the cleanup of invariant 2C, invariant 2 is broken:
+                // there is an entry without a value that nobody has a [ReplicaArc] for. The next check of the
+                // invariant panics, and the checks run when `entries` gets locked and when it gets unlocked.
+                let break_invariant_2: Box<dyn FnOnce()> =
+                    Box::new(move || std::mem::drop(replica));
+                match place {
+                    // The call hashes its key while it holds `entries`, and the [ReplicaArc] goes away in
+                    // there. So the first unlock of the call is what panics.
+                    Place::EndOfTheBlock | Place::FirstRoundOfTheEvictionLoop => {
+                        HOOK_IN_HASH.with(|hook| *hook.borrow_mut() = Some(break_invariant_2));
+                    }
+                    // The same, in the first call of `K::hash` after `on_evict` got called
+                    // (For `EndOfTheBlockAfterOnEvict`: the second round has room for the key of the call, so the
+                    // next unlock is the one at the end of the block.)
+                    Place::SecondRoundOfTheEvictionLoop | Place::EndOfTheBlockAfterOnEvict => {
+                        HOOK_IN_HASH_AFTER_ON_EVICT
+                            .with(|hook| *hook.borrow_mut() = Some(break_invariant_2));
+                    }
+                    // The [ReplicaArc] goes away in `on_evict`, while `entries` isn't locked
+                    Place::LockOfTheSecondRound => {
+                        HOOK_IN_ON_EVICT.with(|hook| *hook.borrow_mut() = Some(break_invariant_2));
+                    }
+                    // The [ReplicaArc] goes away right here, before the call
+                    Place::FirstLock => break_invariant_2(),
+                }
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let owned = LooksAtEntriesWhenDropped {
+                    map: map.clone(),
+                    seen: Arc::clone(&seen),
+                };
+
+                KEYS_OF_THE_TEST_DROPPED.set(0);
+                let result = catch_unwind(AssertUnwindSafe(|| call(&map, owned)));
+                assert_eq!(
+                    1,
+                    KEYS_OF_THE_TEST_DROPPED.get(),
+                    "{name}: how often the key of the call got dropped"
+                );
+
+                assert!(
+                    HOOK_IN_HASH.with(|hook| hook.borrow().is_none())
+                        && HOOK_IN_HASH_AFTER_ON_EVICT.with(|hook| hook.borrow().is_none())
+                        && HOOK_IN_ON_EVICT.with(|hook| hook.borrow().is_none()),
+                    "{name}: the hook that breaks invariant 2 didn't run"
+                );
+                let payload = result.expect_err("The call didn't panic");
+                let message = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+                assert!(
+                    message.contains("Invariant 2 violated"),
+                    "{name}: {message}"
+                );
+                assert_eq!(
+                    vec!["unlocked and poisoned"],
+                    *seen.lock().unwrap(),
+                    "{name}: the state of `entries` each time the limit got dropped",
+                );
+                assert_eq!(
+                    usize::from(matches!(
+                        place,
+                        Place::SecondRoundOfTheEvictionLoop
+                            | Place::LockOfTheSecondRound
+                            | Place::EndOfTheBlockAfterOnEvict
+                    )),
+                    NUM_CALLS_OF_ON_EVICT.get(),
+                    "{name}: the number of calls of `on_evict`"
+                );
+                // This is what tells the places apart. At the end of the block, the call has made its entry when
+                // unlocking panics. In the eviction loop and at the first lock, the panic comes before that.
+                let entries = match map_impl(&map).entries.lock() {
+                    Ok(entries) => entries,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                assert_eq!(
+                    matches!(
+                        place,
+                        Place::EndOfTheBlock | Place::EndOfTheBlockAfterOnEvict
+                    ),
+                    entries.peek(&Key(1, false)).is_some(),
+                    "{name}: whether the call has made its entry"
+                );
+                // After a call of `on_evict` that has removed an entry, the map has one entry less and the entry
+                // of the call more
+                assert_eq!(
+                    num_entries_before_the_call + usize::from(place == Place::EndOfTheBlock),
+                    entries.len(),
+                    "{name}: the number of entries after the call"
+                );
+            }
+        }
     }
 }

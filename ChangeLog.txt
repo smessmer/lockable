@@ -22,6 +22,7 @@ Bug fixes:
 * Fix SoftLimit evicting an entry when the key being locked already has an entry. A limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
 * Fix LockableHashMap with a limit evicting the entry that was inserted last and keeping the old ones. It now evicts the entries that were inserted first (https://github.com/smessmer/lockable/pull/33)
 * Fix a locking call with a limit evicting all entries instead of one while a lock_all_entries stream is alive (https://github.com/smessmer/lockable/pull/15)
+* Fix a deadlock in locking calls with a SoftLimit whose on_evict callback owns a guard of the same map, or a lock request or lock_all_entries stream that waits for an entry. The calls dropped the callback while they held the lock around the whole map. They now drop it afterwards, before they return and before they wait for their key. And if a destructor of something that the callback owns panics, the map doesn't stay locked forever anymore (https://github.com/smessmer/lockable/pull/38)
 * Fix lock_all_entries streams locking entries before returning them (with tokio 1.54 and newer) and taking quadratic time in tokio tasks (https://github.com/smessmer/lockable/pull/14)
 * Fix a deadlock in LockableLruCache::lock_entries_unlocked_for_at_least (https://github.com/smessmer/lockable/pull/10)
 * Fix LockableLruCache::lock_entries_unlocked_for_at_least resetting the age of the entry it stops at (https://github.com/smessmer/lockable/pull/12)
