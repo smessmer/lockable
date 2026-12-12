@@ -19,6 +19,7 @@ Bug fixes:
 * Fix a deadlock when a guard gets dropped while a lock request waits for its key and the waker of that request polls or drops its task inside wake(). If that waker panics, the map doesn't get poisoned anymore (https://github.com/smessmer/lockable/pull/34)
 * Fix try_lock returning None for a key that nobody has locked while LockableLruCache::lock_entries_unlocked_for_at_least or a locking call with a limit looks at its entry (https://github.com/smessmer/lockable/pull/26)
 * Fix entries staying in the map when an async_lock future or lock_all_entries stream is dropped before it got its lock (https://github.com/smessmer/lockable/pull/11)
+* Fix lock requests waiting forever behind a lock_all_entries stream that got dropped. If dropping one of the stream's own lock requests panicked, e.g. because the map is poisoned, the stream leaked the others, which kept their place in line and their locks (https://github.com/smessmer/lockable/pull/40)
 * Fix SoftLimit evicting an entry when the key being locked already has an entry. A limit of N now holds N entries (https://github.com/smessmer/lockable/pull/13)
 * Fix LockableHashMap with a limit evicting the entry that was inserted last and keeping the old ones. It now evicts the entries that were inserted first (https://github.com/smessmer/lockable/pull/33)
 * Fix a locking call with a limit evicting all entries instead of one while a lock_all_entries stream is alive (https://github.com/smessmer/lockable/pull/15)
