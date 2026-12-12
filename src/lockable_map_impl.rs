@@ -1,9 +1,12 @@
+use futures::future::{Fuse, FutureExt};
+use futures::stream::futures_unordered::IterPinMut;
 use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -626,7 +629,7 @@ where
         LockAllEntriesStream {
             map: this,
             keys: keys.into_iter(),
-            waiting: FuturesUnordered::new(),
+            waiting: LockRequests(FuturesUnordered::new()),
             wait_for_entry: Self::_wait_for_entry,
         }
     }
@@ -936,19 +939,79 @@ where
 /// `F` is the type of `wait_for_entry`, which is always [LockableMapImpl::_wait_for_entry], and `Fut` is the type of
 /// the future that it returns. That type can't be named because `_wait_for_entry` is an `async fn`, so the stream
 /// takes both as type parameters.
-struct LockAllEntriesStream<S, K, F, Fut> {
+struct LockAllEntriesStream<S, K, F, Fut: Future> {
+    // This field has to come before `waiting`. If the stream and its lock requests have the last references to the
+    // map, the lock request that gets dropped last drops the map then, inside the [Drop] of [LockRequests]. That
+    // catches the panic of a destructor in the map if dropping a lock request has panicked before. With `waiting`
+    // first, that panic would abort the process.
     map: S,
-    // The keys that the stream hasn't gotten to yet
+    // The keys that the stream hasn't gotten to yet.
+    // This field has to come before `waiting` as well, so that the keys get dropped first. If the destructor of a
+    // key panics, the futures in `waiting` get dropped while that panic unwinds, and then a poisoned map doesn't
+    // make them panic too (see [LockableMapImpl::_entries_for_drop]). With `waiting` first, a future would panic on
+    // a poisoned map, and a key whose destructor panics after that would abort the process.
     keys: std::vec::IntoIter<K>,
     // One future for each entry that somebody else had locked when the stream got to it.
     // Each of them holds an [EntryHandle] for its entry and turns it into a [Guard] once it has the lock.
-    waiting: FuturesUnordered<Fut>,
+    waiting: LockRequests<Fut>,
     wait_for_entry: F,
 }
 
 // Nothing in the stream is pinned: [FuturesUnordered] is [Unpin] and the futures in it have allocations of their own.
 // Without this, the stream would only be [Unpin] if the key type is.
-impl<S, K, F, Fut> Unpin for LockAllEntriesStream<S, K, F, Fut> {}
+impl<S, K, F, Fut: Future> Unpin for LockAllEntriesStream<S, K, F, Fut> {}
+
+/// The futures in which a [LockAllEntriesStream] waits for entries. Each of them is a lock request that waits for
+/// its entry, or that has gotten the lock by now.
+///
+/// This is a [FuturesUnordered] that drops all of its futures when it gets dropped, also if dropping one of them
+/// panics. Dropping a lock request can panic: because the map is poisoned (see
+/// [LockableMapImpl::_entries_for_drop]), or in user code, e.g. `K::hash` and `K::eq` in the cleanup of its
+/// [EntryHandle], the destructor of its key, and, if it has the lock, the waker of the next lock request in line,
+/// which gets the lock at that point.
+///
+/// A [FuturesUnordered] by itself leaks the futures that it hasn't dropped yet when one of them panics. A leaked
+/// lock request keeps its place in line, and it keeps the lock if it has it or gets it later. Nothing polls it
+/// anymore, so whoever is in line behind it would wait forever.
+///
+/// So the [Drop] of this type drops the futures one by one and goes on with the others if one of them panics. It
+/// doesn't catch that panic. The others get dropped while it unwinds, like the elements of a [Vec] would, and
+/// while a panic is unwinding, a poisoned map doesn't make a lock request panic when it gets dropped. So on a
+/// poisoned map it stays one panic.
+///
+/// The futures are in a [Fuse] so that they can be dropped where they are, which a pinned future doesn't allow by
+/// itself.
+struct LockRequests<Fut: Future>(FuturesUnordered<Fuse<Fut>>);
+
+impl<Fut: Future> Drop for LockRequests<Fut> {
+    fn drop(&mut self) {
+        /// The lock requests that haven't been dropped yet
+        struct NotDroppedYet<'a, Fut: Future>(IterPinMut<'a, Fuse<Fut>>);
+
+        impl<Fut: Future> Drop for NotDroppedYet<'_, Fut> {
+            /// Drops the lock requests that are left. There are only some left if dropping one of them
+            /// panicked, and that panic is unwinding now. A second panic that came out of this destructor
+            /// would abort the process, so if another lock request panics, we catch that panic and drop it.
+            ///
+            /// If that panic was `K::hash` or `K::eq` in the cleanup, the entry stays in the map without a
+            /// value, and the map isn't poisoned, because `entries` got locked while a panic was unwinding.
+            fn drop(&mut self) {
+                // The iterator has moved on to the next lock request by the time we drop the one that it
+                // returned, so a lock request that panics doesn't get dropped again.
+                for mut request in &mut self.0 {
+                    let _ = catch_unwind(AssertUnwindSafe(|| request.set(Fuse::terminated())));
+                }
+            }
+        }
+
+        let mut not_dropped_yet = NotDroppedYet(Pin::new(&mut self.0).iter_pin_mut());
+        for mut request in &mut not_dropped_yet.0 {
+            // This drops the lock request where it is and puts a future in its place that has nothing to
+            // drop, also if dropping the lock request panics. [FuturesUnordered] drops that future later.
+            request.set(Fuse::terminated());
+        }
+    }
+}
 
 impl<K, V, C, S, F, Fut> Stream for LockAllEntriesStream<S, K, F, Fut>
 where
@@ -970,8 +1033,8 @@ where
             // (Before tokio 1.54, only if the task has budget left. Otherwise it gets in line on a later poll.)
             // We don't poll it when it's empty, because an empty [FuturesUnordered] returns `Ready(None)`, and that's
             // not the end of this stream if there are keys left.
-            if !stream.waiting.is_empty()
-                && let Poll::Ready(Some(guard)) = stream.waiting.poll_next_unpin(cx)
+            if !stream.waiting.0.is_empty()
+                && let Poll::Ready(Some(guard)) = stream.waiting.0.poll_next_unpin(cx)
             {
                 if guard.value().is_some() {
                     return Poll::Ready(Some(guard));
@@ -985,7 +1048,7 @@ where
             let Some(key) = stream.keys.next() else {
                 // No keys left. If the stream still waits for entries, `waiting` was polled right above, after the
                 // last future was put in, and none of them was ready.
-                return if stream.waiting.is_empty() {
+                return if stream.waiting.0.is_empty() {
                     Poll::Ready(None)
                 } else {
                     Poll::Pending
@@ -1031,7 +1094,10 @@ where
                     // unlocks the entry, and the stream returns it the next time it gets polled, or later if the task
                     // has no budget left then.
                     // The next iteration of the loop polls the new future for the first time.
-                    stream.waiting.push((stream.wait_for_entry)(handle));
+                    stream
+                        .waiting
+                        .0
+                        .push((stream.wait_for_entry)(handle).fuse());
                 }
             }
         }
@@ -1039,7 +1105,7 @@ where
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         // At most one entry for each key that is left and for each entry that the stream waits for
-        (0, Some(self.keys.len() + self.waiting.len()))
+        (0, Some(self.keys.len() + self.waiting.0.len()))
     }
 }
 
