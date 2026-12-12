@@ -942,7 +942,7 @@ where
 struct LockAllEntriesStream<S, K, F, Fut: Future> {
     // This field has to come before `waiting`. If the stream and its lock requests have the last references to the
     // map, the lock request that gets dropped last drops the map then, inside the [Drop] of [LockRequests]. That
-    // catches the panic of a destructor in the map if dropping a lock request has panicked before. With `waiting`
+    // catches the panic of a destructor in the map if dropping an earlier lock request has panicked. With `waiting`
     // first, that panic would abort the process.
     map: S,
     // The keys that the stream hasn't gotten to yet.
