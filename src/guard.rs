@@ -58,6 +58,10 @@ where
 
     /// Returns the key of the entry that was locked with this guard.
     ///
+    /// This is the guard's own key, not the one in the map. Modifying it through this reference in such a way
+    /// that its hash or its equality changes, which takes interior mutability, is a logic error, see
+    /// [LockableHashMap](crate::LockableHashMap).
+    ///
     /// Examples
     /// -----
     /// ```
