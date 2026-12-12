@@ -235,6 +235,18 @@ pub struct CacheEntry<V> {
 ///
 /// Under the hood, a [LockableLruCache] is a [lru::LruCache] of [Mutex](tokio::sync::Mutex)es, with some logic making sure that
 /// empty entries can also be locked and that there aren't any race conditions when adding or removing entries.
+///
+/// The [Hash], [PartialEq] and [Clone] implementations of the key type, and its destructor, must not panic. The
+/// cache calls them while it holds an internal lock. For the same reason, they must not call into the cache,
+/// which would deadlock or panic.
+///
+/// If one of them panics, the panic usually comes out of the function that the cache called it in, for example
+/// a locking call or the destructor of a guard. What the cache does after that is not specified, but it will
+/// not be undefined behavior. Normally it can't be used anymore: every later call on it panics, and so does
+/// dropping one of its guards. That isn't guaranteed: the cache can also stay usable but lose entries with
+/// their values and let a key be locked a second time while it is still locked. It can also drop values while
+/// it holds the internal lock, and if the destructor of a value calls into the cache then, that deadlocks or
+/// panics as well.
 pub struct LockableLruCache<K, V, Time = RealTime>
 where
     K: Eq + PartialEq + Hash + Clone,

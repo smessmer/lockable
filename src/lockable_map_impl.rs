@@ -171,7 +171,7 @@ where
     fn _entries(&self) -> EntriesGuard<'_, K, V, C> {
         EntriesGuard::new(self.entries
             .lock()
-            .expect("The global mutex protecting the LockableCache is poisoned. This shouldn't happen since there shouldn't be any user code running while this lock is held so no thread should ever panic with it"))
+            .expect("This LockableHashMap, LockableLruCache or LockPool can't be used anymore because its internal lock is poisoned. A thread panicked while it held that lock, e.g. in the Hash, PartialEq or Clone implementation of the key type or in its destructor, which get called while the lock is held and must not panic"))
     }
 
     /// Locks `entries` for the cleanup that runs when a [Guard] or an [EntryHandle] gets dropped.

@@ -57,6 +57,16 @@ use super::utils::never::InfallibleUnwrap;
 /// let mut guard = pool.blocking_lock(4);
 /// guard.insert(());
 /// ```
+///
+/// The [Hash], [PartialEq] and [Clone] implementations of the key type, and its destructor, must not panic. The
+/// pool calls them while it holds an internal lock. For the same reason, they must not call into the pool,
+/// which would deadlock or panic.
+///
+/// If one of them panics, the panic usually comes out of the function that the pool called it in, for example
+/// a locking call or the destructor of a guard. What the pool does after that is not specified, but it will
+/// not be undefined behavior. Normally it can't be used anymore: every later call on it panics, and so does
+/// dropping one of its guards. That isn't guaranteed: the pool can also stay usable but let a key be locked a
+/// second time while it is still locked.
 pub struct LockPool<K>
 where
     K: Eq + PartialEq + Hash + Clone,
