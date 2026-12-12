@@ -1,12 +1,10 @@
 use futures::future::{Fuse, FutureExt};
-use futures::stream::futures_unordered::IterPinMut;
 use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -940,16 +938,12 @@ where
 /// the future that it returns. That type can't be named because `_wait_for_entry` is an `async fn`, so the stream
 /// takes both as type parameters.
 struct LockAllEntriesStream<S, K, F, Fut: Future> {
-    // This field has to come before `waiting`. If the stream and its lock requests have the last references to the
-    // map, the lock request that gets dropped last drops the map then, inside the [Drop] of [LockRequests]. That
-    // catches the panic of a destructor in the map if dropping an earlier lock request has panicked. With `waiting`
-    // first, that panic would abort the process.
     map: S,
     // The keys that the stream hasn't gotten to yet.
-    // This field has to come before `waiting` as well, so that the keys get dropped first. If the destructor of a
-    // key panics, the futures in `waiting` get dropped while that panic unwinds, and then a poisoned map doesn't
-    // make them panic too (see [LockableMapImpl::_entries_for_drop]). With `waiting` first, a future would panic on
-    // a poisoned map, and a key whose destructor panics after that would abort the process.
+    // This field has to come before `waiting`, so that the keys get dropped first. If the destructor of a key
+    // panics, the futures in `waiting` get dropped while that panic unwinds, and then a poisoned map doesn't make
+    // them panic too (see [LockableMapImpl::_entries_for_drop]). With `waiting` first, a future would panic on a
+    // poisoned map, and a key whose destructor panics after that would abort the process.
     keys: std::vec::IntoIter<K>,
     // One future for each entry that somebody else had locked when the stream got to it.
     // Each of them holds an [EntryHandle] for its entry and turns it into a [Guard] once it has the lock.
@@ -974,38 +968,24 @@ impl<S, K, F, Fut: Future> Unpin for LockAllEntriesStream<S, K, F, Fut> {}
 /// lock request keeps its place in line, and it keeps the lock if it has it or gets it later. Nothing polls it
 /// anymore, so whoever is in line behind it would wait forever.
 ///
-/// So the [Drop] of this type drops the futures one by one and goes on with the others if one of them panics. It
-/// doesn't catch that panic. The others get dropped while it unwinds, like the elements of a [Vec] would, and
-/// while a panic is unwinding, a poisoned map doesn't make a lock request panic when it gets dropped. So on a
-/// poisoned map it stays one panic.
-///
-/// The futures are in a [Fuse] so that they can be dropped where they are, which a pinned future doesn't allow by
-/// itself.
+/// The futures are in a [Fuse] so that the [Drop] of this type can drop them where they are, which a pinned future
+/// doesn't allow by itself.
 struct LockRequests<Fut: Future>(FuturesUnordered<Fuse<Fut>>);
 
 impl<Fut: Future> Drop for LockRequests<Fut> {
+    /// Drops the lock requests one by one, before the [FuturesUnordered] gets dropped.
+    ///
+    /// If dropping one of them panics, the panic leaves this function, and the [FuturesUnordered] gets dropped
+    /// while it unwinds. The lock requests that the loop hasn't gotten to are still in it, so it drops them then,
+    /// like a [Vec] drops its other elements. A poisoned map doesn't make a lock request panic while a panic is
+    /// unwinding, so on a poisoned map it stays one panic. If one of them panics then for another reason, e.g. in
+    /// the destructor of its key, that is a second panic, and the process aborts, as it does when the destructors
+    /// of two elements of a [Vec] panic.
+    ///
+    /// Without the loop, the first panic would come out of the [Drop] of the [FuturesUnordered] itself, which
+    /// doesn't go on with its other futures then and leaks them.
     fn drop(&mut self) {
-        /// The lock requests that haven't been dropped yet
-        struct NotDroppedYet<'a, Fut: Future>(IterPinMut<'a, Fuse<Fut>>);
-
-        impl<Fut: Future> Drop for NotDroppedYet<'_, Fut> {
-            /// Drops the lock requests that are left. There are only some left if dropping one of them
-            /// panicked, and that panic is unwinding now. A second panic that came out of this destructor
-            /// would abort the process, so if another lock request panics, we catch that panic and drop it.
-            ///
-            /// If that panic was `K::hash` or `K::eq` in the cleanup, the entry stays in the map without a
-            /// value, and the map isn't poisoned, because `entries` got locked while a panic was unwinding.
-            fn drop(&mut self) {
-                // The iterator has moved on to the next lock request by the time we drop the one that it
-                // returned, so a lock request that panics doesn't get dropped again.
-                for mut request in &mut self.0 {
-                    let _ = catch_unwind(AssertUnwindSafe(|| request.set(Fuse::terminated())));
-                }
-            }
-        }
-
-        let mut not_dropped_yet = NotDroppedYet(Pin::new(&mut self.0).iter_pin_mut());
-        for mut request in &mut not_dropped_yet.0 {
+        for mut request in Pin::new(&mut self.0).iter_pin_mut() {
             // This drops the lock request where it is and puts a future in its place that has nothing to
             // drop, also if dropping the lock request panics. [FuturesUnordered] drops that future later.
             request.set(Fuse::terminated());
